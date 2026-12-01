@@ -10,9 +10,10 @@ export const dynamic = 'force-dynamic'
 
 /**
  * POST /api/badge-requests/approve — approve an on-chain badge request.
- * Body: { campusId, requestHash, courseId, term, slo?, courseObject? }.
- * Stores the ARC-69 note and returns the UNSIGNED mint (acfg create, freeze = issuer, no clawback).
- * Does not sign or send. One approval per request per campus.
+ * Body: { campusId, requestHash, courseId, term, sessionAsa, slo?, courseObject? }.
+ * Reserves one blank mC Token (409 if none) and returns the UNSIGNED seal group, in order:
+ * [acfg ARC-69 note (manager/freeze/clawback stay Treasury), axfer 1 to the student, afrz].
+ * Does not sign or send. One approval per request per campus. TestNet only for now.
  */
 export async function POST(request: NextRequest) {
   return studentRoute(request, async (_store, session) => {

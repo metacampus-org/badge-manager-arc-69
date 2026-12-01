@@ -3,7 +3,6 @@ import { readJson } from '@/lib/academic-api'
 import { AcademicError, parseId } from '@/lib/academic-structure'
 import { assertCampusIdAccess, studentMethodNotAllowed, studentRoute } from '@/lib/student-api'
 import { getBadgeIssuanceStore } from '@/lib/storage'
-import { withUnsignedTxns } from '@/lib/badge-request-server'
 
 export const runtime = 'nodejs'
 export const dynamic = 'force-dynamic'
@@ -11,9 +10,9 @@ export const dynamic = 'force-dynamic'
 type Ctx = { params: Promise<{ id: string }> }
 
 /**
- * POST /api/badge-requests/:id/mint — record the ASA id of the human-signed mint.
- * Body: { asaId }. Returns the UNSIGNED delivery group, in order:
- * [axfer issuer→student 1, afrz freeze student, acfg clear freeze + manager]. Does not sign or send.
+ * POST /api/badge-requests/:id/sealed — record the transaction id of the human-signed seal group.
+ * Body: { txId }. The reserved blank mC Token becomes a metaBADGE (status `sealed`).
+ * Records only; it does not sign or send. Idempotent for the same txId, 409 for a different one.
  */
 export async function POST(request: NextRequest, { params }: Ctx) {
   const { id } = await params
@@ -26,12 +25,12 @@ export async function POST(request: NextRequest, { params }: Ctx) {
       throw new AcademicError(400, 'Request body must be a JSON object')
     }
     const o = body as Record<string, unknown>
-    const extra = Object.keys(o).filter((k) => k !== 'asaId')
+    const extra = Object.keys(o).filter((k) => k !== 'txId')
     if (extra.length) throw new AcademicError(400, `Unknown field(s): ${extra.join(', ')}`)
-    return withUnsignedTxns(repo.recordMint(existing.id, o.asaId, session.email))
+    return repo.recordSealed(existing.id, o.txId, session.email)
   })
 }
 
 export async function DELETE(request: NextRequest) {
-  return studentMethodNotAllowed(request, 'Badges cannot be deleted or revoked.', 'POST')
+  return studentMethodNotAllowed(request, 'metaBADGEs cannot be deleted or revoked.', 'POST')
 }

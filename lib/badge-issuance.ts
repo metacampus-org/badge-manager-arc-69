@@ -1,37 +1,49 @@
 /**
- * Badge issuance: approve an on-chain badge request and queue the unsigned
- * ARC-69 mint and delivery (proposal v3).
+ * Badge issuance: approve an on-chain badge request and queue the unsigned seal group
+ * that turns a blank mC Token into a metaBADGE.
  *
- * Nothing here signs or sends. The Badge Manager builds and stores the
- * transactions; a human signs them with the issuer wallet. Agents never hold
- * issuer or Treasury keys.
+ * Nothing here signs or sends. The Badge Manager builds and stores the transactions; a human
+ * signs them with the issuer wallet. Agents never hold issuer or Treasury keys.
  *
- * Lifecycle (no revocation, no delete, no unfreeze):
- *   mint_queued      approve built the ARC-69 note and the unsigned acfg create
- *   delivery_queued  the human-signed mint's ASA id was recorded; the unsigned
- *                    3-transaction delivery group is ready:
- *                      [0] axfer issuer -> student, 1 unit
- *                      [1] afrz freeze the student's holding (frozen = true)
- *                      [2] acfg clear freeze AND manager (reserve, clawback stay empty)
- *                    The afrz must precede the acfg: once freeze is empty nobody
- *                    can freeze or unfreeze, so the holding stays frozen for good.
+ * Flow (no revocation, no delete, no unfreeze):
+ *   1. The Treasury pre-mints blank mC Tokens (blank-mc-tokens.ts): total 1, decimals 0, no note.
+ *   2. Approving a request reserves ONE available blank mC Token for that campus/issuer
+ *      (atomically) and stores the unsigned seal group, status `seal_queued`:
+ *        [0] acfg  reconfigure the reserved blank mC Token with the ARC-69 note (the seal:
+ *                  student hash, course, session_asa, SLOs, request id, term, institution).
+ *                  Restates manager, freeze, clawback = issuer exactly as at the blank mint
+ *                  (an acfg that omits a role clears it), reserve stays empty.
+ *        [1] axfer 1 unit issuer -> student (the student must already be opted in)
+ *        [2] afrz  freeze the student's holding (frozen = true)
+ *      One atomic group, all sent by the issuer.
+ *   3. After a human signs and sends it, POST .../sealed records the txId: status `sealed`.
+ *      Only a sealed token is called a metaBADGE.
  *
- * The student must already have opted in to the ASA (signed in mC Wallet,
- * paid for by the Treasury seed) before the delivery group is sent.
+ * INTERIM, TESTNET ONLY (see issuance-network.ts): manager, freeze and clawback stay = Treasury.
+ * On TestNet the Treasury can still edit the note or unfreeze. This is a known gap. The seal
+ * does NOT clear manager, freeze or clawback.
+ * TODO(George): lost-wallet reissue = a clawback restricted to moving the badge to the same
+ * student's new wallet. Clearing the manager would make clawback permanent and close that
+ * decision. MainNet is blocked until account recovery is decided (deferred; no accounts yet).
+ *
+ * Terminology: a course is taught as one or more sessions per term. The per-session SLO text
+ * ASA is the session ASA (`session_asa` in the note). An approved SLO or curriculum change
+ * takes effect in the next session of the same course.
  */
 import algosdk from 'algosdk'
 import { createHash } from 'node:crypto'
 import type Database from 'better-sqlite3'
 import { AcademicError, parseId } from './academic-structure'
+import { assertNotMainnet } from './issuance-network'
 
 export const BADGE_NOTE_SCHEMA = 'metabadge/1' as const
-export const BADGE_UNIT_NAME = 'mBADGE' as const
 /** ARC-69 notes must fit in the 1 KB note field. */
 export const MAX_BADGE_NOTE_BYTES = 1024
 export const REQUEST_HASH_RE = /^[0-9a-f]{48}$/
 const TERM_RE = /^[A-Za-z0-9][A-Za-z0-9 ._:-]{0,31}$/
+const TX_ID_RE = /^[A-Z2-7]{52}$/
 
-export type IssuanceStatus = 'mint_queued' | 'delivery_queued'
+export type IssuanceStatus = 'seal_queued' | 'sealed'
 
 export interface Arc69Note {
   standard: 'arc69'
@@ -44,41 +56,34 @@ export interface Arc69Note {
     course_id: string
     term: string
     request_id: string
+    student_hash: string
+    session_asa: number
     slo_sha256: string
     slo: string[]
   }
 }
 
-export interface UnsignedMint {
-  type: 'acfg'
-  action: 'create'
-  from: string
-  total: 1
-  decimals: 0
-  defaultFrozen: false
-  unitName: string
-  assetName: string
-  manager: string
-  freeze: string
-  reserve: ''
-  clawback: ''
-  noteJson: string
-  noteBytes: number
-  network: string
-  signed: false
-  instruction: string
-}
+export type UnsignedSealStep =
+  | {
+      index: 0
+      type: 'acfg'
+      from: string
+      assetId: number
+      manager: string
+      freeze: string
+      clawback: string
+      reserve: ''
+      noteJson: string
+      noteBytes: number
+    }
+  | { index: 1; type: 'axfer'; from: string; to: string; assetId: number; amount: 1 }
+  | { index: 2; type: 'afrz'; from: string; target: string; assetId: number; frozen: true }
 
-export type UnsignedDeliveryStep =
-  | { index: 0; type: 'axfer'; from: string; to: string; assetId: number; amount: 1 }
-  | { index: 1; type: 'afrz'; from: string; target: string; assetId: number; frozen: true }
-  | { index: 2; type: 'acfg'; from: string; assetId: number; manager: ''; freeze: ''; reserve: ''; clawback: '' }
-
-export interface UnsignedDeliveryGroup {
+export interface UnsignedSealGroup {
   atomic: true
   network: string
   signed: false
-  steps: UnsignedDeliveryStep[]
+  steps: UnsignedSealStep[]
   instruction: string
 }
 
@@ -88,20 +93,22 @@ export interface BadgeIssuanceRecord {
   requestHash: string
   studentRowId: number
   courseId: number
+  sessionAsa: number
   walletAddress: string
   issuerAddress: string
   term: string
   hashVerified: boolean
   status: IssuanceStatus
   note: Arc69Note
-  mint: UnsignedMint
-  asaId: number | null
-  delivery: UnsignedDeliveryGroup | null
+  /** ASA id of the reserved blank mC Token (becomes the metaBADGE once sealed). */
+  asaId: number
+  seal: UnsignedSealGroup
   network: string
   approvedAt: string
   approvedBy: string | null
-  mintRecordedAt: string | null
-  mintRecordedBy: string | null
+  sealTxId: string | null
+  sealedAt: string | null
+  sealedBy: string | null
 }
 
 /** The CourseObject mC Wallet hashes into the request id (BadgeID.swift). */
@@ -161,12 +168,28 @@ export function validateSlo(raw: unknown): string[] {
   return (raw as string[]).map((s) => s.trim()).filter(Boolean)
 }
 
+export function validateSessionAsa(raw: unknown): number {
+  if (typeof raw !== 'number' || !Number.isSafeInteger(raw) || raw <= 0) {
+    throw new AcademicError(400, 'sessionAsa must be a positive integer ASA id')
+  }
+  return raw
+}
+
+export function validateTxId(raw: unknown): string {
+  if (typeof raw !== 'string' || !TX_ID_RE.test(raw.trim())) {
+    throw new AcademicError(400, 'txId must be a 52-character Algorand transaction id')
+  }
+  return raw.trim()
+}
+
 export function buildArc69Note(input: {
   institutionId: string
   courseCode: string
   courseName: string
   term: string
   requestHash: string
+  studentHash: string
+  sessionAsa: number
   slo: string[]
   externalUrl?: string
 }): { note: Arc69Note; json: string; bytes: number } {
@@ -180,6 +203,8 @@ export function buildArc69Note(input: {
       course_id: `${input.institutionId}:${input.courseCode}`,
       term: input.term,
       request_id: input.requestHash,
+      student_hash: input.studentHash,
+      session_asa: input.sessionAsa,
       slo_sha256: sha256Hex(canonicalJson(input.slo)),
       slo: input.slo,
     },
@@ -195,86 +220,66 @@ export function buildArc69Note(input: {
   return { note, json, bytes }
 }
 
-function assetNameFor(courseCode: string): string {
-  // ASA names are at most 32 bytes.
-  let name = courseCode
-  while (Buffer.byteLength(name, 'utf8') > 32) name = name.slice(0, -1)
-  return name
-}
-
-export function buildUnsignedMint(opts: {
-  issuer: string
-  courseCode: string
-  noteJson: string
-  network: string
-}): UnsignedMint {
-  return {
-    type: 'acfg',
-    action: 'create',
-    from: opts.issuer,
-    total: 1,
-    decimals: 0,
-    defaultFrozen: false,
-    unitName: BADGE_UNIT_NAME,
-    assetName: assetNameFor(opts.courseCode),
-    manager: opts.issuer,
-    freeze: opts.issuer,
-    reserve: '',
-    clawback: '',
-    noteJson: opts.noteJson,
-    noteBytes: Buffer.byteLength(opts.noteJson, 'utf8'),
-    network: opts.network,
-    signed: false,
-    instruction:
-      'A human signs this ASA create with the issuer wallet. Clawback is never set. Record the new ASA id afterwards to queue delivery.',
-  }
-}
-
-export function buildUnsignedDeliveryGroup(opts: {
+/**
+ * The unsigned seal group for one reserved blank mC Token. Order matters:
+ * [0] acfg (note) then [1] axfer then [2] afrz. Refuses on MainNet.
+ * The acfg restates manager, freeze and clawback = issuer, exactly as at the blank mint,
+ * because an acfg that omits a role clears it. Reserve stays empty.
+ */
+export function buildUnsignedSealGroup(opts: {
   issuer: string
   student: string
   assetId: number
+  noteJson: string
   network: string
-}): UnsignedDeliveryGroup {
+}): UnsignedSealGroup {
+  assertNotMainnet(opts.network)
   return {
     atomic: true,
     network: opts.network,
     signed: false,
     steps: [
-      { index: 0, type: 'axfer', from: opts.issuer, to: opts.student, assetId: opts.assetId, amount: 1 },
-      { index: 1, type: 'afrz', from: opts.issuer, target: opts.student, assetId: opts.assetId, frozen: true },
-      { index: 2, type: 'acfg', from: opts.issuer, assetId: opts.assetId, manager: '', freeze: '', reserve: '', clawback: '' },
+      {
+        index: 0,
+        type: 'acfg',
+        from: opts.issuer,
+        assetId: opts.assetId,
+        manager: opts.issuer,
+        freeze: opts.issuer,
+        // TODO(George): lost-wallet reissue = clawback restricted to the same student's new wallet.
+        // Do not clear clawback or manager until that is decided (see issuance-network.ts).
+        clawback: opts.issuer,
+        reserve: '',
+        noteJson: opts.noteJson,
+        noteBytes: Buffer.byteLength(opts.noteJson, 'utf8'),
+      },
+      { index: 1, type: 'axfer', from: opts.issuer, to: opts.student, assetId: opts.assetId, amount: 1 },
+      { index: 2, type: 'afrz', from: opts.issuer, target: opts.student, assetId: opts.assetId, frozen: true },
     ],
     instruction:
-      'The student must opt in first. A human signs all three with the issuer wallet as one atomic group, in this order: transfer, freeze, then clear freeze and manager. After it confirms nobody can unfreeze, change or destroy the badge.',
+      'The student must opt in first. A human signs all three with the issuer wallet as one atomic group, in this order: seal the blank mC Token with its ARC-69 note, transfer it to the student, freeze the student holding. After it confirms, record the transaction id. Interim TestNet only: the Treasury keeps manager, freeze and clawback.',
   }
 }
 
-/** Real algosdk transactions for the mint (unsigned). For wallets and simulation. */
-export function mintTxn(mint: UnsignedMint, params: algosdk.SuggestedParams): algosdk.Transaction {
-  return algosdk.makeAssetCreateTxnWithSuggestedParamsFromObject({
-    sender: mint.from,
-    total: 1,
-    decimals: 0,
-    defaultFrozen: false,
-    unitName: mint.unitName,
-    assetName: mint.assetName,
-    manager: mint.manager,
-    freeze: mint.freeze,
-    reserve: undefined,
-    clawback: undefined,
-    note: new TextEncoder().encode(mint.noteJson),
-    suggestedParams: params,
-  })
-}
-
-/** Real algosdk transactions for the delivery group (unsigned, group id assigned). */
-export function deliveryTxns(group: UnsignedDeliveryGroup, params: algosdk.SuggestedParams): algosdk.Transaction[] {
-  const [send, freeze, lock] = group.steps
-  if (send.type !== 'axfer' || freeze.type !== 'afrz' || lock.type !== 'acfg') {
-    throw new AcademicError(500, 'Delivery group is out of order')
+/** Real algosdk transactions for the seal group (unsigned, one group id). For wallets and simulation. */
+export function sealTxns(group: UnsignedSealGroup, params: algosdk.SuggestedParams): algosdk.Transaction[] {
+  assertNotMainnet(group.network)
+  const [seal, send, freeze] = group.steps
+  if (seal?.type !== 'acfg' || send?.type !== 'axfer' || freeze?.type !== 'afrz') {
+    throw new AcademicError(500, 'Seal group is out of order')
   }
   const txns = [
+    algosdk.makeAssetConfigTxnWithSuggestedParamsFromObject({
+      sender: seal.from,
+      assetIndex: seal.assetId,
+      manager: seal.manager,
+      freeze: seal.freeze,
+      clawback: seal.clawback,
+      reserve: undefined,
+      note: new TextEncoder().encode(seal.noteJson),
+      strictEmptyAddressChecking: false,
+      suggestedParams: params,
+    }),
     algosdk.makeAssetTransferTxnWithSuggestedParamsFromObject({
       sender: send.from,
       receiver: send.to,
@@ -287,16 +292,6 @@ export function deliveryTxns(group: UnsignedDeliveryGroup, params: algosdk.Sugge
       assetIndex: freeze.assetId,
       freezeTarget: freeze.target,
       frozen: true,
-      suggestedParams: params,
-    }),
-    algosdk.makeAssetConfigTxnWithSuggestedParamsFromObject({
-      sender: lock.from,
-      assetIndex: lock.assetId,
-      manager: undefined,
-      reserve: undefined,
-      freeze: undefined,
-      clawback: undefined,
-      strictEmptyAddressChecking: false,
       suggestedParams: params,
     }),
   ]
@@ -312,21 +307,19 @@ export function encodeUnsigned(txns: algosdk.Transaction[]): string[] {
 // Store (SQLite; same table shape for the Postgres adapter)
 // ---------------------------------------------------------------------------
 
-type Row = Omit<BadgeIssuanceRecord, 'note' | 'mint' | 'delivery' | 'hashVerified'> & {
+type Row = Omit<BadgeIssuanceRecord, 'note' | 'seal' | 'hashVerified'> & {
   noteJson: string
-  mintJson: string
-  deliveryJson: string | null
+  sealJson: string
   hashVerified: number
 }
 
 function fromRow(r: Row): BadgeIssuanceRecord {
-  const { noteJson, mintJson, deliveryJson, hashVerified, ...rest } = r
+  const { noteJson, sealJson, hashVerified, ...rest } = r
   return {
     ...rest,
     hashVerified: hashVerified === 1,
     note: JSON.parse(noteJson) as Arc69Note,
-    mint: JSON.parse(mintJson) as UnsignedMint,
-    delivery: deliveryJson ? (JSON.parse(deliveryJson) as UnsignedDeliveryGroup) : null,
+    seal: JSON.parse(sealJson) as UnsignedSealGroup,
   }
 }
 
@@ -357,71 +350,99 @@ export class BadgeIssuanceRepo {
     return row ? fromRow(row) : null
   }
 
-  /** Approve a request: store the note and unsigned mint. One issuance per request per campus. */
+  /**
+   * Approve a request: in ONE SQLite transaction, reserve one available blank mC Token for this
+   * campus and issuer, build the seal group for it, and store the issuance (`seal_queued`).
+   * One issuance per request per campus. 409 if the pool has no blank mC Token left.
+   */
   approve(input: {
     campusId: number
     requestHash: string
     studentRowId: number
     courseId: number
+    sessionAsa: number
     walletAddress: string
     issuerAddress: string
     term: string
     hashVerified: boolean
     note: Arc69Note
-    mint: UnsignedMint
+    noteJson: string
     network: string
     approvedBy?: string | null
   }): BadgeIssuanceRecord {
-    if (this.findByRequest(input.campusId, input.requestHash)) {
-      throw new AcademicError(409, 'This badge request is already approved on this campus')
-    }
-    const r = this.db
-      .prepare(
-        `INSERT INTO badge_issuances
-          (campusId, requestHash, studentRowId, courseId, walletAddress, issuerAddress, term, hashVerified,
-           status, noteJson, mintJson, network, approvedAt, approvedBy)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'mint_queued', ?, ?, ?, ?, ?)`
-      )
-      .run(
-        input.campusId,
-        input.requestHash,
-        input.studentRowId,
-        input.courseId,
-        input.walletAddress,
-        input.issuerAddress,
-        input.term,
-        input.hashVerified ? 1 : 0,
-        JSON.stringify(input.note),
-        JSON.stringify(input.mint),
-        input.network,
-        now(),
-        input.approvedBy ?? null
-      )
-    return this.get(Number(r.lastInsertRowid))
+    assertNotMainnet(input.network)
+    const run = this.db.transaction((): number => {
+      if (this.findByRequest(input.campusId, input.requestHash)) {
+        throw new AcademicError(409, 'This badge request is already approved on this campus')
+      }
+      // Prefer chain-verified blank mC Tokens, then the oldest.
+      const token = this.db
+        .prepare(
+          `SELECT id, asaId FROM blank_mc_tokens
+           WHERE campusId = ? AND issuerAddress = ? AND status = 'available'
+           ORDER BY chainVerified DESC, id ASC LIMIT 1`
+        )
+        .get(input.campusId, input.issuerAddress) as { id: number; asaId: number } | undefined
+      if (!token) throw new AcademicError(409, 'No blank mC Token available; mint more first')
+      const seal = buildUnsignedSealGroup({
+        issuer: input.issuerAddress,
+        student: input.walletAddress,
+        assetId: token.asaId,
+        noteJson: input.noteJson,
+        network: input.network,
+      })
+      const r = this.db
+        .prepare(
+          `INSERT INTO badge_issuances
+            (campusId, requestHash, studentRowId, courseId, sessionAsa, walletAddress, issuerAddress, term, hashVerified,
+             status, noteJson, asaId, sealJson, network, approvedAt, approvedBy)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'seal_queued', ?, ?, ?, ?, ?, ?)`
+        )
+        .run(
+          input.campusId,
+          input.requestHash,
+          input.studentRowId,
+          input.courseId,
+          input.sessionAsa,
+          input.walletAddress,
+          input.issuerAddress,
+          input.term,
+          input.hashVerified ? 1 : 0,
+          JSON.stringify(input.note),
+          token.asaId,
+          JSON.stringify(seal),
+          input.network,
+          now(),
+          input.approvedBy ?? null
+        )
+      const issuanceId = Number(r.lastInsertRowid)
+      const upd = this.db
+        .prepare(`UPDATE blank_mc_tokens SET status = 'reserved', issuanceId = ? WHERE id = ? AND status = 'available'`)
+        .run(issuanceId, token.id)
+      if (upd.changes !== 1) throw new AcademicError(409, 'No blank mC Token available; mint more first')
+      return issuanceId
+    })
+    return this.get(run())
   }
 
-  /** Record the ASA id of the human-signed mint and queue the unsigned delivery group. */
-  recordMint(id: number, rawAsaId: unknown, recordedBy?: string | null): BadgeIssuanceRecord {
+  /** Record the transaction id of the human-signed seal group. The reserved blank mC Token becomes a metaBADGE. */
+  recordSealed(id: number, rawTxId: unknown, sealedBy?: string | null): BadgeIssuanceRecord {
     const existing = this.get(id)
-    const asaId = parseId(rawAsaId, 'asaId')
-    if (existing.status !== 'mint_queued') {
-      if (existing.asaId === asaId) return existing
-      throw new AcademicError(409, 'This badge already has an ASA id recorded; it cannot be changed')
+    const txId = validateTxId(rawTxId)
+    if (existing.status === 'sealed') {
+      if (existing.sealTxId === txId) return existing
+      throw new AcademicError(409, 'This metaBADGE is already sealed; the transaction id cannot be changed')
     }
-    const taken = this.db.prepare('SELECT id FROM badge_issuances WHERE asaId = ?').get(asaId)
-    if (taken) throw new AcademicError(409, 'That ASA id is already recorded for another badge')
-    const delivery = buildUnsignedDeliveryGroup({
-      issuer: existing.issuerAddress,
-      student: existing.walletAddress,
-      assetId: asaId,
-      network: existing.network,
-    })
-    this.db
-      .prepare(
-        `UPDATE badge_issuances SET status = 'delivery_queued', asaId = ?, deliveryJson = ?, mintRecordedAt = ?, mintRecordedBy = ?
-         WHERE id = ? AND status = 'mint_queued'`
-      )
-      .run(asaId, JSON.stringify(delivery), now(), recordedBy ?? null, id)
+    this.db.transaction(() => {
+      const upd = this.db
+        .prepare(
+          `UPDATE badge_issuances SET status = 'sealed', sealTxId = ?, sealedAt = ?, sealedBy = ?
+           WHERE id = ? AND status = 'seal_queued'`
+        )
+        .run(txId, now(), sealedBy ?? null, id)
+      if (upd.changes !== 1) throw new AcademicError(409, 'This issuance is not waiting for a seal')
+      this.db.prepare(`UPDATE blank_mc_tokens SET status = 'sealed' WHERE issuanceId = ?`).run(id)
+    })()
     return this.get(id)
   }
 }

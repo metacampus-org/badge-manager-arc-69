@@ -8,7 +8,7 @@ import type Database from 'better-sqlite3'
  *   1 = adds campuses, departments, courses
  *   2 = adds archivedAt on campuses, departments and courses
  *   3 = unique name/code indexes ignore archived rows; students + treasury_seeds
- *   4 = badge_issuances (approved badge requests: unsigned ARC-69 mint + delivery)
+ *   4 = blank_mc_tokens (Treasury pool) + badge_issuances (approved requests: unsigned seal group)
  * Every statement is CREATE ... IF NOT EXISTS or ADD COLUMN if missing, so
  * running this on any database (new, old or already migrated) is safe and
  * never touches existing rows.
@@ -139,31 +139,47 @@ export function ensureAcademicSchema(db: Database.Database): void {
         ON treasury_seeds(campusId, studentHash);
       CREATE INDEX IF NOT EXISTS idx_treasury_seeds_campus ON treasury_seeds(campusId);
 
+      CREATE TABLE IF NOT EXISTS blank_mc_tokens (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        campusId INTEGER NOT NULL REFERENCES campuses(id) ON DELETE RESTRICT,
+        asaId INTEGER NOT NULL,
+        issuerAddress TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'available' CHECK (status IN ('available', 'reserved', 'sealed')),
+        issuanceId INTEGER,
+        chainVerified INTEGER NOT NULL DEFAULT 0,
+        network TEXT NOT NULL,
+        recordedAt TEXT NOT NULL,
+        recordedBy TEXT
+      );
+      CREATE UNIQUE INDEX IF NOT EXISTS ux_blank_mc_tokens_asa ON blank_mc_tokens(asaId);
+      CREATE INDEX IF NOT EXISTS idx_blank_mc_tokens_pool
+        ON blank_mc_tokens(campusId, issuerAddress, status);
+
       CREATE TABLE IF NOT EXISTS badge_issuances (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         campusId INTEGER NOT NULL REFERENCES campuses(id) ON DELETE RESTRICT,
         requestHash TEXT NOT NULL,
         studentRowId INTEGER NOT NULL REFERENCES students(id) ON DELETE RESTRICT,
         courseId INTEGER NOT NULL REFERENCES courses(id) ON DELETE RESTRICT,
+        sessionAsa INTEGER NOT NULL,
         walletAddress TEXT NOT NULL,
         issuerAddress TEXT NOT NULL,
         term TEXT NOT NULL,
         hashVerified INTEGER NOT NULL DEFAULT 0,
-        status TEXT NOT NULL CHECK (status IN ('mint_queued', 'delivery_queued')),
+        status TEXT NOT NULL CHECK (status IN ('seal_queued', 'sealed')),
         noteJson TEXT NOT NULL,
-        mintJson TEXT NOT NULL,
-        asaId INTEGER,
-        deliveryJson TEXT,
+        asaId INTEGER NOT NULL,
+        sealJson TEXT NOT NULL,
         network TEXT NOT NULL,
         approvedAt TEXT NOT NULL,
         approvedBy TEXT,
-        mintRecordedAt TEXT,
-        mintRecordedBy TEXT
+        sealTxId TEXT,
+        sealedAt TEXT,
+        sealedBy TEXT
       );
       CREATE UNIQUE INDEX IF NOT EXISTS ux_badge_issuances_campus_request
         ON badge_issuances(campusId, requestHash);
-      CREATE UNIQUE INDEX IF NOT EXISTS ux_badge_issuances_asa
-        ON badge_issuances(asaId) WHERE asaId IS NOT NULL;
+      CREATE UNIQUE INDEX IF NOT EXISTS ux_badge_issuances_asa ON badge_issuances(asaId);
       CREATE INDEX IF NOT EXISTS idx_badge_issuances_campus ON badge_issuances(campusId);
     `)
     if (current < ACADEMIC_SCHEMA_VERSION) {

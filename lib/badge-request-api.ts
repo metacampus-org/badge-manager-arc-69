@@ -2,10 +2,11 @@
  * Badge-request queue and approval for the Badge Manager (web and iOS).
  *
  * Requests come from the badge app on chain (create_badge_request, read via
- * algod + indexer). Approving one stores an off-chain issuance and returns the
- * unsigned ARC-69 mint; recording the signed mint's ASA id returns the unsigned
- * delivery group. Nothing is signed or sent here. Deps are injected so the
- * logic can be tested without a network.
+ * algod + indexer). Approving one reserves a blank mC Token from the Treasury pool and
+ * stores the unsigned seal group [acfg note, axfer to student, afrz]; recording the
+ * signed group's transaction id marks the metaBADGE sealed. Nothing is signed or sent
+ * here. TestNet only for now (see issuance-network.ts). Deps are injected so the logic
+ * can be tested without a network.
  */
 import { AcademicError, parseId } from './academic-structure'
 import type { ChainBadgeRequest, ChainQueueResult } from './badge-chain-queue'
@@ -15,11 +16,12 @@ import {
   type CourseObject,
   badgeRequestId,
   buildArc69Note,
-  buildUnsignedMint,
+  validateSessionAsa,
   validateRequestHash,
   validateSlo,
   validateTerm,
 } from './badge-issuance'
+import { assertNotMainnet } from './issuance-network'
 import type { CatalogStore } from './storage/types'
 import type { StudentRecord, StudentStore } from './storage/student-types'
 
@@ -39,7 +41,7 @@ export interface BadgeRequestView {
   requestedAt: number | null
   txId: string | null
   student: Pick<StudentRecord, 'id' | 'studentId' | 'studentHash'> | null
-  issuance: Pick<BadgeIssuanceRecord, 'id' | 'status' | 'asaId' | 'courseId' | 'term' | 'approvedAt'> | null
+  issuance: Pick<BadgeIssuanceRecord, 'id' | 'status' | 'asaId' | 'courseId' | 'sessionAsa' | 'term' | 'approvedAt'> | null
 }
 
 function studentView(s: StudentRecord | null): BadgeRequestView['student'] {
@@ -47,7 +49,7 @@ function studentView(s: StudentRecord | null): BadgeRequestView['student'] {
 }
 
 function issuanceView(i: BadgeIssuanceRecord | null): BadgeRequestView['issuance'] {
-  return i ? { id: i.id, status: i.status, asaId: i.asaId, courseId: i.courseId, term: i.term, approvedAt: i.approvedAt } : null
+  return i ? { id: i.id, status: i.status, asaId: i.asaId, courseId: i.courseId, sessionAsa: i.sessionAsa, term: i.term, approvedAt: i.approvedAt } : null
 }
 
 export async function listBadgeRequests(deps: BadgeRequestDeps, campusId: number) {
@@ -101,7 +103,9 @@ function parseCourseObject(raw: unknown): Omit<CourseObject, 'student_hash'> | n
 }
 
 /**
- * Approve one on-chain request. Body: { campusId, requestHash, courseId, term, slo?, courseObject? }.
+ * Approve one on-chain request. Body: { campusId, requestHash, courseId, term, sessionAsa, slo?, courseObject? }.
+ * sessionAsa is the ASA id of the session's SLO text (note field `session_asa`).
+ * Reserves one blank mC Token (409 if the pool is empty) and queues the unsigned seal group.
  * The requester (the request's on-chain sender) must be linked to an active student on this campus.
  * If courseObject (mC Wallet's CourseObject without student_hash) is given, the request hash must
  * match it with the linked student's hash, or the approve is refused.
@@ -111,14 +115,16 @@ export async function approveBadgeRequest(deps: BadgeRequestDeps, body: unknown,
     throw new AcademicError(400, 'Request body must be a JSON object')
   }
   const o = body as Record<string, unknown>
-  const allowed = new Set(['campusId', 'requestHash', 'courseId', 'term', 'slo', 'courseObject'])
+  const allowed = new Set(['campusId', 'requestHash', 'courseId', 'term', 'sessionAsa', 'slo', 'courseObject'])
   const unknown = Object.keys(o).filter((k) => !allowed.has(k))
   if (unknown.length) throw new AcademicError(400, `Unknown field(s): ${unknown.join(', ')}`)
 
+  assertNotMainnet(deps.network)
   const campusId = parseId(o.campusId, 'campusId')
   const requestHash = validateRequestHash(o.requestHash)
   const courseId = parseId(o.courseId, 'courseId')
   const term = validateTerm(o.term)
+  const sessionAsa = validateSessionAsa(o.sessionAsa)
   const slo = validateSlo(o.slo)
   const courseObject = parseCourseObject(o.courseObject)
 
@@ -170,20 +176,22 @@ export async function approveBadgeRequest(deps: BadgeRequestDeps, body: unknown,
     courseName: course.name,
     term,
     requestHash,
+    studentHash: student.studentHash,
+    sessionAsa,
     slo,
   })
-  const mint = buildUnsignedMint({ issuer, courseCode: course.code, noteJson: json, network: deps.network })
   return deps.issuances.approve({
     campusId,
     requestHash,
     studentRowId: student.id,
     courseId,
+    sessionAsa,
     walletAddress: student.walletAddress as string,
     issuerAddress: issuer,
     term,
     hashVerified,
     note,
-    mint,
+    noteJson: json,
     network: deps.network,
     approvedBy,
   })

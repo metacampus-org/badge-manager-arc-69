@@ -6,6 +6,7 @@ import { createSqliteStudentStore } from './sqlite-student-store'
 import type { CatalogStore } from './types'
 import type { StudentStore } from './student-types'
 import type { BadgeIssuanceRepo } from '../badge-issuance'
+import type { BlankMcTokenRepo } from '../blank-mc-tokens'
 import { AcademicError } from '../academic-structure'
 import { POSTGRES_CATALOG_NOT_IMPLEMENTED } from './postgres-catalog-store'
 
@@ -82,7 +83,7 @@ export function resetStudentStoreForTests(): void {
   studentStore = null
 }
 
-// Badge issuances (approved badge requests → unsigned ARC-69 mint + delivery)
+// Badge issuances (approved badge requests → unsigned seal group) and the blank mC Token pool
 export { BadgeIssuanceRepo } from '../badge-issuance'
 let badgeIssuanceStore: BadgeIssuanceRepo | null = null
 
@@ -97,4 +98,20 @@ export function getBadgeIssuanceStore(): BadgeIssuanceRepo {
 
 export function resetBadgeIssuanceStoreForTests(): void {
   badgeIssuanceStore = null
+}
+
+export { BlankMcTokenRepo } from '../blank-mc-tokens'
+let blankMcTokenStore: BlankMcTokenRepo | null = null
+
+export function getBlankMcTokenStore(): BlankMcTokenRepo {
+  const url = process.env.DATABASE_URL
+  if (typeof url === 'string' && url.trim()) {
+    throw new AcademicError(501, POSTGRES_CATALOG_NOT_IMPLEMENTED)
+  }
+  if (!blankMcTokenStore) blankMcTokenStore = getSQLiteService().getBlankMcTokenRepo()
+  return blankMcTokenStore
+}
+
+export function resetBlankMcTokenStoreForTests(): void {
+  blankMcTokenStore = null
 }

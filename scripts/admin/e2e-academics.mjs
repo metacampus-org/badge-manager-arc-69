@@ -5,7 +5,7 @@
  * Starts `next start` itself (run `npm run build` first) against a COPY of an
  * old-schema SQLite database, then checks:
  *   - migration: the copy gains campuses/departments/courses/students and
- *     archivedAt, badge_issuances (user_version 4); existing transcripts / university_signups survive
+ *     archivedAt, blank_mc_tokens, badge_issuances (user_version 4); existing transcripts / university_signups survive
  *   - the 401 guard on /api/admin/* (no session, bad signature, expired token)
  *   - CRUD + archive/unarchive, filters, includeArchived, and DELETE → 405
  *   - student import/create/link, treasury seed queue, campus-scoped 403s
@@ -306,6 +306,21 @@ try {
   ok((await call("DELETE", "/api/badge-requests")).status === 405, "DELETE /api/badge-requests → 405")
   ok((await call("DELETE", "/api/badge-requests/1")).status === 405, "DELETE /api/badge-requests/:id → 405")
   ok((await call("POST", "/api/badge-requests/approve", { body: { campusId: 1, requestHash: "bad" } })).status === 400, "approve with a bad hash → 400")
+  ok((await call("POST", "/api/badge-requests/1/sealed", { token: null, body: {} })).status === 401, "POST /api/badge-requests/:id/sealed without session → 401")
+  ok((await call("DELETE", "/api/badge-requests/1/sealed")).status === 405, "DELETE /api/badge-requests/:id/sealed → 405")
+  ok((await call("POST", "/api/badge-requests/1/sealed", { body: { txId: "x" } })).status === 404, "sealed on an unknown issuance → 404")
+  // Blank mC Token pool (Treasury): admin-only, no delete, nothing stored without an ASA id
+  ok((await call("GET", `/api/treasury/blank-mc-tokens?campusId=${north.data.id}`, { token: null })).status === 401, "GET /api/treasury/blank-mc-tokens without session → 401")
+  ok((await call("POST", "/api/treasury/blank-mc-tokens", { token: null, body: {} })).status === 401, "POST /api/treasury/blank-mc-tokens without session → 401")
+  ok((await call("POST", "/api/treasury/blank-mc-tokens/mint-plan", { token: null, body: {} })).status === 401, "POST /api/treasury/blank-mc-tokens/mint-plan without session → 401")
+  ok((await call("DELETE", "/api/treasury/blank-mc-tokens")).status === 405, "DELETE /api/treasury/blank-mc-tokens → 405")
+  ok((await call("DELETE", "/api/treasury/blank-mc-tokens/mint-plan")).status === 405, "DELETE /api/treasury/blank-mc-tokens/mint-plan → 405")
+  const emptyPool = await call("GET", `/api/treasury/blank-mc-tokens?campusId=${north.data.id}`)
+  ok(emptyPool.status === 200 && emptyPool.data.summary.total === 0 && emptyPool.data.tokens.length === 0, "blank mC Token pool starts empty")
+  ok((await call("GET", "/api/treasury/blank-mc-tokens")).status === 400, "pool list without campusId → 400")
+  ok((await call("POST", "/api/treasury/blank-mc-tokens/mint-plan", { body: { campusId: north.data.id, count: 21 } })).status === 400, "mint plan over the cap of 20 → 400")
+  ok((await call("POST", "/api/treasury/blank-mc-tokens/mint-plan", { body: { campusId: north.data.id, count: 2 } })).status === 409, "mint plan without a Treasury address → 409")
+  ok((await call("POST", "/api/treasury/blank-mc-tokens", { body: { campusId: north.data.id, asaId: 700001 } })).status === 409, "record blank mC Token without a Treasury address → 409")
   ok((await call("GET", `/api/students/${st1.data.id}`)).status === 200, "student still there after DELETE attempt")
   const treasury = await call("GET", `/api/treasury?campusId=${north.data.id}`)
   ok(treasury.status === 200 && treasury.data.balances.treasuryConfigured === false && treasury.data.balances.mcToken === "not configured", "treasury page shows not configured when address and ASA id are unset")
@@ -337,7 +352,7 @@ try {
 
 // Migration result on the copy
 const after = snapshot(dbCopy)
-ok(["campuses", "departments", "courses", "students", "treasury_seeds", "badge_issuances"].every((t) => after.tables.includes(t)), "copy gained catalog, students, treasury_seeds and badge_issuances tables")
+ok(["campuses", "departments", "courses", "students", "treasury_seeds", "blank_mc_tokens", "badge_issuances"].every((t) => after.tables.includes(t)), "copy gained catalog, students, treasury_seeds, blank_mc_tokens and badge_issuances tables")
 ok(after.version === 4, "PRAGMA user_version is 4 after migration", `${after.version}`)
 ok(JSON.stringify(after.transcripts) === JSON.stringify(before.transcripts) && after.transcripts.length >= 1, `existing transcripts row(s) unchanged (${after.transcripts.length})`)
 ok(JSON.stringify(after.signups) === JSON.stringify(before.signups) && after.signups.length >= 1, `existing university_signups row(s) unchanged (${after.signups.length})`)
@@ -378,6 +393,13 @@ try {
   ok(roArchive.status === 200 && roArchive.data.archivedAt, "DEMO_READ_ONLY=true still allows archive")
   const blockedApprove = await call("POST", "/api/badge-requests/approve", { body: {} })
   ok(blockedApprove.status === 503 && blockedApprove.json.readOnly === true, "DEMO_READ_ONLY=true blocks POST /api/badge-requests/approve → 503")
+  const blockedSealed = await call("POST", "/api/badge-requests/1/sealed", { body: {} })
+  ok(blockedSealed.status === 503 && blockedSealed.json.readOnly === true, "DEMO_READ_ONLY=true blocks POST /api/badge-requests/:id/sealed → 503")
+  // Blank mC Token bookkeeping stays open like seeds (admin session still required); approve is what stays blocked.
+  const roPlan = await call("POST", "/api/treasury/blank-mc-tokens/mint-plan", { body: { campusId: roCampus.data.id, count: 1 } })
+  ok(roPlan.status === 409 && !roPlan.json.readOnly, "DEMO_READ_ONLY=true still allows POST /api/treasury/blank-mc-tokens/mint-plan (409 here only because no Treasury is configured)", `${roPlan.status}`)
+  const roRecord = await call("POST", "/api/treasury/blank-mc-tokens", { body: { campusId: roCampus.data.id, asaId: 700001 } })
+  ok(roRecord.status === 409 && !roRecord.json.readOnly, "DEMO_READ_ONLY=true still allows POST /api/treasury/blank-mc-tokens (unsigned bookkeeping)", `${roRecord.status}`)
   const blockedMint = await call("POST", "/api/blockchain/mint-badge", { body: {} })
   ok(blockedMint.status === 503 && blockedMint.json.readOnly === true, "DEMO_READ_ONLY=true still blocks POST /api/blockchain/mint-badge → 503")
   const blockedSave = await call("POST", "/api/storage/save", { body: {} })

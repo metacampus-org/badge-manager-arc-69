@@ -7,6 +7,7 @@ import { isValidEduEmail, EDU_EMAIL_ERROR } from './edu-email';
 import { ensureAcademicSchema, AcademicStructureRepo } from './academic-structure';
 import { StudentRecordsRepo } from './student-records';
 import { BadgeIssuanceRepo } from './badge-issuance';
+import { BlankMcTokenRepo } from './blank-mc-tokens';
 
 // Type definitions
 export interface Course {
@@ -212,6 +213,10 @@ export class SQLiteService {
 
   getBadgeIssuanceRepo(): BadgeIssuanceRepo {
     return new BadgeIssuanceRepo(this.db);
+  }
+
+  getBlankMcTokenRepo(): BlankMcTokenRepo {
+    return new BlankMcTokenRepo(this.db);
   }
 
   /**
