@@ -21,7 +21,7 @@ import {
   validateSlo,
   validateTerm,
 } from './badge-issuance'
-import { assertNotMainnet } from './issuance-network'
+import { assertNotMainnet, confirmNotMainnetParams, type GenesisParams } from './issuance-network'
 import type { CatalogStore } from './storage/types'
 import type { StudentRecord, StudentStore } from './storage/student-types'
 
@@ -33,6 +33,8 @@ export interface BadgeRequestDeps {
   issuerForCampus: (campus: { id: number; code: string }) => string | null
   studentIdVerify: boolean
   network: string
+  /** algod params (genesis id/hash). Checked before an approval is persisted; MainNet → 409, unreachable → 503. */
+  fetchParams: () => Promise<GenesisParams>
 }
 
 export interface BadgeRequestView {
@@ -184,6 +186,9 @@ export async function approveBadgeRequest(deps: BadgeRequestDeps, body: unknown,
     sessionAsa,
     slo,
   })
+  // MainNet genesis guard (id or hash) BEFORE persisting: on refusal no issuance is stored and
+  // no blank mC Token is reserved. Fails closed (503) if algod params cannot be read.
+  await confirmNotMainnetParams(deps.fetchParams)
   return deps.issuances.approve({
     campusId,
     requestHash,

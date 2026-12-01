@@ -125,6 +125,7 @@ async function main() {
     issuerForCampus: () => issuer,
     studentIdVerify: false,
     network: 'testnet',
+    fetchParams: async () => params,
     ...over,
   })
 
@@ -144,6 +145,7 @@ async function main() {
     pool,
     issuerForCampus: () => issuer,
     network: 'testnet',
+    fetchParams: async () => params,
     ...over,
   })
   await rejects(() => approveBadgeRequest(deps(), body, null), 409, 'approve with an empty pool → 409')
@@ -419,6 +421,66 @@ async function main() {
   await rejects(() => sealTxns(g, mainnetParams), 409, 'sealTxns refuses MainNet genesis-id even when the configured name is testnet')
   await rejects(() => sealTxns(g, mainnetHashParams), 409, 'sealTxns refuses the MainNet genesis hash even when genesis-id says testnet')
   await rejects(() => blankMintTxn(bm, mainnetParams), 409, 'blankMintTxn refuses MainNet genesis-id even when the configured name is testnet')
+
+  // --- MainNet genesis guard runs BEFORE anything is persisted (QA e7bc5802) ------------------
+  const byHashOnly: algosdk.SuggestedParams = { ...params, genesisID: '', genesisHash: Buffer.from(MAINNET_GENESIS_HASH_B64, 'base64') }
+  const realMainnet: algosdk.SuggestedParams = { ...params, genesisID: 'mainnet-v1.0', genesisHash: Buffer.from(MAINNET_GENESIS_HASH_B64, 'base64') }
+  const mainnetVariants: Array<[string, algosdk.SuggestedParams]> = [
+    ['MainNet by genesis-id', mainnetParams],
+    ['MainNet by genesis hash', byHashOnly],
+    ['MainNet hash with a testnet genesis-id', mainnetHashParams],
+    ['MainNet id and hash', realMainnet],
+  ]
+  const s4 = students.createStudent({ campusId: north.id, studentId: 'S10004' })
+  const fourth = algosdk.generateAccount().addr.toString()
+  students.linkStudent(s4.id, { studentHash: '0x' + '4d'.repeat(32), walletAddress: fourth })
+  const guardHash = '7'.repeat(48)
+  chain.requests.push({ hash: guardHash, requestedAt: 5, approved: false, approvedAt: null, sender: fourth, txId: 'TX5', round: 13 } as never)
+  const guardToken = await recordBlankMcToken(blankDeps({ readAsset: async () => goodChain }), { campusId: north.id, asaId: 700060 }, null)
+  ok(guardToken.status === 'available', 'guard setup: a fresh available blank mC Token is in the pool')
+  const reservedCount = () => pool.list(north.id).filter((t) => t.status === 'reserved').length
+  const issuanceCount = () => (db.prepare('SELECT COUNT(*) AS n FROM badge_issuances').get() as { n: number }).n
+  const tokenCount = () => (db.prepare('SELECT COUNT(*) AS n FROM blank_mc_tokens').get() as { n: number }).n
+  const guardBody = { ...body, requestHash: guardHash, sessionAsa: 880060 }
+  for (const [label, p] of mainnetVariants) {
+    const beforeIssuances = issuanceCount()
+    const beforeReserved = reservedCount()
+    let fetched = 0
+    await rejects(() => approveBadgeRequest(deps({ fetchParams: async () => { fetched++; return p } }), guardBody, null), 409, `approve: ${label} → 409`)
+    ok(fetched === 1, `approve: ${label} fetched algod params`)
+    ok(issuanceCount() === beforeIssuances && !issuances.findByRequest(north.id, guardHash), `approve: ${label} stored no issuance row`)
+    ok(reservedCount() === beforeReserved && pool.findByAsa(700060)?.status === 'available', `approve: ${label} reserved no blank mC Token`)
+  }
+  {
+    const beforeIssuances = issuanceCount()
+    await rejects(() => approveBadgeRequest(deps({ fetchParams: async () => { throw new Error('algod down') } }), guardBody, null), 503, 'approve: algod params unreachable → 503 (fail closed)')
+    ok(issuanceCount() === beforeIssuances && pool.findByAsa(700060)?.status === 'available', 'approve: unreachable params stored nothing and reserved nothing')
+  }
+  for (const [label, p] of mainnetVariants) {
+    const beforeTokens = tokenCount()
+    let assetReads = 0
+    await rejects(
+      () => recordBlankMcToken(blankDeps({ fetchParams: async () => p, readAsset: async () => { assetReads++; return goodChain } }), { campusId: north.id, asaId: 700061 }, null),
+      409,
+      `record blank mC Token: ${label} → 409`
+    )
+    ok(tokenCount() === beforeTokens && pool.findByAsa(700061) === null, `record blank mC Token: ${label} recorded no row`)
+    ok(assetReads === 0, `record blank mC Token: ${label} refused before the chain check (never chainVerified)`)
+  }
+  {
+    const beforeTokens = tokenCount()
+    await rejects(
+      () => recordBlankMcToken(blankDeps({ fetchParams: async () => { throw new Error('algod down') }, readAsset: async () => goodChain }), { campusId: north.id, asaId: 700061 }, null),
+      503,
+      'record blank mC Token: algod params unreachable → 503 (fail closed)'
+    )
+    ok(tokenCount() === beforeTokens && pool.findByAsa(700061) === null, 'record blank mC Token: unreachable params recorded no row')
+  }
+  // Control: the same approve and record succeed on TestNet params, so the guard is what refused them.
+  const guardOk = await approveBadgeRequest(deps(), guardBody, null)
+  ok(guardOk.status === 'seal_queued' && guardOk.asaId === 700060 && pool.findByAsa(700060)?.status === 'reserved', 'control: TestNet params approve the same request and reserve the token')
+  const recOk = await recordBlankMcToken(blankDeps({ readAsset: async () => goodChain }), { campusId: north.id, asaId: 700061 }, null)
+  ok(recOk.chainVerified === true && recOk.network === 'testnet', 'control: TestNet params record the same ASA chain-verified')
   // Injected params fetcher: withUnsignedTxns / withBlankMintTxns must 409 and build nothing.
   const queued = issuances.get(reapproved.id)
   ok(queued.status === 'seal_queued', 're-approved issuance is still seal_queued for the params-fetcher tests')

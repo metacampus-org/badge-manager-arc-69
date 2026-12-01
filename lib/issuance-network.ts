@@ -54,3 +54,26 @@ export function isMainnetParams(params: { genesisID?: string; genesisHash?: Uint
 export function assertNotMainnetParams(params: { genesisID?: string; genesisHash?: Uint8Array | Buffer | string }): void {
   if (isMainnetParams(params)) throw new AcademicError(409, MAINNET_BLOCKED_MESSAGE)
 }
+
+export type GenesisParams = { genesisID?: string; genesisHash?: Uint8Array | Buffer | string }
+
+export const NETWORK_UNCONFIRMED_MESSAGE =
+  'Algorand node unavailable: could not confirm the network is not MainNet. Nothing was saved; try again.'
+
+/**
+ * Fetch algod params and refuse MainNet (genesis-id or genesis hash) BEFORE anything is
+ * persisted. Fails closed: if the params cannot be read, 503 and nothing is stored.
+ * Read-only; never signs or sends.
+ */
+export async function confirmNotMainnetParams<T extends GenesisParams>(fetchParams: () => Promise<T>): Promise<T> {
+  let params: T
+  try {
+    params = await fetchParams()
+  } catch (error) {
+    if (error instanceof AcademicError) throw error
+    console.error('[issuance-network] could not read algod params:', error)
+    throw new AcademicError(503, NETWORK_UNCONFIRMED_MESSAGE)
+  }
+  assertNotMainnetParams(params)
+  return params
+}

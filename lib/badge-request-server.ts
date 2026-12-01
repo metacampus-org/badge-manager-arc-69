@@ -12,7 +12,21 @@ import { getBadgeIssuanceStore, getBlankMcTokenStore, getCatalogStore, getStuden
 import { type BadgeIssuanceRecord, type SealGroupOnChain, encodeUnsigned, sealTxns } from './badge-issuance'
 import { blankMintTxn, type BlankMcTokenDeps, type ChainAssetInfo, type UnsignedBlankMint } from './blank-mc-tokens'
 
-export function badgeRequestDeps(): BadgeRequestDeps {
+/** One algod params fetch per request (the approve guard and the unsigned txns share it). */
+function memoParams(): ParamsFetcher {
+  let pending: Promise<algosdk.SuggestedParams> | null = null
+  return () => {
+    if (!pending) {
+      pending = suggestedParams()
+      pending.catch(() => {
+        pending = null
+      })
+    }
+    return pending
+  }
+}
+
+export function badgeRequestDeps(): BadgeRequestDeps & { fetchParams: ParamsFetcher } {
   return {
     catalog: getCatalogStore(),
     students: getStudentStore(),
@@ -22,6 +36,7 @@ export function badgeRequestDeps(): BadgeRequestDeps {
     issuerForCampus: treasuryAddressForCampus,
     studentIdVerify: isStudentIdVerifyEnabled(),
     network: getConfiguredNetwork() || 'testnet',
+    fetchParams: memoParams(),
   }
 }
 
@@ -31,6 +46,7 @@ export function blankMcTokenDeps(): BlankMcTokenDeps {
     pool: getBlankMcTokenStore(),
     issuerForCampus: treasuryAddressForCampus,
     network: getConfiguredNetwork() || 'testnet',
+    fetchParams: suggestedParams,
     readAsset: chainAssetReader,
   }
 }

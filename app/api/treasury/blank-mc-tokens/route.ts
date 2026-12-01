@@ -25,7 +25,8 @@ export async function GET(request: NextRequest) {
  * POST /api/treasury/blank-mc-tokens — record a blank mC Token the Treasury minted.
  * Body: { campusId, asaId }. Bookkeeping only (like seeds): nothing is signed or sent.
  * When algod is reachable the ASA is checked read-only: total 1, decimals 0, creator, manager,
- * freeze and clawback = Treasury, Treasury holds it, no note yet. TestNet only for now.
+ * freeze and clawback = Treasury, Treasury holds it, no note yet. TestNet only for now: MainNet
+ * algod params (genesis id or hash) → 409, algod params unreachable → 503; nothing is stored then.
  */
 export async function POST(request: NextRequest) {
   return studentRoute(request, async (_store, session) => {

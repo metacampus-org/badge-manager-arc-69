@@ -13,15 +13,18 @@ export const dynamic = 'force-dynamic'
  * Body: { campusId, requestHash, courseId, term, sessionAsa, slo?, courseObject? }.
  * Reserves one blank mC Token (409 if none) and returns the UNSIGNED seal group, in order:
  * [acfg ARC-69 note (manager/freeze/clawback stay Treasury), axfer 1 to the student, afrz].
- * Does not sign or send. One approval per request per campus. TestNet only for now.
+ * Does not sign or send. One approval per request per campus. TestNet only for now: MainNet
+ * algod params (genesis id or hash) → 409 and nothing is stored; algod unreachable → 503.
  */
 export async function POST(request: NextRequest) {
   return studentRoute(request, async (_store, session) => {
     const body = await readJson(request)
     const campusId = parseId((body as Record<string, unknown> | null)?.campusId, 'campusId')
     assertCampusIdAccess(session, campusId, 'write access')
-    const record = await approveBadgeRequest(badgeRequestDeps(), body, session.email)
-    return withUnsignedTxns(record)
+    // approveBadgeRequest checks algod params for MainNet before persisting; reuse the same params.
+    const deps = badgeRequestDeps()
+    const record = await approveBadgeRequest(deps, body, session.email)
+    return withUnsignedTxns(record, deps.fetchParams)
   }, 201)
 }
 

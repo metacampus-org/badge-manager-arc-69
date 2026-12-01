@@ -17,7 +17,7 @@ import algosdk from 'algosdk'
 import { randomBytes } from 'node:crypto'
 import type Database from 'better-sqlite3'
 import { AcademicError, parseId } from './academic-structure'
-import { assertNotMainnet, assertNotMainnetParams } from './issuance-network'
+import { assertNotMainnet, assertNotMainnetParams, confirmNotMainnetParams, type GenesisParams } from './issuance-network'
 
 /** TestNet names for blank mC Tokens (unit mCT, asset name "mC Token"). The final names get confirmed with George before MainNet. */
 export const BLANK_MC_TOKEN_UNIT_NAME = 'mCT' as const
@@ -138,6 +138,8 @@ export interface BlankMcTokenDeps {
   pool: BlankMcTokenRepo
   issuerForCampus: (campus: { id: number; code: string }) => string | null
   network: string
+  /** algod params (genesis id/hash). Recording a blank mC Token refuses MainNet (409) and fails closed (503) if unreachable. */
+  fetchParams: () => Promise<GenesisParams>
   /** Optional read-only chain check. If it throws, the token is recorded as not chain-verified. */
   readAsset?: (asaId: number, issuer: string) => Promise<ChainAssetInfo>
 }
@@ -197,6 +199,8 @@ export async function recordBlankMcToken(deps: BlankMcTokenDeps, body: unknown, 
   const asaId = parseId(o.asaId, 'asaId')
   const issuer = issuerOrThrow(deps, campusId)
   if (deps.pool.findByAsa(asaId)) throw new AcademicError(409, 'That ASA id is already in the blank mC Token pool')
+  // MainNet genesis guard before any chain check or write: nothing is recorded on refusal.
+  await confirmNotMainnetParams(deps.fetchParams)
 
   let chainVerified = false
   let notice: string | undefined
