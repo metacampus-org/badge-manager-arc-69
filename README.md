@@ -92,7 +92,7 @@ This section will be expanded as Institutional SSO is rolled out with pilot inst
 
 Signed-in admins manage the academic catalog at `/university-admin/academics` (**Campuses & Courses** on the dashboard). It has tabs for campuses, departments (per campus) and courses (per department), with add, edit, archive and restore.
 
-The catalog is a `CatalogStore` (`lib/storage/`). Locally it uses SQLite (`SQLITE_DB_PATH` or `data/metacampus.db`, foreign keys on). If `DATABASE_URL` is set, the catalog, student, badge-issuance and blank mC Token stores use Postgres (Neon, via `@neondatabase/serverless`; Node 22+). The Postgres schema (`lib/storage/postgres-schema.ts`) mirrors schema version 4 with idempotent `CREATE ... IF NOT EXISTS` DDL and a `schema_version` table, and is created on first use. Set `DATABASE_URL` only in the hosting environment, never in git. The same store checks run on an embedded Postgres with `node scripts/admin/check-postgres-stores.mjs` (PGlite, in memory, no network). Case-insensitive uniques differ slightly: Postgres `lower()` also folds non-ASCII letters (for example `É`/`é`), while SQLite `NOCASE` folds ASCII only; Student IDs are ASCII-only, so they are unaffected. The Neon pool gives up connecting after 5 s (`connectionTimeoutMillis`), so an unresponsive host returns the generic `500` quickly. **Known gap:** with `DATABASE_URL` set, university sign-ups and transcripts still use SQLite; they must move to Postgres before the Vercel release (next batch). Catalog, student and treasury-queue writes stay available even when `DEMO_READ_ONLY=true` (on-chain and badge-mint paths stay read-only).
+The catalog is a `CatalogStore` (`lib/storage/`). Locally it uses SQLite (`SQLITE_DB_PATH` or `data/metacampus.db`, foreign keys on). If `DATABASE_URL` is set, the catalog, student, badge-issuance and blank mC Token stores use Postgres (Neon, via `@neondatabase/serverless`; Node 22+). The Postgres schema (`lib/storage/postgres-schema.ts`) mirrors schema version 4 with idempotent `CREATE ... IF NOT EXISTS` DDL and a `schema_version` table, and is created on first use. Set `DATABASE_URL` only in the hosting environment, never in git. The same store checks run on an embedded Postgres with `node scripts/admin/check-postgres-stores.mjs` (PGlite, in memory, no network). Case-insensitive uniques differ slightly: Postgres `lower()` also folds non-ASCII letters (for example `É`/`é`), while SQLite `NOCASE` folds ASCII only; Student IDs are ASCII-only, so they are unaffected. The Neon pool gives up connecting after 5 s (`connectionTimeoutMillis`), so an unresponsive host returns the generic `500` quickly. **Known gap:** with `DATABASE_URL` set, university sign-ups and transcripts still use SQLite; they must move to Postgres before the Vercel release (next batch). Catalog, student and `/api/treasury/*` writes (seeds and blank mC Tokens) stay available even when `DEMO_READ_ONLY=true`. `POST` on approve, sealed and release returns `503`.
 
 **Tables:**
 
@@ -156,16 +156,67 @@ The seed amount is server-configured (`TREASURY_SEED_ALGO`, default 1.0 ALGO, in
 
 Set the Treasury address with `CAMPUS_TREASURY_ADDRESSES` or `NEXT_PUBLIC_CAMPUS_TREASURY_ADDRESS`. The TestNet mC Token ASA id `773957514` may be set with `NEXT_PUBLIC_MC_TOKEN_ASA_ID`; if it is unset, the page shows "not configured". Chain lookup failures return a generic message to the client; raw algod errors are not forwarded.
 
----
+The Treasury also pre-mints **blank mC Tokens** for issuance (see below). Those pool APIs are separate from the mC Token balance shown on this page.
 
-### Badge Requests Queue (University Admin)
+### Blank mC Tokens
 
-The queue on `/university-admin` merges two sources, deduped by request hash:
+A blank mC Token is a 1-of-1 ASA the Treasury mints ahead of time and holds in a pool: total 1, decimals 0, default-frozen false, reserve empty, no note, TestNet names `mC Token` / `mCT`. It carries no metadata. It is called a **metaBADGE** only after a seal is recorded. Each blank mC Token adds **0.1 ALGO** to the Treasury's minimum balance. The mint-plan cap is 20. Pool rows are never deleted; status is `available`, `reserved` or `sealed`.
 
-- **Local:** requests in `data/storage.json` / browser storage (made through this web app).
-- **On chain:** requests mC Wallet sends straight to the official metaCAMPUS badge app. An admin-only, read-only route reads those requests from the app's on-chain state and looks up the sender, round and transaction on the TestNet indexer.
+Nothing is signed or sent here. A human signs the creates with the issuer (Treasury) wallet, then records each new ASA id.
 
-Each row is marked Local, On-chain or Local + on-chain. A request is approved if either side says so. Loading the page sends no transactions and writes nothing; if algod, the indexer or the app id is missing, the page shows local requests and a notice. Approving a chain-only request saves a local record (`chain-<hash>`) and passes the chain hash to `approve_badge_request`, which the contract only accepts from the badge app's creator address. Test: `node scripts/badges/check-chain-queue.mjs` (no network); `--live --app <id> [--expect <hash>,...] [--simulate]` reads TestNet and dry-runs the approve through algod simulate without signing or sending.
+**APIs** (signed-in, campus-scoped admin session):
+
+| Method | Path | Notes |
+| --- | --- | --- |
+| `POST` | `/api/treasury/blank-mc-tokens/mint-plan` | Body `{ campusId, count }`. `count` must be a JSON integer from 1 to 20 (the string `"3"` is `400`). Returns unsigned `acfg` create transactions and stores nothing. |
+| `POST` | `/api/treasury/blank-mc-tokens` | Body `{ campusId, asaId }`. Records a minted blank mC Token in the pool (`201`). |
+| `GET` | `/api/treasury/blank-mc-tokens?campusId=` | Lists the pool with counts (`available`, `reserved`, `sealed`). |
+
+Recording checks the ASA on chain when algod is reachable: creator, manager, freeze and clawback must be the Treasury, the Treasury must hold it, it must not be default-frozen, reserve must be empty, and it must not already carry a note. A default-frozen token, a reserve that is already set, an ASA `404` from a reachable algod, or a missing Treasury holding each return `409` and store nothing. If algod is unreachable (network error, timeout or 5xx), the token is recorded as not chain-verified. A MainNet configured name or MainNet algod genesis (id or hash) returns `409` and stores nothing; if params cannot be read, `503` and nothing is stored. `DELETE` returns `405`.
+
+Because these routes live under `/api/treasury`, they stay writable when `DEMO_READ_ONLY=true` (unlike approve, sealed and release).
+
+### Badge requests and issuance (University Admin)
+
+Issuance is **TestNet only**. The app never signs or sends. Terminology: a course is taught as one or more **sessions** per term (never "class"); `sessionAsa` / `session_asa` is the ASA id of that session's SLO text. Say **blank mC Token** for a pool asset; say **metaBADGE** only once it is sealed.
+
+The `/university-admin` dashboard still shows the older queue that merges local requests (`data/storage.json` / browser storage) with on-chain requests, and its Approve action does not yet call the issuance APIs below. Those APIs are the current TestNet issuance path.
+
+**List.** `GET /api/badge-requests?campusId=` returns on-chain requests from the official metaCAMPUS badge app, with the linked student on this campus and any active (non-released) issuance. With `STUDENT_ID_VERIFY=true`, unlinked requesters are hidden. Loading the list sends no transactions and writes nothing. Notices are generic; raw algod or indexer errors go to the server log only.
+
+**Approve.** `POST /api/badge-requests/approve` body: `{ campusId, requestHash, courseId, term, sessionAsa, slo?, courseObject? }`. It first checks the configured network, then fetches algod params and runs the MainNet genesis check, before it reads the chain or writes a row. MainNet (configured name, or algod genesis-id starting with `mainnet`, or the official MainNet genesis hash) returns `409`. If algod is down, `503`. In both cases nothing is stored and no token is reserved.
+
+On success it reserves **one** available blank mC Token for that campus and issuer (`409` if the pool is empty) and queues **one unsigned atomic group**, all sent by the Treasury, in this order:
+
+1. `acfg` — reconfigure the reserved ASA with the ARC-69 seal note (does not create a new token; reserve stays empty).
+2. `axfer` — transfer 1 to the student (the student must already be opted in).
+3. `afrz` — freeze the student's holding (`frozen=true`).
+
+Concurrent approvals never reserve the same token (SQLite holds a write lock for the transaction; Postgres uses `SELECT ... FOR UPDATE SKIP LOCKED`). Repeat approve, an archived campus, an archived or unlinked student, a hash mismatch, a course from another campus, or a missing Treasury address each return `409`. An oversize seal note returns `400` and reserves no token. Response `201`, with unsigned transactions when algod is reachable.
+
+**Seal note.** Valid ARC-69 JSON, at most **1024** bytes. Top level: `standard` (`arc69`) and `description` (course code and name only). Exactly these nine `properties`: `schema` (`metabadge/1`), `institution_id`, `course_id`, `term`, `request_id`, `student_hash`, `session_asa`, `slo_sha256`, `slo`. `slo_sha256` is the SHA-256 of the canonical JSON of `slo`. The note never contains a Student ID, name or email. Shorten the SLO text if the note would exceed 1024 bytes (`400`).
+
+**Record the seal.** After a human signs and sends the group, `POST /api/badge-requests/:id/sealed` with `{ txId }` marks the issuance `sealed`. That reserved token is then a metaBADGE. When the indexer is reachable, the txId must be a confirmed group of those three transactions, including the acfg role fields: manager, freeze and clawback must be the issuer, and reserve must be empty. A mismatch returns `409` and stores nothing. If the indexer has not caught up yet (txId not found), the response is `409` ("not indexed yet, retry shortly") and the seal is not recorded as unverified. If the indexer is down, the seal is recorded as not chain-verified; a later matching check upgrades it. A later check that does not match leaves an unverified seal unchanged, returns `409`, and is logged on the server.
+
+**Release.** `POST /api/badge-requests/:id/release` (campus-scoped admin, write access) returns a reserved blank mC Token to the pool and keeps the issuance row as `released`. It deletes nothing, so the same request can be approved again. Releasing twice, or releasing a sealed issuance, returns `409`. It does not sign or send.
+
+**Network.** MainNet is blocked in code and is **not targeted for this release**. The configured network is read at runtime from `ALGORAND_NETWORK` first, then `NEXT_PUBLIC_NETWORK` / `NEXT_PUBLIC_ALGORAND_NETWORK` (names only; there is no MainNet config path). Builders also refuse algod suggested params whose genesis-id starts with `mainnet` or whose genesis hash is MainNet's, even when the app is configured for testnet.
+
+**Pending George's decision:** whether the Treasury keeps manager, freeze and clawback after the seal, or those roles are cleared for permanence. On TestNet they are currently kept as an **interim** choice, not a final one. Keeping them means the Treasury can still change the asset after the seal. `/sealed` currently requires those three roles to stay with the issuer (a mismatch is `409`), so that check would have to change in the same later commit if the roles are cleared. Do not treat either outcome as decided. Sealed metaBADGES and issuance rows are never deleted.
+
+**APIs** (signed-in, campus-scoped admin session):
+
+| Method | Path | Notes |
+| --- | --- | --- |
+| `GET` | `/api/badge-requests?campusId=` | On-chain requests, linked student, issuances |
+| `POST` | `/api/badge-requests/approve` | Body includes `sessionAsa`; `201` and the unsigned seal group |
+| `GET` | `/api/badge-requests/:id` | One issuance; a fresh unsigned seal group while `seal_queued` |
+| `POST` | `/api/badge-requests/:id/sealed` | Body `{ txId }` |
+| `POST` | `/api/badge-requests/:id/release` | Return a reserved token to the pool |
+
+Status codes: `401` no valid admin session, `403` outside the admin's campus scope, `400` bad input or an oversize note, `404` unknown request hash (algod healthy) or unknown issuance id, `405` `DELETE` (not offered), `409` a rule refusal (including MainNet), `503` algod down on approve or when params cannot be confirmed, and also when `DEMO_READ_ONLY=true` on approve, sealed and release.
+
+Tests: `node --import tsx scripts/admin/check-badge-issuance.ts` (issuance, seal note, blank mC Tokens, genesis guard, release, `/sealed`) and `node scripts/admin/check-postgres-stores.mjs` (PGlite + SQLite). The older on-chain reader helpers still run with `node scripts/badges/check-chain-queue.mjs` (no network); `--live --app <id>` reads TestNet only and writes nothing.
 
 ## mC Wallet student sign-in
 
