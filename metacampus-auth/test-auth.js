@@ -252,7 +252,7 @@ async function run() {
     const logoutRes = await request(port, 'GET', '/auth/logout', {
       Cookie: cookieHeader(jar),
     });
-    assert.strictEqual(logoutRes.status, 302);
+    assert.strictEqual(logoutRes.status, 303, "GET /auth/logout redirects with 303 (item 0)");
     assert.strictEqual(logoutRes.headers.location, '/');
     const afterLogout = await request(port, 'GET', '/university-admin');
     assert.strictEqual(afterLogout.status, 302);
