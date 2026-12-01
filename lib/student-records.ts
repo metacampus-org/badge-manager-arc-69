@@ -87,7 +87,11 @@ export function validateStudentHash(raw: unknown, studentId?: string): string {
   if (!HASH_RE.test(v)) {
     throw new AcademicError(400, 'studentHash must be 16–128 characters of letters, numbers or base64')
   }
-  if (studentId && v.toLowerCase().includes(studentId.toLowerCase())) {
+  // Exact match is always rejected; the contains-check only applies to IDs of 4+ chars
+  // so very short IDs (e.g. "A") don't reject a large share of random hashes.
+  const hashLower = v.toLowerCase()
+  const idLower = studentId ? studentId.toLowerCase() : ''
+  if (idLower && (hashLower === idLower || (idLower.length >= 4 && hashLower.includes(idLower)))) {
     throw new AcademicError(400, 'studentHash must not contain or be derived from the Student ID')
   }
   return v

@@ -91,4 +91,4 @@ export interface StudentStore {
 
 export const STUDENT_IMPORT_ROW_CAP = 500
 export const TREASURY_SEED_NOTE = 'mcseed/1' as const
-export const DEFAULT_TREASURY_SEED_ALGO = 0.3
+export const DEFAULT_TREASURY_SEED_ALGO = 1.0

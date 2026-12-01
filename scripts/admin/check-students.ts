@@ -15,7 +15,7 @@ import {
   ACADEMIC_SCHEMA_VERSION,
   ensureAcademicSchema,
 } from '../../lib/academic-structure'
-import { StudentRecordsRepo, parseStudentCsv, STUDENT_IMPORT_ROW_CAP, TREASURY_SEED_NOTE } from '../../lib/student-records'
+import { StudentRecordsRepo, parseStudentCsv, validateStudentHash, STUDENT_IMPORT_ROW_CAP, TREASURY_SEED_NOTE } from '../../lib/student-records'
 import { withCampusScope, campusScopeTokensFor, parseAdminCampusScopes } from '../../lib/admin-campus-scope'
 import { isStudentIdVerifyEnabled, walletLinkedToActiveStudent } from '../../lib/student-id-verify'
 import {
@@ -137,6 +137,14 @@ try {
       ok(e instanceof AcademicError && e.status === 400, `hash containing the Student ID (${h}) → 400`)
     }
   }
+  ok(validateStudentHash('a1b2c3d4e5f60718293a', 'A1B') === 'a1b2c3d4e5f60718293a', 'contains-check skipped for Student IDs under 4 chars')
+  ok(validateStudentHash('zzzzs1zzzzzzzzzzzzzz', 'S1') === 'zzzzs1zzzzzzzzzzzzzz', 'short ID "S1" inside a random hash is allowed')
+  try {
+    validateStudentHash('xxxxA1B2yyyyyyyyyyyy', 'A1B2')
+    ok(false, '4-char ID inside hash should throw')
+  } catch (e) {
+    ok(e instanceof AcademicError && e.status === 400, 'contains-check applies at 4 chars (A1B2) → 400')
+  }
   try {
     students.linkStudent(s1.id, { studentHash: 'S10001', walletAddress: acctA.addr.toString() })
     ok(false, 'hash equal to Student ID should throw')
@@ -196,12 +204,12 @@ try {
   }
   const seed = students.queueSeed(north.id, s1.id, {
     treasuryAddress: treasury.addr.toString(),
-    amountMicroAlgos: 300000,
+    amountMicroAlgos: 1000000,
     network: 'testnet',
     queuedBy: 'admin@example.edu',
   })
   ok(seed.note === TREASURY_SEED_NOTE && seed.payment.note === 'mcseed/1' && seed.payment.signed === false, 'seed payment uses mcseed/1 and is unsigned')
-  ok(seed.payment.to === acctA.addr.toString() && seed.payment.from === treasury.addr.toString() && seed.payment.amountMicroAlgos === 300000, 'unsigned payment has treasury, wallet and 0.3 ALGO')
+  ok(seed.payment.to === acctA.addr.toString() && seed.payment.from === treasury.addr.toString() && seed.payment.amountMicroAlgos === 1000000, 'unsigned payment has treasury, wallet and 1.0 ALGO')
   const paymentText = JSON.stringify(seed.payment)
   ok(!paymentText.includes('S10001') && !paymentText.includes('Alex') && !paymentText.includes('example.edu'), 'unsigned payment has no Student ID, name or email')
   ok(students.listSeedQueue(north.id).every((s) => s.id !== s1.id), 'seeded student leaves the queue')
@@ -209,7 +217,7 @@ try {
   try {
     students.queueSeed(north.id, s1.id, {
       treasuryAddress: treasury.addr.toString(),
-      amountMicroAlgos: 300000,
+      amountMicroAlgos: 1000000,
       network: 'testnet',
     })
     ok(false, 'second seed for the same hash should throw')

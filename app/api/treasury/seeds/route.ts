@@ -33,7 +33,7 @@ export async function POST(request: NextRequest) {
         'Campus Treasury address is not configured. Set CAMPUS_TREASURY_ADDRESSES or NEXT_PUBLIC_CAMPUS_TREASURY_ADDRESS.'
       )
     }
-    // The seed amount is server-configured only (TREASURY_SEED_ALGO, default 0.3, cap 100).
+    // The seed amount is server-configured only (TREASURY_SEED_ALGO, default 1.0, cap 100).
     // Any client-supplied amount is ignored.
     const amountMicroAlgos = treasurySeedMicroAlgos()
     const record = store.queueSeed(campusId, studentId, {
