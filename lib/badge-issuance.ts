@@ -17,7 +17,14 @@
  *        [2] afrz  freeze the student's holding (frozen = true)
  *      One atomic group, all sent by the issuer.
  *   3. After a human signs and sends it, POST .../sealed records the txId: status `sealed`.
- *      Only a sealed token is called a metaBADGE.
+ *      When algod or the indexer is reachable, the txId must be a confirmed group of
+ *      [acfg on that ASA from the issuer with the note, axfer 1 to the student, afrz frozen].
+ *      A mismatch is 409. If the node is unreachable, the seal is recorded as not
+ *      chain-verified, with a notice. Only a sealed token is called a metaBADGE.
+ *   4. POST .../release (admin-only, never deletes): a `seal_queued` issuance that was never
+ *      sealed returns its reserved blank mC Token to the pool as available and is marked
+ *      `released` (releasedAt / releasedBy). The same request can then be approved again
+ *      (partial unique index ignores released rows). A sealed issuance returns 409.
  *
  * INTERIM, TESTNET ONLY (see issuance-network.ts): manager, freeze and clawback stay = Treasury.
  * On TestNet the Treasury can still edit the note or unfreeze. This is a known gap. The seal
@@ -43,7 +50,7 @@ export const REQUEST_HASH_RE = /^[0-9a-f]{48}$/
 const TERM_RE = /^[A-Za-z0-9][A-Za-z0-9 ._:-]{0,31}$/
 const TX_ID_RE = /^[A-Z2-7]{52}$/
 
-export type IssuanceStatus = 'seal_queued' | 'sealed'
+export type IssuanceStatus = 'seal_queued' | 'sealed' | 'released'
 
 export interface Arc69Note {
   standard: 'arc69'
@@ -109,6 +116,9 @@ export interface BadgeIssuanceRecord {
   sealTxId: string | null
   sealedAt: string | null
   sealedBy: string | null
+  sealChainVerified: boolean
+  releasedAt: string | null
+  releasedBy: string | null
 }
 
 /** The CourseObject mC Wallet hashes into the request id (BadgeID.swift). */
@@ -303,21 +313,127 @@ export function encodeUnsigned(txns: algosdk.Transaction[]): string[] {
   return txns.map((t) => Buffer.from(algosdk.encodeUnsignedTransaction(t)).toString('base64'))
 }
 
+/** What the optional on-chain check reads about a recorded seal group (injected; no network in unit tests). */
+export interface SealTxnOnChain {
+  type: string
+  from: string
+  assetId: number | null
+  note?: string | null
+  to?: string | null
+  amount?: number | bigint
+  target?: string | null
+  frozen?: boolean
+}
+
+export interface SealGroupOnChain {
+  confirmed: boolean
+  txId: string
+  transactions: SealTxnOnChain[]
+}
+
+/** Returns the reasons a recorded txId is not the expected seal group (empty list = OK). */
+export function sealGroupProblems(
+  info: SealGroupOnChain,
+  expected: { txId: string; issuer: string; student: string; assetId: number; noteJson: string }
+): string[] {
+  const problems: string[] = []
+  if (!info.confirmed) problems.push('the transaction is not confirmed')
+  if (info.transactions.length !== 3) {
+    problems.push('the group must contain exactly 3 transactions')
+    return problems
+  }
+  const [acfg, axfer, afrz] = info.transactions
+  if (acfg.type !== 'acfg') problems.push('[0] must be an acfg')
+  if (acfg.from !== expected.issuer) problems.push('[0] acfg is not from the issuer')
+  if (Number(acfg.assetId) !== expected.assetId) problems.push('[0] acfg is not on the reserved ASA')
+  if (acfg.note !== expected.noteJson) problems.push('[0] acfg note does not match the stored ARC-69 note')
+  if (axfer.type !== 'axfer') problems.push('[1] must be an axfer')
+  if (axfer.from !== expected.issuer) problems.push('[1] axfer is not from the issuer')
+  if (Number(axfer.assetId) !== expected.assetId) problems.push('[1] axfer is not of the reserved ASA')
+  if (axfer.to !== expected.student) problems.push('[1] axfer is not to the student wallet')
+  if (BigInt(axfer.amount ?? -1) !== BigInt(1)) problems.push('[1] axfer amount is not 1')
+  if (afrz.type !== 'afrz') problems.push('[2] must be an afrz')
+  if (afrz.from !== expected.issuer) problems.push('[2] afrz is not from the issuer')
+  if (Number(afrz.assetId) !== expected.assetId) problems.push('[2] afrz is not of the reserved ASA')
+  if (afrz.target !== expected.student) problems.push('[2] afrz target is not the student wallet')
+  if (afrz.frozen !== true) problems.push('[2] afrz is not frozen=true')
+  return problems
+}
+
+export interface RecordSealedDeps {
+  issuances: BadgeIssuanceRepo
+  /** Optional read-only chain check. If it throws a non-AcademicError, the seal is recorded as not chain-verified. */
+  readSealTx?: (txId: string) => Promise<SealGroupOnChain>
+}
+
+/**
+ * Record the transaction id of the human-signed seal group. When a chain reader is provided
+ * and reachable, the txId must be a confirmed group matching the stored plan; a mismatch is 409.
+ * If the node is unreachable, the seal is recorded as not chain-verified, with a notice.
+ */
+export async function recordSealedIssuance(
+  deps: RecordSealedDeps,
+  id: number,
+  rawTxId: unknown,
+  sealedBy?: string | null
+): Promise<BadgeIssuanceRecord & { notice?: string }> {
+  const existing = deps.issuances.get(id)
+  const txId = validateTxId(rawTxId)
+  if (existing.status === 'released') {
+    throw new AcademicError(409, 'A released issuance cannot be sealed; approve the request again')
+  }
+  if (existing.status === 'sealed' && existing.sealTxId !== txId) {
+    throw new AcademicError(409, 'This metaBADGE is already sealed; the transaction id cannot be changed')
+  }
+  if (existing.status === 'sealed' && existing.sealChainVerified) return existing
+
+  let chainVerified = false
+  let notice: string | undefined
+  if (deps.readSealTx) {
+    try {
+      const info = await deps.readSealTx(txId)
+      const problems = sealGroupProblems(info, {
+        txId,
+        issuer: existing.issuerAddress,
+        student: existing.walletAddress,
+        assetId: existing.asaId,
+        noteJson: JSON.stringify(existing.note),
+      })
+      if (problems.length) {
+        throw new AcademicError(
+          409,
+          `Transaction ${txId} is not the confirmed seal group for this issuance: ${problems.join('; ')}`
+        )
+      }
+      chainVerified = true
+    } catch (e) {
+      if (e instanceof AcademicError) throw e
+      console.error('[badge-requests] seal chain check failed:', e)
+      notice = 'The seal group could not be checked on chain. It was recorded as not chain-verified.'
+    }
+  }
+  const record = deps.issuances.recordSealed(id, txId, sealedBy, chainVerified)
+  return notice ? { ...record, notice } : record
+}
+
+
 // ---------------------------------------------------------------------------
 // Store (SQLite; same table shape for the Postgres adapter)
 // ---------------------------------------------------------------------------
 
-type Row = Omit<BadgeIssuanceRecord, 'note' | 'seal' | 'hashVerified'> & {
+type Row = Omit<BadgeIssuanceRecord, 'note' | 'seal' | 'hashVerified' | 'sealChainVerified'> & {
   noteJson: string
   sealJson: string
   hashVerified: number
+  sealChainVerified: number
 }
 
 function fromRow(r: Row): BadgeIssuanceRecord {
-  const { noteJson, sealJson, hashVerified, ...rest } = r
+  const { noteJson, sealJson, hashVerified, sealChainVerified, ...rest } = r
   return {
     ...rest,
     hashVerified: hashVerified === 1,
+    sealChainVerified: sealChainVerified === 1,
     note: JSON.parse(noteJson) as Arc69Note,
     seal: JSON.parse(sealJson) as UnsignedSealGroup,
   }
@@ -343,9 +459,12 @@ export class BadgeIssuanceRepo {
     return fromRow(row)
   }
 
+  /** The active (non-released) issuance for this request on this campus, if any. */
   findByRequest(campusId: number, requestHash: string): BadgeIssuanceRecord | null {
     const row = this.db
-      .prepare('SELECT * FROM badge_issuances WHERE campusId = ? AND requestHash = ?')
+      .prepare(
+        `SELECT * FROM badge_issuances WHERE campusId = ? AND requestHash = ? AND status != 'released' ORDER BY id DESC`
+      )
       .get(campusId, requestHash) as Row | undefined
     return row ? fromRow(row) : null
   }
@@ -353,7 +472,8 @@ export class BadgeIssuanceRepo {
   /**
    * Approve a request: in ONE SQLite transaction, reserve one available blank mC Token for this
    * campus and issuer, build the seal group for it, and store the issuance (`seal_queued`).
-   * One issuance per request per campus. 409 if the pool has no blank mC Token left.
+   * One active issuance per request per campus (released rows do not block a new approval).
+   * 409 if the pool has no blank mC Token left.
    */
   approve(input: {
     campusId: number
@@ -426,22 +546,69 @@ export class BadgeIssuanceRepo {
   }
 
   /** Record the transaction id of the human-signed seal group. The reserved blank mC Token becomes a metaBADGE. */
-  recordSealed(id: number, rawTxId: unknown, sealedBy?: string | null): BadgeIssuanceRecord {
+  recordSealed(
+    id: number,
+    rawTxId: unknown,
+    sealedBy?: string | null,
+    chainVerified = false
+  ): BadgeIssuanceRecord {
     const existing = this.get(id)
     const txId = validateTxId(rawTxId)
+    if (existing.status === 'released') {
+      throw new AcademicError(409, 'A released issuance cannot be sealed; approve the request again')
+    }
     if (existing.status === 'sealed') {
-      if (existing.sealTxId === txId) return existing
-      throw new AcademicError(409, 'This metaBADGE is already sealed; the transaction id cannot be changed')
+      if (existing.sealTxId !== txId) {
+        throw new AcademicError(409, 'This metaBADGE is already sealed; the transaction id cannot be changed')
+      }
+      if (chainVerified && !existing.sealChainVerified) {
+        this.db.prepare(`UPDATE badge_issuances SET sealChainVerified = 1 WHERE id = ? AND status = 'sealed'`).run(id)
+        return this.get(id)
+      }
+      return existing
     }
     this.db.transaction(() => {
       const upd = this.db
         .prepare(
-          `UPDATE badge_issuances SET status = 'sealed', sealTxId = ?, sealedAt = ?, sealedBy = ?
+          `UPDATE badge_issuances SET status = 'sealed', sealTxId = ?, sealedAt = ?, sealedBy = ?, sealChainVerified = ?
            WHERE id = ? AND status = 'seal_queued'`
         )
-        .run(txId, now(), sealedBy ?? null, id)
+        .run(txId, now(), sealedBy ?? null, chainVerified ? 1 : 0, id)
       if (upd.changes !== 1) throw new AcademicError(409, 'This issuance is not waiting for a seal')
-      this.db.prepare(`UPDATE blank_mc_tokens SET status = 'sealed' WHERE issuanceId = ?`).run(id)
+      this.db.prepare(`UPDATE blank_mc_tokens SET status = 'sealed' WHERE issuanceId = ? AND status = 'reserved'`).run(id)
+    })()
+    return this.get(id)
+  }
+
+  /**
+   * Release a `seal_queued` issuance: return its reserved blank mC Token to the pool as available
+   * and mark this row `released`. Never deletes. A sealed issuance returns 409. The same request
+   * can then be approved again.
+   */
+  release(id: number, releasedBy?: string | null): BadgeIssuanceRecord {
+    const existing = this.get(id)
+    if (existing.status === 'sealed') {
+      throw new AcademicError(409, 'A sealed metaBADGE cannot be released')
+    }
+    if (existing.status === 'released') {
+      throw new AcademicError(409, 'This issuance is already released')
+    }
+    this.db.transaction(() => {
+      const upd = this.db
+        .prepare(
+          `UPDATE badge_issuances SET status = 'released', releasedAt = ?, releasedBy = ?
+           WHERE id = ? AND status = 'seal_queued'`
+        )
+        .run(now(), releasedBy ?? null, id)
+      if (upd.changes !== 1) throw new AcademicError(409, 'This issuance is not waiting for a seal')
+      const tok = this.db
+        .prepare(
+          `UPDATE blank_mc_tokens SET status = 'available', issuanceId = NULL WHERE issuanceId = ? AND status = 'reserved'`
+        )
+        .run(id)
+      if (tok.changes !== 1) {
+        throw new AcademicError(409, 'The reserved blank mC Token could not be returned to the pool')
+      }
     })()
     return this.get(id)
   }

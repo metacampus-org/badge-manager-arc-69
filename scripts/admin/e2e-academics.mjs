@@ -309,6 +309,9 @@ try {
   ok((await call("POST", "/api/badge-requests/1/sealed", { token: null, body: {} })).status === 401, "POST /api/badge-requests/:id/sealed without session → 401")
   ok((await call("DELETE", "/api/badge-requests/1/sealed")).status === 405, "DELETE /api/badge-requests/:id/sealed → 405")
   ok((await call("POST", "/api/badge-requests/1/sealed", { body: { txId: "x" } })).status === 404, "sealed on an unknown issuance → 404")
+  ok((await call("POST", "/api/badge-requests/1/release", { token: null, body: {} })).status === 401, "POST /api/badge-requests/:id/release without session → 401")
+  ok((await call("DELETE", "/api/badge-requests/1/release")).status === 405, "DELETE /api/badge-requests/:id/release → 405")
+  ok((await call("POST", "/api/badge-requests/1/release", { body: {} })).status === 404, "release on an unknown issuance → 404")
   // Blank mC Token pool (Treasury): admin-only, no delete, nothing stored without an ASA id
   ok((await call("GET", `/api/treasury/blank-mc-tokens?campusId=${north.data.id}`, { token: null })).status === 401, "GET /api/treasury/blank-mc-tokens without session → 401")
   ok((await call("POST", "/api/treasury/blank-mc-tokens", { token: null, body: {} })).status === 401, "POST /api/treasury/blank-mc-tokens without session → 401")
@@ -395,6 +398,8 @@ try {
   ok(blockedApprove.status === 503 && blockedApprove.json.readOnly === true, "DEMO_READ_ONLY=true blocks POST /api/badge-requests/approve → 503")
   const blockedSealed = await call("POST", "/api/badge-requests/1/sealed", { body: {} })
   ok(blockedSealed.status === 503 && blockedSealed.json.readOnly === true, "DEMO_READ_ONLY=true blocks POST /api/badge-requests/:id/sealed → 503")
+  const blockedRelease = await call("POST", "/api/badge-requests/1/release", { body: {} })
+  ok(blockedRelease.status === 503 && blockedRelease.json.readOnly === true, "DEMO_READ_ONLY=true blocks POST /api/badge-requests/:id/release → 503")
   // Blank mC Token bookkeeping stays open like seeds (admin session still required); approve is what stays blocked.
   const roPlan = await call("POST", "/api/treasury/blank-mc-tokens/mint-plan", { body: { campusId: roCampus.data.id, count: 1 } })
   ok(roPlan.status === 409 && !roPlan.json.readOnly, "DEMO_READ_ONLY=true still allows POST /api/treasury/blank-mc-tokens/mint-plan (409 here only because no Treasury is configured)", `${roPlan.status}`)

@@ -8,7 +8,7 @@ import { getConfiguredNetwork } from './algorand-network'
 import { isStudentIdVerifyEnabled } from './student-id-verify'
 import { treasuryAddressForCampus } from './treasury'
 import { getBadgeIssuanceStore, getBlankMcTokenStore, getCatalogStore, getStudentStore } from './storage'
-import { type BadgeIssuanceRecord, encodeUnsigned, sealTxns } from './badge-issuance'
+import { type BadgeIssuanceRecord, type SealGroupOnChain, encodeUnsigned, sealTxns } from './badge-issuance'
 import { blankMintTxn, type BlankMcTokenDeps, type ChainAssetInfo, type UnsignedBlankMint } from './blank-mc-tokens'
 
 export function badgeRequestDeps(): BadgeRequestDeps {
@@ -64,7 +64,7 @@ const NODE_UNAVAILABLE =
  */
 export async function withUnsignedTxns(record: BadgeIssuanceRecord) {
   try {
-    if (record.status === 'sealed') return record
+    if (record.status === 'sealed' || record.status === 'released') return record
     const params = await suggestedParams()
     return { ...record, unsignedTxns: encodeUnsigned(sealTxns(record.seal, params)) }
   } catch (error) {
@@ -114,5 +114,55 @@ export async function chainAssetReader(asaId: number, issuer: string): Promise<C
     reserve: addr(p.reserve),
     treasuryHolding: BigInt(holding['asset-holding']?.amount ?? 0),
     hasNote: (txs.transactions ?? []).some((t) => typeof t.note === 'string' && t.note.length > 0),
+  }
+}
+
+/** Read-only chain check for a recorded seal group (indexer). Never signs or sends. */
+export async function chainSealGroupReader(txId: string): Promise<SealGroupOnChain> {
+  const { indexer } = chainEndpoints()
+  const headers: Record<string, string> = { Accept: 'application/json' }
+  if (indexer.token) headers[indexer.tokenHeader] = indexer.token
+  const get = async (path: string, allow404 = false): Promise<any | null> => {
+    const res = await fetch(`${indexer.base}${path}`, { headers, signal: AbortSignal.timeout(8000), cache: 'no-store' })
+    if (allow404 && res.status === 404) return null
+    if (!res.ok) throw new Error(`HTTP ${res.status}`)
+    return res.json()
+  }
+
+  const one = await get(`/v2/transactions/${encodeURIComponent(txId)}`, true)
+  if (!one || !one.transaction) {
+    return { confirmed: false, txId, transactions: [] }
+  }
+  const first = one.transaction as Record<string, unknown>
+  const groupId = typeof first.group === 'string' && first.group ? first.group : null
+  let raw: Record<string, unknown>[] = [first]
+  if (groupId) {
+    const page = await get(`/v2/transactions?group-id=${encodeURIComponent(groupId)}&limit=16`)
+    const list = (page?.transactions as Record<string, unknown>[] | undefined) ?? [first]
+    list.sort((a, b) => Number(a['intra-round-offset'] ?? 0) - Number(b['intra-round-offset'] ?? 0))
+    raw = list
+  }
+  const confirmed =
+    raw.length > 0 && raw.every((t) => typeof t['confirmed-round'] === 'number' && Number(t['confirmed-round']) > 0)
+  return { confirmed, txId, transactions: raw.map(parseIndexerSealTxn) }
+}
+
+function parseIndexerSealTxn(t: Record<string, unknown>): SealGroupOnChain['transactions'][number] {
+  const type = String(t['tx-type'] ?? '')
+  const noteB64 = typeof t.note === 'string' ? t.note : ''
+  const note = noteB64 ? Buffer.from(noteB64, 'base64').toString('utf8') : null
+  const cfg = (t['asset-config-transaction'] ?? {}) as Record<string, unknown>
+  const xfer = (t['asset-transfer-transaction'] ?? {}) as Record<string, unknown>
+  const frz = (t['asset-freeze-transaction'] ?? {}) as Record<string, unknown>
+  const assetId = Number(cfg['asset-id'] ?? xfer['asset-id'] ?? frz['asset-id'] ?? t['created-asset-index'] ?? 0) || null
+  return {
+    type,
+    from: String(t.sender ?? ''),
+    assetId,
+    note,
+    to: typeof xfer.receiver === 'string' ? xfer.receiver : null,
+    amount: xfer.amount !== undefined ? BigInt(String(xfer.amount)) : undefined,
+    target: typeof frz.address === 'string' ? frz.address : null,
+    frozen: typeof frz['new-freeze-status'] === 'boolean' ? (frz['new-freeze-status'] as boolean) : undefined,
   }
 }

@@ -19,7 +19,9 @@ import {
   buildArc69Note,
   canonicalJson,
   encodeUnsigned,
+  recordSealedIssuance,
   sealTxns,
+  type SealGroupOnChain,
 } from '../../lib/badge-issuance'
 import {
   BlankMcTokenRepo,
@@ -266,14 +268,82 @@ async function main() {
   ok(first.asaId === t3.asaId && secondErr === 409, 'one blank mC Token can only be reserved once (second reservation → 409)')
   ok(issuances.list(north.id).length === 3 && !issuances.findByRequest(north.id, 'c'.repeat(48)), 'the losing reservation left no issuance behind (transaction rolled back)')
 
-  // --- Record the seal -----------------------------------------------------------
+  // --- Release: return a reserved token; the request can be approved again ---------
+  const released = issuances.release(first.id, 'advisor@example.edu')
+  ok(released.status === 'released' && released.releasedAt !== null && released.releasedBy === 'advisor@example.edu', 'release marks the issuance released and keeps the row')
+  ok(pool.findByAsa(700003)!.status === 'available' && pool.findByAsa(700003)!.issuanceId === null, 'the reserved blank mC Token returns to the pool as available')
+  ok(issuances.list(north.id).length === 3, 'release never deletes the issuance row')
+  ok(issuances.findByRequest(north.id, 'd'.repeat(48)) === null, 'findByRequest ignores a released issuance')
+  await rejects(() => issuances.release(first.id, null), 409, 'releasing an already-released issuance → 409')
+  const reapproved = await approveBadgeRequest(deps(), { ...body, requestHash: 'd'.repeat(48), sessionAsa: 880003 }, 'advisor@example.edu')
+  ok(reapproved.status === 'seal_queued' && reapproved.id !== first.id && reapproved.asaId === 700003, 're-approval after release takes a blank mC Token and writes a new issuance')
+  ok(issuances.findByRequest(north.id, 'd'.repeat(48))?.id === reapproved.id, 'findByRequest returns the new active issuance, not the released one')
+  ok(issuances.list(north.id).filter((i) => i.requestHash === 'd'.repeat(48)).length === 2, 'released and new rows coexist for the same request hash')
+  ok(pool.findByAsa(700003)!.status === 'reserved' && pool.findByAsa(700003)!.issuanceId === reapproved.id, 'the returned token is reserved for the new issuance')
+  await rejects(() => approveBadgeRequest(deps(), { ...body, requestHash: 'd'.repeat(48) }, null), 409, 'a second active approval of the re-approved request → 409')
+
+  // --- Record the seal, with on-chain verification --------------------------------
   const txId = 'A'.repeat(52)
-  await rejects(() => issuances.recordSealed(rec.id, 'short', null), 400, 'bad transaction id → 400')
-  const sealed = issuances.recordSealed(rec.id, txId, 'advisor@example.edu')
-  ok(sealed.status === 'sealed' && sealed.sealTxId === txId && sealed.sealedAt !== null, 'recording the seal marks the metaBADGE sealed')
+  const matchingGroup = (issuance: typeof rec, id = txId, tweak?: (g: SealGroupOnChain) => void): SealGroupOnChain => {
+    const g: SealGroupOnChain = {
+      confirmed: true,
+      txId: id,
+      transactions: [
+        { type: 'acfg', from: issuance.issuerAddress, assetId: issuance.asaId, note: JSON.stringify(issuance.note) },
+        { type: 'axfer', from: issuance.issuerAddress, to: issuance.walletAddress, assetId: issuance.asaId, amount: 1 },
+        { type: 'afrz', from: issuance.issuerAddress, target: issuance.walletAddress, assetId: issuance.asaId, frozen: true },
+      ],
+    }
+    if (tweak) tweak(g)
+    return g
+  }
+  const sealedDeps = (g: SealGroupOnChain | Error) => ({
+    issuances,
+    readSealTx: async () => {
+      if (g instanceof Error) throw g
+      return g
+    },
+  })
+  await rejects(() => recordSealedIssuance(sealedDeps(matchingGroup(rec)), rec.id, 'short', null), 400, 'bad transaction id → 400')
+
+  const mismatches: Array<[string, (g: SealGroupOnChain) => void]> = [
+    ['not confirmed', (g) => { g.confirmed = false }],
+    ['missing group (no transactions)', (g) => { g.transactions = [] }],
+    ['wrong length', (g) => { g.transactions = g.transactions.slice(0, 2) }],
+    ['wrong order', (g) => { g.transactions = [g.transactions[1], g.transactions[0], g.transactions[2]] }],
+    ['acfg on the wrong ASA', (g) => { g.transactions[0] = { ...g.transactions[0], assetId: 1 } }],
+    ['acfg not from the issuer', (g) => { g.transactions[0] = { ...g.transactions[0], from: wallet } }],
+    ['acfg with the wrong note', (g) => { g.transactions[0] = { ...g.transactions[0], note: '{}' } }],
+    ['acfg with no note', (g) => { g.transactions[0] = { ...g.transactions[0], note: null } }],
+    ['axfer amount is not 1', (g) => { g.transactions[1] = { ...g.transactions[1], amount: 2 } }],
+    ['axfer not to the student', (g) => { g.transactions[1] = { ...g.transactions[1], to: stranger } }],
+    ['afrz not frozen', (g) => { g.transactions[2] = { ...g.transactions[2], frozen: false } }],
+    ['afrz on the wrong student', (g) => { g.transactions[2] = { ...g.transactions[2], target: stranger } }],
+  ]
+  for (const [label, tweak] of mismatches) {
+    await rejects(
+      () => recordSealedIssuance(sealedDeps(matchingGroup(rec, txId, tweak)), rec.id, txId, null),
+      409,
+      `seal mismatch: ${label} → 409`
+    )
+  }
+  ok(issuances.get(rec.id).status === 'seal_queued' && pool.findByAsa(700001)!.status === 'reserved', 'mismatched seal checks store nothing')
+
+  const sealed = await recordSealedIssuance(sealedDeps(matchingGroup(rec)), rec.id, txId, 'advisor@example.edu')
+  ok(sealed.status === 'sealed' && sealed.sealTxId === txId && sealed.sealedAt !== null && sealed.sealChainVerified === true, 'a matching confirmed group marks the metaBADGE sealed and chain-verified')
   ok(pool.findByAsa(700001)!.status === 'sealed', 'the pool token is sealed too')
-  ok(issuances.recordSealed(rec.id, txId, null).status === 'sealed', 'recording the same transaction id again is idempotent')
-  await rejects(() => issuances.recordSealed(rec.id, 'B'.repeat(52), null), 409, 'changing a recorded transaction id → 409')
+  ok((await recordSealedIssuance(sealedDeps(matchingGroup(rec)), rec.id, txId, null)).status === 'sealed', 'recording the same transaction id again is idempotent')
+  await rejects(() => recordSealedIssuance(sealedDeps(matchingGroup(rec, 'B'.repeat(52))), rec.id, 'B'.repeat(52), null), 409, 'changing a recorded transaction id → 409')
+  await rejects(() => issuances.release(rec.id, null), 409, 'releasing a sealed issuance → 409')
+
+  // Unreachable node: still recorded, not chain-verified, with a notice.
+  const rec2Tx = 'C'.repeat(52)
+  const unverified = await recordSealedIssuance(sealedDeps(new Error('offline')), rec2.id, rec2Tx, null)
+  ok(unverified.status === 'sealed' && unverified.sealChainVerified === false && !!unverified.notice, 'unreachable node records the seal as not chain-verified, with a notice')
+  ok(pool.findByAsa(700002)!.status === 'sealed', 'the unreachable-node seal still marks the pool token sealed')
+  // A later check with a matching group upgrades the flag.
+  const upgraded = await recordSealedIssuance(sealedDeps(matchingGroup(rec2, rec2Tx)), rec2.id, rec2Tx, null)
+  ok(upgraded.sealChainVerified === true && upgraded.sealTxId === rec2Tx, 'a later matching check upgrades sealChainVerified')
 
   // --- Another campus ------------------------------------------------------------
   await rejects(() => approveBadgeRequest(deps(), { ...body, campusId: south.id, courseId: southCourse.id }, null), 409, 'South cannot approve a North-linked student')

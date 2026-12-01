@@ -8,7 +8,9 @@ import type Database from 'better-sqlite3'
  *   1 = adds campuses, departments, courses
  *   2 = adds archivedAt on campuses, departments and courses
  *   3 = unique name/code indexes ignore archived rows; students + treasury_seeds
- *   4 = blank_mc_tokens (Treasury pool) + badge_issuances (approved requests: unsigned seal group)
+ *   4 = blank_mc_tokens (Treasury pool) + badge_issuances (seal_queued|sealed|released;
+ *       partial unique on (campusId, requestHash) and asaId where status != released;
+ *       on-chain seal check)
  * Every statement is CREATE ... IF NOT EXISTS or ADD COLUMN if missing, so
  * running this on any database (new, old or already migrated) is safe and
  * never touches existing rows.
@@ -67,6 +69,79 @@ const ACADEMIC_SCHEMA_SQL = `
 function tableHasColumn(db: Database.Database, table: string, column: string): boolean {
   const cols = db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>
   return cols.some((c) => c.name === column)
+}
+
+
+/**
+ * v4 was never pushed, but local/QA copies may already have the earlier v4 shape
+ * (no `released` status, unique on every requestHash). Rebuild that table in place
+ * when needed, add missing columns, and replace the unique indexes with partial
+ * ones so a released request can be approved again. Never deletes rows.
+ */
+function migrateBadgeIssuancesShape(db: Database.Database): void {
+  const table = db
+    .prepare(`SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'badge_issuances'`)
+    .get() as { sql: string } | undefined
+  if (!table) return
+
+  const addIfMissing: Array<[string, string]> = [
+    ['sealChainVerified', 'INTEGER NOT NULL DEFAULT 0'],
+    ['releasedAt', 'TEXT'],
+    ['releasedBy', 'TEXT'],
+  ]
+  for (const [name, decl] of addIfMissing) {
+    if (!tableHasColumn(db, 'badge_issuances', name)) {
+      db.exec(`ALTER TABLE badge_issuances ADD COLUMN ${name} ${decl}`)
+    }
+  }
+
+  const sqlNow = (
+    db.prepare(`SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'badge_issuances'`).get() as { sql: string }
+  ).sql
+  if (!sqlNow.includes("'released'")) {
+    db.pragma('foreign_keys = OFF')
+    db.exec(`ALTER TABLE badge_issuances RENAME TO badge_issuances_old`)
+    db.exec(`
+      CREATE TABLE badge_issuances (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        campusId INTEGER NOT NULL REFERENCES campuses(id) ON DELETE RESTRICT,
+        requestHash TEXT NOT NULL,
+        studentRowId INTEGER NOT NULL REFERENCES students(id) ON DELETE RESTRICT,
+        courseId INTEGER NOT NULL REFERENCES courses(id) ON DELETE RESTRICT,
+        sessionAsa INTEGER NOT NULL,
+        walletAddress TEXT NOT NULL,
+        issuerAddress TEXT NOT NULL,
+        term TEXT NOT NULL,
+        hashVerified INTEGER NOT NULL DEFAULT 0,
+        status TEXT NOT NULL CHECK (status IN ('seal_queued', 'sealed', 'released')),
+        noteJson TEXT NOT NULL,
+        asaId INTEGER NOT NULL,
+        sealJson TEXT NOT NULL,
+        network TEXT NOT NULL,
+        approvedAt TEXT NOT NULL,
+        approvedBy TEXT,
+        sealTxId TEXT,
+        sealedAt TEXT,
+        sealedBy TEXT,
+        sealChainVerified INTEGER NOT NULL DEFAULT 0,
+        releasedAt TEXT,
+        releasedBy TEXT
+      )
+    `)
+    db.exec(`INSERT INTO badge_issuances SELECT * FROM badge_issuances_old`)
+    db.exec(`DROP TABLE badge_issuances_old`)
+    db.pragma('foreign_keys = ON')
+  }
+
+  db.exec(`DROP INDEX IF EXISTS ux_badge_issuances_campus_request`)
+  db.exec(`DROP INDEX IF EXISTS ux_badge_issuances_asa`)
+  db.exec(`
+    CREATE UNIQUE INDEX IF NOT EXISTS ux_badge_issuances_campus_request
+      ON badge_issuances(campusId, requestHash) WHERE status != 'released';
+    CREATE UNIQUE INDEX IF NOT EXISTS ux_badge_issuances_asa
+      ON badge_issuances(asaId) WHERE status != 'released';
+    CREATE INDEX IF NOT EXISTS idx_badge_issuances_campus ON badge_issuances(campusId);
+  `)
 }
 
 /** Idempotent migration: creates the academic, student and badge-issuance tables, adds archivedAt, and sets user_version to ACADEMIC_SCHEMA_VERSION. */
@@ -166,7 +241,7 @@ export function ensureAcademicSchema(db: Database.Database): void {
         issuerAddress TEXT NOT NULL,
         term TEXT NOT NULL,
         hashVerified INTEGER NOT NULL DEFAULT 0,
-        status TEXT NOT NULL CHECK (status IN ('seal_queued', 'sealed')),
+        status TEXT NOT NULL CHECK (status IN ('seal_queued', 'sealed', 'released')),
         noteJson TEXT NOT NULL,
         asaId INTEGER NOT NULL,
         sealJson TEXT NOT NULL,
@@ -175,13 +250,18 @@ export function ensureAcademicSchema(db: Database.Database): void {
         approvedBy TEXT,
         sealTxId TEXT,
         sealedAt TEXT,
-        sealedBy TEXT
+        sealedBy TEXT,
+        sealChainVerified INTEGER NOT NULL DEFAULT 0,
+        releasedAt TEXT,
+        releasedBy TEXT
       );
       CREATE UNIQUE INDEX IF NOT EXISTS ux_badge_issuances_campus_request
-        ON badge_issuances(campusId, requestHash);
-      CREATE UNIQUE INDEX IF NOT EXISTS ux_badge_issuances_asa ON badge_issuances(asaId);
+        ON badge_issuances(campusId, requestHash) WHERE status != 'released';
+      CREATE UNIQUE INDEX IF NOT EXISTS ux_badge_issuances_asa
+        ON badge_issuances(asaId) WHERE status != 'released';
       CREATE INDEX IF NOT EXISTS idx_badge_issuances_campus ON badge_issuances(campusId);
     `)
+    migrateBadgeIssuancesShape(db)
     if (current < ACADEMIC_SCHEMA_VERSION) {
       db.pragma(`user_version = ${ACADEMIC_SCHEMA_VERSION}`)
     }

@@ -56,7 +56,11 @@ export async function listBadgeRequests(deps: BadgeRequestDeps, campusId: number
   deps.catalog.getCampus(campusId)
   const chain = await deps.readChain()
   const issued = deps.issuances.list(campusId)
-  const byHash = new Map(issued.map((i) => [i.requestHash, i]))
+  const byHash = new Map<string, BadgeIssuanceRecord>()
+  for (const i of issued) {
+    const cur = byHash.get(i.requestHash)
+    if (!cur || (cur.status === 'released' && i.status !== 'released')) byHash.set(i.requestHash, i)
+  }
   let hidden = 0
   const requests: BadgeRequestView[] = []
   for (const r of chain.requests) {

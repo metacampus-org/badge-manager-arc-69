@@ -8,7 +8,8 @@
  * Nothing here signs or sends. A human signs the mints with the issuer wallet and then
  * records each new ASA id here. Pool rows are never deleted.
  *
- * Statuses: available -> reserved (an approval queued the seal) -> sealed (seal recorded).
+ * Statuses: available -> reserved (an approval queued the seal) -> sealed (seal recorded),
+ * or reserved -> available when a `seal_queued` issuance is released (the issuance row is kept).
  *
  * Interim TestNet-only keys: see issuance-network.ts (manager, freeze and clawback = Treasury).
  */
@@ -18,7 +19,7 @@ import type Database from 'better-sqlite3'
 import { AcademicError, parseId } from './academic-structure'
 import { assertNotMainnet } from './issuance-network'
 
-/** Placeholder names for blank mC Tokens. TODO(George): confirm unit and asset name. */
+/** TestNet names for blank mC Tokens (unit mCT, asset name "mC Token"). The final names get confirmed with George before MainNet. */
 export const BLANK_MC_TOKEN_UNIT_NAME = 'mCT' as const
 export const BLANK_MC_TOKEN_ASSET_NAME = 'mC Token' as const
 export const MAX_BLANK_MINT_PLAN = 20
