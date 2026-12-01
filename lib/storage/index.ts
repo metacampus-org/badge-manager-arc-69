@@ -5,20 +5,23 @@ import { createPostgresStudentStore } from './postgres-student-store'
 import { createSqliteStudentStore } from './sqlite-student-store'
 import type { CatalogStore } from './types'
 import type { StudentStore } from './student-types'
-import type { BadgeIssuanceRepo } from '../badge-issuance'
-import type { BlankMcTokenRepo } from '../blank-mc-tokens'
-import { AcademicError } from '../academic-structure'
-import { POSTGRES_CATALOG_NOT_IMPLEMENTED } from './postgres-catalog-store'
+import { BadgeIssuanceRepo } from '../badge-issuance'
+import { BlankMcTokenRepo } from '../blank-mc-tokens'
+import { databaseUrlFromEnv, getPostgresSqlDb } from './postgres'
 
 export type { CatalogStore, CatalogListOptions, Campus, Department, AcademicCourse } from './types'
-export { createPostgresCatalogStore, POSTGRES_CATALOG_NOT_IMPLEMENTED } from './postgres-catalog-store'
+export { createPostgresCatalogStore } from './postgres-catalog-store'
+export { createPgSqlDb, createNeonSqlDb, getPostgresSqlDb, resetPostgresSqlDbForTests } from './postgres'
+export { ensurePostgresSchema, readPostgresSchemaVersion, POSTGRES_SCHEMA_STATEMENTS } from './postgres-schema'
+export { singleConnectionPool, sqliteSqlDb, toSqlDb, isUniqueViolation, isForeignKeyViolation } from './sql-db'
+export type { SqlDb, PgPoolLike } from './sql-db'
 export { createSqliteCatalogStore, SqliteCatalogStore } from './sqlite-catalog-store'
 
 let store: CatalogStore | null = null
 
 /**
  * Pick a catalog store from env:
- *   - DATABASE_URL set  → Postgres/Neon adapter (not implemented yet; throws)
+ *   - DATABASE_URL set  → Postgres/Neon adapter (@neondatabase/serverless Pool; schema created lazily)
  *   - otherwise         → local SQLite (SQLITE_DB_PATH or the default file)
  *
  * Pass databaseUrl: null to force SQLite even if DATABASE_URL is in the environment
@@ -30,7 +33,7 @@ export function createCatalogStore(options?: {
 }): CatalogStore {
   const url = options && 'databaseUrl' in options ? options.databaseUrl : process.env.DATABASE_URL
   if (typeof url === 'string' && url.trim()) {
-    return createPostgresCatalogStore()
+    return createPostgresCatalogStore(url.trim())
   }
   if (options?.dbPath) {
     return createSqliteCatalogStore(options.dbPath)
@@ -64,7 +67,7 @@ export function createStudentStore(options?: {
 }): StudentStore {
   const url = options && 'databaseUrl' in options ? options.databaseUrl : process.env.DATABASE_URL
   if (typeof url === 'string' && url.trim()) {
-    return createPostgresStudentStore()
+    return createPostgresStudentStore(url.trim())
   }
   if (options?.dbPath) {
     return createSqliteStudentStore(options.dbPath)
@@ -84,15 +87,17 @@ export function resetStudentStoreForTests(): void {
 }
 
 // Badge issuances (approved badge requests → unsigned seal group) and the blank mC Token pool
+// Same backend choice as the catalog: Postgres (shared Neon pool) when DATABASE_URL is set.
 export { BadgeIssuanceRepo } from '../badge-issuance'
 let badgeIssuanceStore: BadgeIssuanceRepo | null = null
 
 export function getBadgeIssuanceStore(): BadgeIssuanceRepo {
-  const url = process.env.DATABASE_URL
-  if (typeof url === 'string' && url.trim()) {
-    throw new AcademicError(501, POSTGRES_CATALOG_NOT_IMPLEMENTED)
+  if (!badgeIssuanceStore) {
+    const url = databaseUrlFromEnv()
+    badgeIssuanceStore = url
+      ? new BadgeIssuanceRepo(getPostgresSqlDb(url))
+      : getSQLiteService().getBadgeIssuanceRepo()
   }
-  if (!badgeIssuanceStore) badgeIssuanceStore = getSQLiteService().getBadgeIssuanceRepo()
   return badgeIssuanceStore
 }
 
@@ -104,11 +109,10 @@ export { BlankMcTokenRepo } from '../blank-mc-tokens'
 let blankMcTokenStore: BlankMcTokenRepo | null = null
 
 export function getBlankMcTokenStore(): BlankMcTokenRepo {
-  const url = process.env.DATABASE_URL
-  if (typeof url === 'string' && url.trim()) {
-    throw new AcademicError(501, POSTGRES_CATALOG_NOT_IMPLEMENTED)
+  if (!blankMcTokenStore) {
+    const url = databaseUrlFromEnv()
+    blankMcTokenStore = url ? new BlankMcTokenRepo(getPostgresSqlDb(url)) : getSQLiteService().getBlankMcTokenRepo()
   }
-  if (!blankMcTokenStore) blankMcTokenStore = getSQLiteService().getBlankMcTokenRepo()
   return blankMcTokenStore
 }
 

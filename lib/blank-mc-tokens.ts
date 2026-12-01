@@ -18,6 +18,7 @@ import { randomBytes } from 'node:crypto'
 import type Database from 'better-sqlite3'
 import { AcademicError, parseId } from './academic-structure'
 import { assertNotMainnet, assertNotMainnetParams, confirmNotMainnetParams, type GenesisParams } from './issuance-network'
+import { isUniqueViolation, toSqlDb, type SqlDb } from './storage/sql-db'
 
 /** TestNet names for blank mC Tokens (unit mCT, asset name "mC Token"). The final names get confirmed with George before MainNet. */
 export const BLANK_MC_TOKEN_UNIT_NAME = 'mCT' as const
@@ -134,7 +135,7 @@ export function blankMcTokenProblems(info: ChainAssetInfo, issuer: string): stri
 }
 
 export interface BlankMcTokenDeps {
-  catalog: { getCampus(id: number): { id: number; code: string; archivedAt?: string | null } }
+  catalog: { getCampus(id: number): Promise<{ id: number; code: string; archivedAt?: string | null }> }
   pool: BlankMcTokenRepo
   issuerForCampus: (campus: { id: number; code: string }) => string | null
   network: string
@@ -151,8 +152,8 @@ function requireObject(body: unknown): Record<string, unknown> {
   return body as Record<string, unknown>
 }
 
-function issuerOrThrow(deps: BlankMcTokenDeps, campusId: number): string {
-  const campus = deps.catalog.getCampus(campusId)
+async function issuerOrThrow(deps: BlankMcTokenDeps, campusId: number): Promise<string> {
+  const campus = await deps.catalog.getCampus(campusId)
   if (campus.archivedAt) throw new AcademicError(409, 'Cannot mint blank mC Tokens for an archived campus')
   const issuer = deps.issuerForCampus(campus)
   if (!issuer) {
@@ -165,7 +166,7 @@ function issuerOrThrow(deps: BlankMcTokenDeps, campusId: number): string {
 }
 
 /** POST /api/treasury/blank-mc-tokens/mint-plan {campusId, count}: N unsigned blank mints. Stores nothing. */
-export function planBlankMints(deps: BlankMcTokenDeps, body: unknown) {
+export async function planBlankMints(deps: BlankMcTokenDeps, body: unknown) {
   const o = requireObject(body)
   const extra = Object.keys(o).filter((k) => k !== 'campusId' && k !== 'count')
   if (extra.length) throw new AcademicError(400, `Unknown field(s): ${extra.join(', ')}`)
@@ -176,7 +177,7 @@ export function planBlankMints(deps: BlankMcTokenDeps, body: unknown) {
     throw new AcademicError(400, `count must be a JSON integer from 1 to ${MAX_BLANK_MINT_PLAN}`)
   }
   const count = o.count
-  const issuer = issuerOrThrow(deps, campusId)
+  const issuer = await issuerOrThrow(deps, campusId)
   const mints = Array.from({ length: count }, () => buildUnsignedBlankMint({ issuer, network: deps.network }))
   return {
     campusId,
@@ -197,8 +198,8 @@ export async function recordBlankMcToken(deps: BlankMcTokenDeps, body: unknown, 
   assertNotMainnet(deps.network)
   const campusId = parseId(o.campusId, 'campusId')
   const asaId = parseId(o.asaId, 'asaId')
-  const issuer = issuerOrThrow(deps, campusId)
-  if (deps.pool.findByAsa(asaId)) throw new AcademicError(409, 'That ASA id is already in the blank mC Token pool')
+  const issuer = await issuerOrThrow(deps, campusId)
+  if (await deps.pool.findByAsa(asaId)) throw new AcademicError(409, 'That ASA id is already in the blank mC Token pool')
   // MainNet genesis guard before any chain check or write: nothing is recorded on refusal.
   await confirmNotMainnetParams(deps.fetchParams)
 
@@ -218,7 +219,7 @@ export async function recordBlankMcToken(deps: BlankMcTokenDeps, body: unknown, 
       notice = 'The ASA could not be checked on chain. It was recorded as not chain-verified.'
     }
   }
-  const record = deps.pool.record({ campusId, asaId, issuerAddress: issuer, chainVerified, network: deps.network, recordedBy })
+  const record = await deps.pool.record({ campusId, asaId, issuerAddress: issuer, chainVerified, network: deps.network, recordedBy })
   return { ...record, ...(notice ? { notice } : {}) }
 }
 
@@ -231,49 +232,51 @@ type Row = Omit<BlankMcTokenRecord, 'chainVerified'> & { chainVerified: number }
 const fromRow = (r: Row): BlankMcTokenRecord => ({ ...r, chainVerified: r.chainVerified === 1 })
 
 export class BlankMcTokenRepo {
-  constructor(private db: Database.Database) {}
+  private db: SqlDb
 
-  list(campusId: number): BlankMcTokenRecord[] {
-    const rows = this.db
-      .prepare('SELECT * FROM blank_mc_tokens WHERE campusId = ? ORDER BY id')
-      .all(campusId) as Row[]
+  constructor(db: SqlDb | Database.Database) {
+    this.db = toSqlDb(db)
+  }
+
+  async list(campusId: number): Promise<BlankMcTokenRecord[]> {
+    const rows = await this.db.all<Row>('SELECT * FROM blank_mc_tokens WHERE campusId = ? ORDER BY id', [campusId])
     return rows.map(fromRow)
   }
 
-  findByAsa(asaId: number): BlankMcTokenRecord | null {
-    const row = this.db.prepare('SELECT * FROM blank_mc_tokens WHERE asaId = ?').get(asaId) as Row | undefined
+  async findByAsa(asaId: number): Promise<BlankMcTokenRecord | null> {
+    const row = await this.db.get<Row>('SELECT * FROM blank_mc_tokens WHERE asaId = ?', [asaId])
     return row ? fromRow(row) : null
   }
 
-  record(input: {
+  async record(input: {
     campusId: number
     asaId: number
     issuerAddress: string
     chainVerified: boolean
     network: string
     recordedBy?: string | null
-  }): BlankMcTokenRecord {
+  }): Promise<BlankMcTokenRecord> {
     try {
-      this.db
-        .prepare(
-          `INSERT INTO blank_mc_tokens (campusId, asaId, issuerAddress, status, chainVerified, network, recordedAt, recordedBy)
-           VALUES (?, ?, ?, 'available', ?, ?, ?, ?)`
-        )
-        .run(
+      await this.db.run(
+        `INSERT INTO blank_mc_tokens (campusId, asaId, issuerAddress, status, chainVerified, network, recordedAt, recordedBy)
+         VALUES (?, ?, ?, 'available', ?, ?, ?, ?)`,
+        [
           input.campusId,
           input.asaId,
           input.issuerAddress,
           input.chainVerified ? 1 : 0,
           input.network,
           new Date().toISOString(),
-          input.recordedBy ?? null
-        )
+          input.recordedBy ?? null,
+        ]
+      )
     } catch (e) {
-      if (e instanceof Error && /UNIQUE/i.test(e.message)) {
+      // SQLite UNIQUE or Postgres 23505 on ux_blank_mc_tokens_asa.
+      if (isUniqueViolation(e)) {
         throw new AcademicError(409, 'That ASA id is already in the blank mC Token pool')
       }
       throw e
     }
-    return this.findByAsa(input.asaId) as BlankMcTokenRecord
+    return (await this.findByAsa(input.asaId)) as BlankMcTokenRecord
   }
 }

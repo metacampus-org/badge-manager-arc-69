@@ -42,6 +42,7 @@ import { createHash } from 'node:crypto'
 import type Database from 'better-sqlite3'
 import { AcademicError, parseId } from './academic-structure'
 import { assertNotMainnet, assertNotMainnetParams } from './issuance-network'
+import { isUniqueViolation, toSqlDb, type SqlDb } from './storage/sql-db'
 
 export const BADGE_NOTE_SCHEMA = 'metabadge/1' as const
 /** ARC-69 notes must fit in the 1 KB note field. */
@@ -389,7 +390,7 @@ export async function recordSealedIssuance(
   rawTxId: unknown,
   sealedBy?: string | null
 ): Promise<BadgeIssuanceRecord & { notice?: string }> {
-  const existing = deps.issuances.get(id)
+  const existing = await deps.issuances.get(id)
   const txId = validateTxId(rawTxId)
   if (existing.status === 'released') {
     throw new AcademicError(409, 'A released issuance cannot be sealed; approve the request again')
@@ -432,7 +433,7 @@ export async function recordSealedIssuance(
       notice = 'The seal group could not be checked on chain. It was recorded as not chain-verified.'
     }
   }
-  const record = deps.issuances.recordSealed(id, txId, sealedBy, chainVerified)
+  const record = await deps.issuances.recordSealed(id, txId, sealedBy, chainVerified)
   return notice ? { ...record, notice } : record
 }
 
@@ -464,38 +465,48 @@ function now(): string {
 }
 
 export class BadgeIssuanceRepo {
-  constructor(private db: Database.Database) {}
+  private db: SqlDb
 
-  list(campusId: number): BadgeIssuanceRecord[] {
-    const rows = this.db
-      .prepare('SELECT * FROM badge_issuances WHERE campusId = ? ORDER BY approvedAt DESC, id DESC')
-      .all(campusId) as Row[]
+  constructor(db: SqlDb | Database.Database) {
+    this.db = toSqlDb(db)
+  }
+
+  async list(campusId: number): Promise<BadgeIssuanceRecord[]> {
+    const rows = await this.db.all<Row>(
+      'SELECT * FROM badge_issuances WHERE campusId = ? ORDER BY approvedAt DESC, id DESC',
+      [campusId]
+    )
     return rows.map(fromRow)
   }
 
-  get(id: number): BadgeIssuanceRecord {
-    const row = this.db.prepare('SELECT * FROM badge_issuances WHERE id = ?').get(id) as Row | undefined
+  async get(id: number): Promise<BadgeIssuanceRecord> {
+    const row = await this.db.get<Row>('SELECT * FROM badge_issuances WHERE id = ?', [id])
     if (!row) throw new AcademicError(404, 'Badge issuance not found')
     return fromRow(row)
   }
 
   /** The active (non-released) issuance for this request on this campus, if any. */
-  findByRequest(campusId: number, requestHash: string): BadgeIssuanceRecord | null {
-    const row = this.db
-      .prepare(
-        `SELECT * FROM badge_issuances WHERE campusId = ? AND requestHash = ? AND status != 'released' ORDER BY id DESC`
-      )
-      .get(campusId, requestHash) as Row | undefined
+  async findByRequest(campusId: number, requestHash: string): Promise<BadgeIssuanceRecord | null> {
+    const row = await this.db.get<Row>(
+      `SELECT * FROM badge_issuances WHERE campusId = ? AND requestHash = ? AND status != 'released' ORDER BY id DESC`,
+      [campusId, requestHash]
+    )
     return row ? fromRow(row) : null
   }
 
   /**
-   * Approve a request: in ONE SQLite transaction, reserve one available blank mC Token for this
+   * Approve a request: in ONE transaction, reserve one available blank mC Token for this
    * campus and issuer, build the seal group for it, and store the issuance (`seal_queued`).
    * One active issuance per request per campus (released rows do not block a new approval).
    * 409 if the pool has no blank mC Token left.
+   *
+   * SQLite: the whole transaction holds the database write lock (BEGIN IMMEDIATE). Postgres:
+   * the token row is claimed with SELECT ... FOR UPDATE SKIP LOCKED, so two concurrent
+   * approvals never get the same blank mC Token, and the conditional UPDATE below re-checks
+   * status = 'available'. A concurrent approval of the same request hits the partial unique
+   * index and returns the same 409 as the pre-check.
    */
-  approve(input: {
+  async approve(input: {
     campusId: number
     requestHash: string
     studentRowId: number
@@ -509,20 +520,20 @@ export class BadgeIssuanceRepo {
     noteJson: string
     network: string
     approvedBy?: string | null
-  }): BadgeIssuanceRecord {
+  }): Promise<BadgeIssuanceRecord> {
     assertNotMainnet(input.network)
-    const run = this.db.transaction((): number => {
-      if (this.findByRequest(input.campusId, input.requestHash)) {
+    const lockClause = this.db.dialect === 'postgres' ? ' FOR UPDATE SKIP LOCKED' : ''
+    const issuanceId = await this.db.transaction(async (): Promise<number> => {
+      if (await this.findByRequest(input.campusId, input.requestHash)) {
         throw new AcademicError(409, 'This badge request is already approved on this campus')
       }
       // Prefer chain-verified blank mC Tokens, then the oldest.
-      const token = this.db
-        .prepare(
-          `SELECT id, asaId FROM blank_mc_tokens
-           WHERE campusId = ? AND issuerAddress = ? AND status = 'available'
-           ORDER BY chainVerified DESC, id ASC LIMIT 1`
-        )
-        .get(input.campusId, input.issuerAddress) as { id: number; asaId: number } | undefined
+      const token = await this.db.get<{ id: number; asaId: number }>(
+        `SELECT id, asaId FROM blank_mc_tokens
+         WHERE campusId = ? AND issuerAddress = ? AND status = 'available'
+         ORDER BY chainVerified DESC, id ASC LIMIT 1${lockClause}`,
+        [input.campusId, input.issuerAddress]
+      )
       if (!token) throw new AcademicError(409, 'No blank mC Token available; mint more first')
       const seal = buildUnsignedSealGroup({
         issuer: input.issuerAddress,
@@ -531,48 +542,55 @@ export class BadgeIssuanceRepo {
         noteJson: input.noteJson,
         network: input.network,
       })
-      const r = this.db
-        .prepare(
+      let newId: number
+      try {
+        newId = await this.db.insert(
           `INSERT INTO badge_issuances
             (campusId, requestHash, studentRowId, courseId, sessionAsa, walletAddress, issuerAddress, term, hashVerified,
              status, noteJson, asaId, sealJson, network, approvedAt, approvedBy)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'seal_queued', ?, ?, ?, ?, ?, ?)`
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'seal_queued', ?, ?, ?, ?, ?, ?)`,
+          [
+            input.campusId,
+            input.requestHash,
+            input.studentRowId,
+            input.courseId,
+            input.sessionAsa,
+            input.walletAddress,
+            input.issuerAddress,
+            input.term,
+            input.hashVerified ? 1 : 0,
+            JSON.stringify(input.note),
+            token.asaId,
+            JSON.stringify(seal),
+            input.network,
+            now(),
+            input.approvedBy ?? null,
+          ]
         )
-        .run(
-          input.campusId,
-          input.requestHash,
-          input.studentRowId,
-          input.courseId,
-          input.sessionAsa,
-          input.walletAddress,
-          input.issuerAddress,
-          input.term,
-          input.hashVerified ? 1 : 0,
-          JSON.stringify(input.note),
-          token.asaId,
-          JSON.stringify(seal),
-          input.network,
-          now(),
-          input.approvedBy ?? null
-        )
-      const issuanceId = Number(r.lastInsertRowid)
-      const upd = this.db
-        .prepare(`UPDATE blank_mc_tokens SET status = 'reserved', issuanceId = ? WHERE id = ? AND status = 'available'`)
-        .run(issuanceId, token.id)
+      } catch (e) {
+        if (isUniqueViolation(e)) {
+          throw new AcademicError(409, 'This badge request is already approved on this campus')
+        }
+        throw e
+      }
+      const upd = await this.db.run(
+        `UPDATE blank_mc_tokens SET status = 'reserved', issuanceId = ? WHERE id = ? AND status = 'available'`,
+        [newId, token.id]
+      )
       if (upd.changes !== 1) throw new AcademicError(409, 'No blank mC Token available; mint more first')
-      return issuanceId
+      return newId
     })
-    return this.get(run())
+    return this.get(issuanceId)
   }
 
   /** Record the transaction id of the human-signed seal group. The reserved blank mC Token becomes a metaBADGE. */
-  recordSealed(
+  async recordSealed(
     id: number,
     rawTxId: unknown,
     sealedBy?: string | null,
     chainVerified = false
-  ): BadgeIssuanceRecord {
-    const existing = this.get(id)
+  ): Promise<BadgeIssuanceRecord> {
+    const existing = await this.get(id)
     const txId = validateTxId(rawTxId)
     if (existing.status === 'released') {
       throw new AcademicError(409, 'A released issuance cannot be sealed; approve the request again')
@@ -582,21 +600,20 @@ export class BadgeIssuanceRepo {
         throw new AcademicError(409, 'This metaBADGE is already sealed; the transaction id cannot be changed')
       }
       if (chainVerified && !existing.sealChainVerified) {
-        this.db.prepare(`UPDATE badge_issuances SET sealChainVerified = 1 WHERE id = ? AND status = 'sealed'`).run(id)
+        await this.db.run(`UPDATE badge_issuances SET sealChainVerified = 1 WHERE id = ? AND status = 'sealed'`, [id])
         return this.get(id)
       }
       return existing
     }
-    this.db.transaction(() => {
-      const upd = this.db
-        .prepare(
-          `UPDATE badge_issuances SET status = 'sealed', sealTxId = ?, sealedAt = ?, sealedBy = ?, sealChainVerified = ?
-           WHERE id = ? AND status = 'seal_queued'`
-        )
-        .run(txId, now(), sealedBy ?? null, chainVerified ? 1 : 0, id)
+    await this.db.transaction(async () => {
+      const upd = await this.db.run(
+        `UPDATE badge_issuances SET status = 'sealed', sealTxId = ?, sealedAt = ?, sealedBy = ?, sealChainVerified = ?
+         WHERE id = ? AND status = 'seal_queued'`,
+        [txId, now(), sealedBy ?? null, chainVerified ? 1 : 0, id]
+      )
       if (upd.changes !== 1) throw new AcademicError(409, 'This issuance is not waiting for a seal')
-      this.db.prepare(`UPDATE blank_mc_tokens SET status = 'sealed' WHERE issuanceId = ? AND status = 'reserved'`).run(id)
-    })()
+      await this.db.run(`UPDATE blank_mc_tokens SET status = 'sealed' WHERE issuanceId = ? AND status = 'reserved'`, [id])
+    })
     return this.get(id)
   }
 
@@ -605,31 +622,29 @@ export class BadgeIssuanceRepo {
    * and mark this row `released`. Never deletes. A sealed issuance returns 409. The same request
    * can then be approved again.
    */
-  release(id: number, releasedBy?: string | null): BadgeIssuanceRecord {
-    const existing = this.get(id)
+  async release(id: number, releasedBy?: string | null): Promise<BadgeIssuanceRecord> {
+    const existing = await this.get(id)
     if (existing.status === 'sealed') {
       throw new AcademicError(409, 'A sealed metaBADGE cannot be released')
     }
     if (existing.status === 'released') {
       throw new AcademicError(409, 'This issuance is already released')
     }
-    this.db.transaction(() => {
-      const upd = this.db
-        .prepare(
-          `UPDATE badge_issuances SET status = 'released', releasedAt = ?, releasedBy = ?
-           WHERE id = ? AND status = 'seal_queued'`
-        )
-        .run(now(), releasedBy ?? null, id)
+    await this.db.transaction(async () => {
+      const upd = await this.db.run(
+        `UPDATE badge_issuances SET status = 'released', releasedAt = ?, releasedBy = ?
+         WHERE id = ? AND status = 'seal_queued'`,
+        [now(), releasedBy ?? null, id]
+      )
       if (upd.changes !== 1) throw new AcademicError(409, 'This issuance is not waiting for a seal')
-      const tok = this.db
-        .prepare(
-          `UPDATE blank_mc_tokens SET status = 'available', issuanceId = NULL WHERE issuanceId = ? AND status = 'reserved'`
-        )
-        .run(id)
+      const tok = await this.db.run(
+        `UPDATE blank_mc_tokens SET status = 'available', issuanceId = NULL WHERE issuanceId = ? AND status = 'reserved'`,
+        [id]
+      )
       if (tok.changes !== 1) {
         throw new AcademicError(409, 'The reserved blank mC Token could not be returned to the pool')
       }
-    })()
+    })
     return this.get(id)
   }
 }

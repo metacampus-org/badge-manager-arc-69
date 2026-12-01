@@ -18,8 +18,8 @@ export async function POST(request: NextRequest, { params }: Ctx) {
   const { id } = await params
   return studentRoute(request, async (_store, session) => {
     const repo = getBadgeIssuanceStore()
-    const existing = repo.get(parseId(id))
-    assertCampusIdAccess(session, existing.campusId, 'write access')
+    const existing = await repo.get(parseId(id))
+    await assertCampusIdAccess(session, existing.campusId, 'write access')
     return repo.release(existing.id, session.email)
   })
 }

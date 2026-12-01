@@ -1,6 +1,7 @@
 import type Database from 'better-sqlite3'
 import algosdk from 'algosdk'
-import { AcademicError, parseId, type CatalogListOptions } from '@/lib/academic-structure'
+import { AcademicError, nocase, parseId, type CatalogListOptions } from '@/lib/academic-structure'
+import { isForeignKeyViolation, isUniqueViolation, toSqlDb, type SqlDb } from '@/lib/storage/sql-db'
 import {
   STUDENT_IMPORT_ROW_CAP,
   TREASURY_SEED_NOTE,
@@ -114,11 +115,11 @@ function parseSource(raw: unknown, fallback: StudentSource): StudentSource {
 }
 
 function translateConstraint(err: unknown, what: string): never {
-  const code = (err as { code?: string })?.code || ''
-  if (code === 'SQLITE_CONSTRAINT_UNIQUE') {
+  // SQLite UNIQUE / Postgres 23505 and FOREIGNKEY / 23503 map to the same 409s.
+  if (isUniqueViolation(err)) {
     throw new AcademicError(409, what)
   }
-  if (code === 'SQLITE_CONSTRAINT_FOREIGNKEY') {
+  if (isForeignKeyViolation(err)) {
     throw new AcademicError(409, `${what} is still referenced by other records`)
   }
   throw err
@@ -156,65 +157,75 @@ const STUDENT_SELECT = `SELECT s.*, c.code AS campusCode, c.name AS campusName
   FROM students s JOIN campuses c ON c.id = s.campusId`
 
 export class StudentRecordsRepo implements StudentStore {
-  constructor(private db: Database.Database) {}
+  private db: SqlDb
 
-  listStudents(campusId?: number, opts?: CatalogListOptions): StudentRecord[] {
-    const hide = notArchivedClause('s', opts?.includeArchived)
-    if (campusId !== undefined) {
-      this.requireCampus(campusId)
-      return this.db
-        .prepare(`${STUDENT_SELECT} WHERE s.campusId = ?${hide} ORDER BY s.studentId COLLATE NOCASE`)
-        .all(campusId) as StudentRecord[]
-    }
-    return this.db
-      .prepare(`${STUDENT_SELECT} WHERE 1=1${hide} ORDER BY c.name COLLATE NOCASE, s.studentId COLLATE NOCASE`)
-      .all() as StudentRecord[]
+  constructor(db: SqlDb | Database.Database) {
+    this.db = toSqlDb(db)
   }
 
-  getStudent(id: number): StudentRecord {
-    const row = this.db.prepare(`${STUDENT_SELECT} WHERE s.id = ?`).get(id) as StudentRecord | undefined
+  async listStudents(campusId?: number, opts?: CatalogListOptions): Promise<StudentRecord[]> {
+    const hide = notArchivedClause('s', opts?.includeArchived)
+    if (campusId !== undefined) {
+      await this.requireCampus(campusId)
+      return this.db.all<StudentRecord>(
+        `${STUDENT_SELECT} WHERE s.campusId = ?${hide} ORDER BY ${nocase(this.db, 's.studentId')}`,
+        [campusId]
+      )
+    }
+    return this.db.all<StudentRecord>(
+      `${STUDENT_SELECT} WHERE 1=1${hide} ORDER BY ${nocase(this.db, 'c.name')}, ${nocase(this.db, 's.studentId')}`
+    )
+  }
+
+  async getStudent(id: number): Promise<StudentRecord> {
+    const row = await this.db.get<StudentRecord>(`${STUDENT_SELECT} WHERE s.id = ?`, [id])
     if (!row) throw new AcademicError(404, `Student ${id} not found`)
     return row
   }
 
-  findStudentByCampusStudentId(campusId: number, studentId: string): StudentRecord | null {
-    const row = this.db
-      .prepare(`${STUDENT_SELECT} WHERE s.campusId = ? AND s.studentId = ? COLLATE NOCASE`)
-      .get(campusId, studentId) as StudentRecord | undefined
+  async findStudentByCampusStudentId(campusId: number, studentId: string): Promise<StudentRecord | null> {
+    // SQLite: `= ? COLLATE NOCASE`; Postgres: lower(s.studentId) = lower(?) (same ASCII case folding).
+    const match =
+      this.db.dialect === 'postgres' ? 'lower(s.studentId) = lower(?)' : 's.studentId = ? COLLATE NOCASE'
+    const row = await this.db.get<StudentRecord>(`${STUDENT_SELECT} WHERE s.campusId = ? AND ${match}`, [
+      campusId,
+      studentId,
+    ])
     return row || null
   }
 
-  findActiveStudentByWallet(walletAddress: string, campusId?: number): StudentRecord | null {
+  async findActiveStudentByWallet(walletAddress: string, campusId?: number): Promise<StudentRecord | null> {
     if (!walletAddress) return null
     if (campusId !== undefined) {
-      const row = this.db
-        .prepare(
-          `${STUDENT_SELECT} WHERE s.archivedAt IS NULL AND s.walletAddress = ? AND s.campusId = ?`
-        )
-        .get(walletAddress, campusId) as StudentRecord | undefined
+      const row = await this.db.get<StudentRecord>(
+        `${STUDENT_SELECT} WHERE s.archivedAt IS NULL AND s.walletAddress = ? AND s.campusId = ?`,
+        [walletAddress, campusId]
+      )
       return row || null
     }
-    const row = this.db
-      .prepare(`${STUDENT_SELECT} WHERE s.archivedAt IS NULL AND s.walletAddress = ?`)
-      .get(walletAddress) as StudentRecord | undefined
+    const row = await this.db.get<StudentRecord>(
+      `${STUDENT_SELECT} WHERE s.archivedAt IS NULL AND s.walletAddress = ?`,
+      [walletAddress]
+    )
     return row || null
   }
 
-  private requireCampus(id: number): { id: number; code: string; name: string; archivedAt: string | null } {
-    const row = this.db
-      .prepare('SELECT id, code, name, archivedAt FROM campuses WHERE id = ?')
-      .get(id) as { id: number; code: string; name: string; archivedAt: string | null } | undefined
+  private async requireCampus(id: number): Promise<{ id: number; code: string; name: string; archivedAt: string | null }> {
+    const row = await this.db.get<{ id: number; code: string; name: string; archivedAt: string | null }>(
+      'SELECT id, code, name, archivedAt FROM campuses WHERE id = ?',
+      [id]
+    )
     if (!row) throw new AcademicError(404, `Campus ${id} not found`)
     return row
   }
 
-  createStudent(input: unknown): StudentRecord {
+  async createStudent(input: unknown): Promise<StudentRecord> {
     const body = asObject(input)
     rejectUnknown(body, ['campusId', 'studentId', 'student_id', 'name', 'studentHash', 'walletAddress', 'source'])
     const campusId = parseId(body.campusId, 'campusId')
     const studentId = normalizeStudentId(body.studentId ?? body.student_id, body.studentId !== undefined ? 'studentId' : 'student_id')
     const name = optString(body, 'name', 120) ?? null
-    const campus = this.requireCampus(campusId)
+    const campus = await this.requireCampus(campusId)
     if (campus.archivedAt) {
       throw new AcademicError(409, 'Cannot add a student to an archived campus')
     }
@@ -231,21 +242,21 @@ export class StudentRecordsRepo implements StudentStore {
       linkedAt = now()
     }
     const ts = now()
+    let id: number
     try {
-      const r = this.db
-        .prepare(
-          `INSERT INTO students (campusId, studentId, name, studentHash, walletAddress, linkedAt, source, createdAt, updatedAt)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
-        )
-        .run(campusId, studentId, name, studentHash, walletAddress, linkedAt, source, ts, ts)
-      return this.getStudent(Number(r.lastInsertRowid))
+      id = await this.db.insert(
+        `INSERT INTO students (campusId, studentId, name, studentHash, walletAddress, linkedAt, source, createdAt, updatedAt)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [campusId, studentId, name, studentHash, walletAddress, linkedAt, source, ts, ts]
+      )
     } catch (e) {
       translateConstraint(e, 'A student with that Student ID, hash or wallet already exists on this campus')
     }
+    return this.getStudent(id)
   }
 
-  importStudents(campusId: number, rows: unknown[]): StudentImportResult {
-    const campus = this.requireCampus(campusId)
+  async importStudents(campusId: number, rows: unknown[]): Promise<StudentImportResult> {
+    const campus = await this.requireCampus(campusId)
     if (campus.archivedAt) {
       throw new AcademicError(409, 'Cannot import students into an archived campus')
     }
@@ -257,34 +268,39 @@ export class StudentRecordsRepo implements StudentStore {
     }
 
     const results: ImportRowResult[] = []
-    const run = this.db.transaction(() => {
-      rows.forEach((raw, index) => {
+    // One transaction for the batch; each row runs in its own savepoint so a bad row
+    // (validation or constraint error) is reported without aborting the rest. Postgres
+    // needs the savepoint because any error aborts the enclosing transaction.
+    await this.db.transaction(async () => {
+      for (const [index, raw] of rows.entries()) {
         try {
-          const body = asObject(raw)
-          rejectUnknown(body, ['studentId', 'student_id', 'name'])
-          const studentId = normalizeStudentId(
-            body.studentId ?? body.student_id,
-            body.studentId !== undefined ? 'studentId' : 'student_id'
-          )
-          const nameIn = optString(body, 'name', 120)
-          const existing = this.findStudentByCampusStudentId(campusId, studentId)
-          if (!existing) {
-            const created = this.createStudent({
-              campusId,
-              studentId,
-              name: nameIn === undefined ? null : nameIn,
-              source: 'sis_batch',
-            })
-            results.push({ index, studentId, status: 'created', id: created.id })
-            return
-          }
-          if (nameIn !== undefined && nameIn !== existing.name) {
-            const ts = now()
-            this.db.prepare('UPDATE students SET name = ?, updatedAt = ? WHERE id = ?').run(nameIn, ts, existing.id)
-            results.push({ index, studentId, status: 'updated', id: existing.id })
-            return
-          }
-          results.push({ index, studentId, status: 'unchanged', id: existing.id })
+          await this.db.savepoint(async () => {
+            const body = asObject(raw)
+            rejectUnknown(body, ['studentId', 'student_id', 'name'])
+            const studentId = normalizeStudentId(
+              body.studentId ?? body.student_id,
+              body.studentId !== undefined ? 'studentId' : 'student_id'
+            )
+            const nameIn = optString(body, 'name', 120)
+            const existing = await this.findStudentByCampusStudentId(campusId, studentId)
+            if (!existing) {
+              const created = await this.createStudent({
+                campusId,
+                studentId,
+                name: nameIn === undefined ? null : nameIn,
+                source: 'sis_batch',
+              })
+              results.push({ index, studentId, status: 'created', id: created.id })
+              return
+            }
+            if (nameIn !== undefined && nameIn !== existing.name) {
+              const ts = now()
+              await this.db.run('UPDATE students SET name = ?, updatedAt = ? WHERE id = ?', [nameIn, ts, existing.id])
+              results.push({ index, studentId, status: 'updated', id: existing.id })
+              return
+            }
+            results.push({ index, studentId, status: 'unchanged', id: existing.id })
+          })
         } catch (e) {
           const message = e instanceof AcademicError ? e.message : e instanceof Error ? e.message : 'Invalid row'
           const studentId =
@@ -293,19 +309,18 @@ export class StudentRecordsRepo implements StudentStore {
               : ''
           results.push({ index, studentId, status: 'error', error: message })
         }
-      })
+      }
     })
-    run()
 
     const summary = { created: 0, updated: 0, unchanged: 0, error: 0 }
     for (const r of results) summary[r.status]++
     return { results, summary }
   }
 
-  linkStudent(id: number, input: unknown): StudentRecord {
+  async linkStudent(id: number, input: unknown): Promise<StudentRecord> {
     const body = asObject(input)
     rejectUnknown(body, ['studentHash', 'walletAddress'])
-    const existing = this.getStudent(id)
+    const existing = await this.getStudent(id)
     if (existing.archivedAt) {
       throw new AcademicError(409, 'Cannot link an archived student; unarchive them first')
     }
@@ -326,44 +341,42 @@ export class StudentRecordsRepo implements StudentStore {
     const ts = now()
     const linkedAt = existing.linkedAt || ts
     try {
-      this.db
-        .prepare(
-          'UPDATE students SET studentHash = ?, walletAddress = ?, linkedAt = ?, updatedAt = ? WHERE id = ?'
-        )
-        .run(studentHash, walletAddress, linkedAt, ts, id)
+      await this.db.run(
+        'UPDATE students SET studentHash = ?, walletAddress = ?, linkedAt = ?, updatedAt = ? WHERE id = ?',
+        [studentHash, walletAddress, linkedAt, ts, id]
+      )
     } catch (e) {
       translateConstraint(e, 'That student hash or wallet is already linked on this campus')
     }
     return this.getStudent(id)
   }
 
-  archiveStudent(id: number): StudentRecord {
-    const existing = this.getStudent(id)
+  async archiveStudent(id: number): Promise<StudentRecord> {
+    const existing = await this.getStudent(id)
     if (existing.archivedAt) return existing
     const ts = now()
-    this.db.prepare('UPDATE students SET archivedAt = ?, updatedAt = ? WHERE id = ?').run(ts, ts, id)
+    await this.db.run('UPDATE students SET archivedAt = ?, updatedAt = ? WHERE id = ?', [ts, ts, id])
     return this.getStudent(id)
   }
 
-  unarchiveStudent(id: number): StudentRecord {
-    const existing = this.getStudent(id)
+  async unarchiveStudent(id: number): Promise<StudentRecord> {
+    const existing = await this.getStudent(id)
     if (!existing.archivedAt) return existing
-    const campus = this.requireCampus(existing.campusId)
+    const campus = await this.requireCampus(existing.campusId)
     if (campus.archivedAt) {
       throw new AcademicError(409, 'Cannot unarchive a student while their campus is archived')
     }
     try {
-      this.db.prepare('UPDATE students SET archivedAt = NULL, updatedAt = ? WHERE id = ?').run(now(), id)
+      await this.db.run('UPDATE students SET archivedAt = NULL, updatedAt = ? WHERE id = ?', [now(), id])
     } catch (e) {
       translateConstraint(e, 'A student with that hash or wallet is already active on this campus')
     }
     return this.getStudent(id)
   }
 
-  listSeedQueue(campusId: number): StudentRecord[] {
-    this.requireCampus(campusId)
-    return this.db
-      .prepare(
+  async listSeedQueue(campusId: number): Promise<StudentRecord[]> {
+    await this.requireCampus(campusId)
+    return this.db.all<StudentRecord>(
         `${STUDENT_SELECT}
          WHERE s.campusId = ?
            AND s.archivedAt IS NULL
@@ -373,34 +386,33 @@ export class StudentRecordsRepo implements StudentStore {
              SELECT 1 FROM treasury_seeds t
              WHERE t.campusId = s.campusId AND t.studentHash = s.studentHash
            )
-         ORDER BY s.linkedAt ASC, s.id ASC`
-      )
-      .all(campusId) as StudentRecord[]
+         ORDER BY s.linkedAt ASC, s.id ASC`,
+      [campusId]
+    )
   }
 
-  listSeedHistory(campusId: number): TreasurySeedRecord[] {
-    this.requireCampus(campusId)
-    const rows = this.db
-      .prepare(
-        `SELECT * FROM treasury_seeds WHERE campusId = ? ORDER BY queuedAt DESC, id DESC`
-      )
-      .all(campusId) as Array<Omit<TreasurySeedRecord, 'payment'> & { paymentJson: string }>
+  async listSeedHistory(campusId: number): Promise<TreasurySeedRecord[]> {
+    await this.requireCampus(campusId)
+    const rows = await this.db.all<Omit<TreasurySeedRecord, 'payment'> & { paymentJson: string }>(
+      `SELECT * FROM treasury_seeds WHERE campusId = ? ORDER BY queuedAt DESC, id DESC`,
+      [campusId]
+    )
     return rows.map((r) => {
       const { paymentJson, ...rest } = r
       return { ...rest, payment: parsePayment(paymentJson) }
     })
   }
 
-  queueSeed(
+  async queueSeed(
     campusId: number,
     studentId: number,
     input: { treasuryAddress: string; amountMicroAlgos: number; network: string; queuedBy?: string | null }
-  ): TreasurySeedRecord {
-    const campus = this.requireCampus(campusId)
+  ): Promise<TreasurySeedRecord> {
+    const campus = await this.requireCampus(campusId)
     if (campus.archivedAt) {
       throw new AcademicError(409, 'Cannot queue a seed on an archived campus')
     }
-    const student = this.getStudent(studentId)
+    const student = await this.getStudent(studentId)
     if (student.campusId !== campusId) {
       throw new AcademicError(409, 'That student does not belong to this campus')
     }
@@ -425,14 +437,13 @@ export class StudentRecordsRepo implements StudentStore {
       network: input.network || 'testnet',
     })
     const ts = now()
+    let id: number
     try {
-      const r = this.db
-        .prepare(
-          `INSERT INTO treasury_seeds
-            (campusId, studentRowId, studentHash, walletAddress, amountMicroAlgos, note, queuedAt, queuedBy, paymentJson)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
-        )
-        .run(
+      id = await this.db.insert(
+        `INSERT INTO treasury_seeds
+          (campusId, studentRowId, studentHash, walletAddress, amountMicroAlgos, note, queuedAt, queuedBy, paymentJson)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [
           campusId,
           student.id,
           student.studentHash,
@@ -441,16 +452,18 @@ export class StudentRecordsRepo implements StudentStore {
           TREASURY_SEED_NOTE,
           ts,
           input.queuedBy ?? null,
-          JSON.stringify(payment)
-        )
-      const row = this.db
-        .prepare('SELECT * FROM treasury_seeds WHERE id = ?')
-        .get(Number(r.lastInsertRowid)) as Omit<TreasurySeedRecord, 'payment'> & { paymentJson: string }
-      const { paymentJson, ...rest } = row
-      return { ...rest, payment: parsePayment(paymentJson) }
+          JSON.stringify(payment),
+        ]
+      )
     } catch (e) {
       translateConstraint(e, 'This student hash already has a seed on this campus')
     }
+    const row = (await this.db.get<Omit<TreasurySeedRecord, 'payment'> & { paymentJson: string }>(
+      'SELECT * FROM treasury_seeds WHERE id = ?',
+      [id]
+    ))!
+    const { paymentJson, ...rest } = row
+    return { ...rest, payment: parsePayment(paymentJson) }
   }
 }
 

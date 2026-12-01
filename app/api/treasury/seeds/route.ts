@@ -24,8 +24,8 @@ export async function POST(request: NextRequest) {
     const obj = body as Record<string, unknown>
     const campusId = parseId(obj.campusId, 'campusId')
     const studentId = parseId(obj.studentId, 'studentId')
-    assertCampusIdAccess(session, campusId, 'write access')
-    const campus = getCatalogStore().getCampus(campusId)
+    await assertCampusIdAccess(session, campusId, 'write access')
+    const campus = await getCatalogStore().getCampus(campusId)
     const treasuryAddress = treasuryAddressForCampus(campus)
     if (!treasuryAddress) {
       throw new AcademicError(
@@ -36,7 +36,7 @@ export async function POST(request: NextRequest) {
     // The seed amount is server-configured only (TREASURY_SEED_ALGO, default 1.0, cap 100).
     // Any client-supplied amount is ignored.
     const amountMicroAlgos = treasurySeedMicroAlgos()
-    const record = store.queueSeed(campusId, studentId, {
+    const record = await store.queueSeed(campusId, studentId, {
       treasuryAddress,
       amountMicroAlgos,
       network: getConfiguredNetwork() || 'testnet',

@@ -70,23 +70,23 @@ export interface UnsignedSeedPayment {
  * There is no delete method. Archive / unarchive a student instead.
  */
 export interface StudentStore {
-  listStudents(campusId?: number, opts?: CatalogListOptions): StudentRecord[]
-  getStudent(id: number): StudentRecord
-  findStudentByCampusStudentId(campusId: number, studentId: string): StudentRecord | null
-  findActiveStudentByWallet(walletAddress: string, campusId?: number): StudentRecord | null
-  createStudent(input: unknown): StudentRecord
-  importStudents(campusId: number, rows: unknown[]): StudentImportResult
-  linkStudent(id: number, input: unknown): StudentRecord
-  archiveStudent(id: number): StudentRecord
-  unarchiveStudent(id: number): StudentRecord
+  listStudents(campusId?: number, opts?: CatalogListOptions): Promise<StudentRecord[]>
+  getStudent(id: number): Promise<StudentRecord>
+  findStudentByCampusStudentId(campusId: number, studentId: string): Promise<StudentRecord | null>
+  findActiveStudentByWallet(walletAddress: string, campusId?: number): Promise<StudentRecord | null>
+  createStudent(input: unknown): Promise<StudentRecord>
+  importStudents(campusId: number, rows: unknown[]): Promise<StudentImportResult>
+  linkStudent(id: number, input: unknown): Promise<StudentRecord>
+  archiveStudent(id: number): Promise<StudentRecord>
+  unarchiveStudent(id: number): Promise<StudentRecord>
 
-  listSeedQueue(campusId: number): StudentRecord[]
-  listSeedHistory(campusId: number): TreasurySeedRecord[]
+  listSeedQueue(campusId: number): Promise<StudentRecord[]>
+  listSeedHistory(campusId: number): Promise<TreasurySeedRecord[]>
   queueSeed(
     campusId: number,
     studentId: number,
     input: { treasuryAddress: string; amountMicroAlgos: number; network: string; queuedBy?: string | null }
-  ): TreasurySeedRecord
+  ): Promise<TreasurySeedRecord>
 }
 
 export const STUDENT_IMPORT_ROW_CAP = 500

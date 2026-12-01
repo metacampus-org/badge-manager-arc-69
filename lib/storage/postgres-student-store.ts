@@ -1,7 +1,9 @@
-import { AcademicError } from '../academic-structure'
-import { POSTGRES_CATALOG_NOT_IMPLEMENTED } from './postgres-catalog-store'
+import { StudentRecordsRepo } from '../student-records'
+import type { SqlDb } from './sql-db'
+import { getPostgresSqlDb } from './postgres'
 import type { StudentStore } from './student-types'
 
-export function createPostgresStudentStore(): StudentStore {
-  throw new AcademicError(501, POSTGRES_CATALOG_NOT_IMPLEMENTED)
+/** Postgres/Neon adapter for StudentStore (connection string in the app, a SqlDb in tests). */
+export function createPostgresStudentStore(target: string | SqlDb): StudentStore {
+  return new StudentRecordsRepo(typeof target === 'string' ? getPostgresSqlDb(target) : target)
 }

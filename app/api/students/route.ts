@@ -10,24 +10,26 @@ export const dynamic = 'force-dynamic'
 
 /** GET /api/students — list (admin session required). ?campusId=&includeArchived=true */
 export async function GET(request: NextRequest) {
-  return studentRoute(request, (store, session) => {
+  return studentRoute(request, async (store, session) => {
     const rawCampus = optionalQueryId(request, 'campusId')
     if (rawCampus !== undefined) {
       const campusId = parseId(rawCampus, 'campusId')
-      assertCampusIdAccess(session, campusId)
+      await assertCampusIdAccess(session, campusId)
       return store.listStudents(campusId, { includeArchived: optionalQueryFlag(request, 'includeArchived') })
     }
-    const all = store.listStudents(undefined, { includeArchived: optionalQueryFlag(request, 'includeArchived') })
+    const all = await store.listStudents(undefined, { includeArchived: optionalQueryFlag(request, 'includeArchived') })
     const scope = campusScopeOf(session)
     if (scope.type === 'all') return all
     const catalog = getCatalogStore()
-    return all.filter((s) => {
-      try {
-        return campusInScope(scope, catalog.getCampus(s.campusId))
-      } catch {
-        return false
-      }
-    })
+    const keep = await Promise.all(
+      all.map((s) =>
+        catalog.getCampus(s.campusId).then(
+          (c) => campusInScope(scope, c),
+          () => false
+        )
+      )
+    )
+    return all.filter((_, i) => keep[i])
   })
 }
 
@@ -41,7 +43,7 @@ export async function POST(request: NextRequest) {
       if (campusId !== undefined && campusId !== null) {
         const n = typeof campusId === 'string' && /^\d+$/.test(campusId.trim()) ? Number(campusId) : campusId
         if (typeof n === 'number' && Number.isSafeInteger(n) && n > 0) {
-          assertCampusIdAccess(session, n, 'write access')
+          await assertCampusIdAccess(session, n, 'write access')
         }
       }
       return store.createStudent(body)

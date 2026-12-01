@@ -31,13 +31,15 @@ export async function studentRoute(
   }
 }
 
-export function assertStudentCampusAccess(session: AdminSessionPayload, student: StudentRecord): void {
-  const campus = getCatalogStore().getCampus(student.campusId)
+/** Async (the store is async): callers MUST await it, or the scope check would not block. */
+export async function assertStudentCampusAccess(session: AdminSessionPayload, student: StudentRecord): Promise<void> {
+  const campus = await getCatalogStore().getCampus(student.campusId)
   assertCampusScope(session, campus, 'access')
 }
 
-export function assertCampusIdAccess(session: AdminSessionPayload, campusId: number, action = 'access'): void {
-  const campus = getCatalogStore().getCampus(campusId)
+/** Async (the store is async): callers MUST await it, or the scope check would not block. */
+export async function assertCampusIdAccess(session: AdminSessionPayload, campusId: number, action = 'access'): Promise<void> {
+  const campus = await getCatalogStore().getCampus(campusId)
   assertCampusScope(session, campus, action)
 }
 

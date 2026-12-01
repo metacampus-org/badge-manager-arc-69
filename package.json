@@ -15,6 +15,7 @@
   "dependencies": {
     "@blockshake/defly-connect": "^1.2.1",
     "@hookform/resolvers": "^3.10.0",
+    "@neondatabase/serverless": "^1.2.2",
     "@perawallet/connect": "^1.4.2",
     "@radix-ui/react-accordion": "1.2.2",
     "@radix-ui/react-alert-dialog": "1.1.4",
@@ -84,6 +85,7 @@
     "ws": ">=8.17.1"
   },
   "devDependencies": {
+    "@electric-sql/pglite": "^0.6.1",
     "@tailwindcss/postcss": "^4.1.9",
     "@types/node": "^22.18.1",
     "@types/react": "^19",

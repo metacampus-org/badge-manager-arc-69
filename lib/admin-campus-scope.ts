@@ -55,9 +55,15 @@ export function assertCampusScope(
   }
 }
 
-function campusOfDepartment(store: CatalogStore, departmentId: number): Campus {
-  const department = store.getDepartment(departmentId)
+async function campusOfDepartment(store: CatalogStore, departmentId: number): Promise<Campus> {
+  const department = await store.getDepartment(departmentId)
   return store.getCampus(department.campusId)
+}
+
+/** Async filter: keep rows whose predicate resolves true (errors count as false). */
+async function filterAsync<T>(rows: T[], pred: (row: T) => Promise<boolean>): Promise<T[]> {
+  const keep = await Promise.all(rows.map((r) => pred(r).catch(() => false)))
+  return rows.filter((_, i) => keep[i])
 }
 
 /**
@@ -73,108 +79,94 @@ export function withCampusScope(store: CatalogStore, session: AdminSessionPayloa
   }
 
   return {
-    listCampuses(opts) {
-      return store.listCampuses(opts).filter((c) => campusInScope(scope, c))
+    async listCampuses(opts) {
+      return (await store.listCampuses(opts)).filter((c) => campusInScope(scope, c))
     },
-    getCampus(id) {
-      const campus = store.getCampus(id)
+    async getCampus(id) {
+      const campus = await store.getCampus(id)
       guard(campus)
       return campus
     },
-    createCampus() {
+    async createCampus() {
       throw new AcademicError(403, 'Only a super admin can create a campus.')
     },
-    updateCampus(id, input) {
-      guard(store.getCampus(id), 'write access')
+    async updateCampus(id, input) {
+      guard(await store.getCampus(id), 'write access')
       return store.updateCampus(id, input)
     },
-    archiveCampus(id) {
-      guard(store.getCampus(id), 'write access')
+    async archiveCampus(id) {
+      guard(await store.getCampus(id), 'write access')
       return store.archiveCampus(id)
     },
-    unarchiveCampus(id) {
-      guard(store.getCampus(id), 'write access')
+    async unarchiveCampus(id) {
+      guard(await store.getCampus(id), 'write access')
       return store.unarchiveCampus(id)
     },
 
-    listDepartments(campusId, opts) {
+    async listDepartments(campusId, opts) {
       if (campusId !== undefined) {
-        guard(store.getCampus(campusId))
+        guard(await store.getCampus(campusId))
         return store.listDepartments(campusId, opts)
       }
-      return store.listDepartments(undefined, opts).filter((d) => {
-        try {
-          return campusInScope(scope, store.getCampus(d.campusId))
-        } catch {
-          return false
-        }
-      })
+      return filterAsync(await store.listDepartments(undefined, opts), async (d) =>
+        campusInScope(scope, await store.getCampus(d.campusId))
+      )
     },
-    getDepartment(id) {
-      const department = store.getDepartment(id)
-      guard(store.getCampus(department.campusId))
+    async getDepartment(id) {
+      const department = await store.getDepartment(id)
+      guard(await store.getCampus(department.campusId))
       return department
     },
-    createDepartment(input) {
+    async createDepartment(input) {
       const body = input && typeof input === 'object' ? (input as { campusId?: unknown }) : {}
       if (body.campusId !== undefined && body.campusId !== null) {
         const n = typeof body.campusId === 'string' && /^\d+$/.test(body.campusId.trim()) ? Number(body.campusId) : body.campusId
         if (typeof n === 'number' && Number.isSafeInteger(n) && n > 0) {
-          guard(store.getCampus(n), 'write access')
+          guard(await store.getCampus(n), 'write access')
         }
       }
       return store.createDepartment(input)
     },
-    updateDepartment(id, input) {
-      const existing = store.getDepartment(id)
-      guard(store.getCampus(existing.campusId), 'write access')
+    async updateDepartment(id, input) {
+      const existing = await store.getDepartment(id)
+      guard(await store.getCampus(existing.campusId), 'write access')
       const body = input && typeof input === 'object' ? (input as { campusId?: unknown }) : {}
       if (body.campusId !== undefined && body.campusId !== null) {
         const n = typeof body.campusId === 'string' && /^\d+$/.test(body.campusId.trim()) ? Number(body.campusId) : body.campusId
         if (typeof n === 'number' && Number.isSafeInteger(n) && n > 0 && n !== existing.campusId) {
-          guard(store.getCampus(n), 'write access')
+          guard(await store.getCampus(n), 'write access')
         }
       }
       return store.updateDepartment(id, input)
     },
-    archiveDepartment(id) {
-      const department = store.getDepartment(id)
-      guard(store.getCampus(department.campusId), 'write access')
+    async archiveDepartment(id) {
+      const department = await store.getDepartment(id)
+      guard(await store.getCampus(department.campusId), 'write access')
       return store.archiveDepartment(id)
     },
-    unarchiveDepartment(id) {
-      const department = store.getDepartment(id)
-      guard(store.getCampus(department.campusId), 'write access')
+    async unarchiveDepartment(id) {
+      const department = await store.getDepartment(id)
+      guard(await store.getCampus(department.campusId), 'write access')
       return store.unarchiveDepartment(id)
     },
 
-    listCourses(departmentId, opts) {
+    async listCourses(departmentId, opts) {
       if (departmentId !== undefined) {
-        guard(campusOfDepartment(store, departmentId))
+        guard(await campusOfDepartment(store, departmentId))
         return store.listCourses(departmentId, opts)
       }
-      return store.listCourses(undefined, opts).filter((c) => {
+      return filterAsync(await store.listCourses(undefined, opts), async (c) => {
         const campusId = c.campusId
-        if (typeof campusId === 'number') {
-          try {
-            return campusInScope(scope, store.getCampus(campusId))
-          } catch {
-            return false
-          }
-        }
-        try {
-          return campusInScope(scope, campusOfDepartment(store, c.departmentId))
-        } catch {
-          return false
-        }
+        if (typeof campusId === 'number') return campusInScope(scope, await store.getCampus(campusId))
+        return campusInScope(scope, await campusOfDepartment(store, c.departmentId))
       })
     },
-    getCourse(id) {
-      const course = store.getCourse(id)
-      guard(campusOfDepartment(store, course.departmentId))
+    async getCourse(id) {
+      const course = await store.getCourse(id)
+      guard(await campusOfDepartment(store, course.departmentId))
       return course
     },
-    createCourse(input) {
+    async createCourse(input) {
       const body = input && typeof input === 'object' ? (input as { departmentId?: unknown }) : {}
       if (body.departmentId !== undefined && body.departmentId !== null) {
         const n =
@@ -182,14 +174,14 @@ export function withCampusScope(store: CatalogStore, session: AdminSessionPayloa
             ? Number(body.departmentId)
             : body.departmentId
         if (typeof n === 'number' && Number.isSafeInteger(n) && n > 0) {
-          guard(campusOfDepartment(store, n), 'write access')
+          guard(await campusOfDepartment(store, n), 'write access')
         }
       }
       return store.createCourse(input)
     },
-    updateCourse(id, input) {
-      const existing = store.getCourse(id)
-      guard(campusOfDepartment(store, existing.departmentId), 'write access')
+    async updateCourse(id, input) {
+      const existing = await store.getCourse(id)
+      guard(await campusOfDepartment(store, existing.departmentId), 'write access')
       const body = input && typeof input === 'object' ? (input as { departmentId?: unknown }) : {}
       if (body.departmentId !== undefined && body.departmentId !== null) {
         const n =
@@ -197,19 +189,19 @@ export function withCampusScope(store: CatalogStore, session: AdminSessionPayloa
             ? Number(body.departmentId)
             : body.departmentId
         if (typeof n === 'number' && Number.isSafeInteger(n) && n > 0 && n !== existing.departmentId) {
-          guard(campusOfDepartment(store, n), 'write access')
+          guard(await campusOfDepartment(store, n), 'write access')
         }
       }
       return store.updateCourse(id, input)
     },
-    archiveCourse(id) {
-      const course = store.getCourse(id)
-      guard(campusOfDepartment(store, course.departmentId), 'write access')
+    async archiveCourse(id) {
+      const course = await store.getCourse(id)
+      guard(await campusOfDepartment(store, course.departmentId), 'write access')
       return store.archiveCourse(id)
     },
-    unarchiveCourse(id) {
-      const course = store.getCourse(id)
-      guard(campusOfDepartment(store, course.departmentId), 'write access')
+    async unarchiveCourse(id) {
+      const course = await store.getCourse(id)
+      guard(await campusOfDepartment(store, course.departmentId), 'write access')
       return store.unarchiveCourse(id)
     },
   }

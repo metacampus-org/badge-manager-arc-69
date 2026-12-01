@@ -13,8 +13,8 @@ type Ctx = { params: Promise<{ id: string }> }
 export async function GET(request: NextRequest, { params }: Ctx) {
   const { id } = await params
   return studentRoute(request, async (_store, session) => {
-    const record = getBadgeIssuanceStore().get(parseId(id))
-    assertCampusIdAccess(session, record.campusId)
+    const record = await getBadgeIssuanceStore().get(parseId(id))
+    await assertCampusIdAccess(session, record.campusId)
     return withUnsignedTxns(record)
   })
 }

@@ -23,8 +23,8 @@ export async function POST(request: NextRequest, { params }: Ctx) {
   const { id } = await params
   return studentRoute(request, async (_store, session) => {
     const repo = getBadgeIssuanceStore()
-    const existing = repo.get(parseId(id))
-    assertCampusIdAccess(session, existing.campusId, 'write access')
+    const existing = await repo.get(parseId(id))
+    await assertCampusIdAccess(session, existing.campusId, 'write access')
     const body = await readJson(request)
     if (!body || typeof body !== 'object' || Array.isArray(body)) {
       throw new AcademicError(400, 'Request body must be a JSON object')

@@ -42,7 +42,7 @@ export async function GET(request: NextRequest) {
     const kept = []
     for (const req of requests) {
       const sender = (req as { sender?: string }).sender
-      if (walletLinkedToActiveStudent(store, sender)) kept.push(req)
+      if (await walletLinkedToActiveStudent(store, sender)) kept.push(req)
       else hiddenUnlinked += 1
     }
     requests = kept

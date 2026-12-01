@@ -14,7 +14,7 @@ export const dynamic = 'force-dynamic'
 export async function GET(request: NextRequest) {
   return studentRoute(request, async (_store, session) => {
     const campusId = parseId(request.nextUrl.searchParams.get('campusId'), 'campusId')
-    assertCampusIdAccess(session, campusId)
+    await assertCampusIdAccess(session, campusId)
     return listBadgeRequests(badgeRequestDeps(), campusId)
   })
 }

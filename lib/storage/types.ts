@@ -17,24 +17,25 @@ export type { AcademicCourse, Campus, CatalogListOptions, Department }
  * returns an archived row so it can be unarchived or inspected.
  */
 export interface CatalogStore {
-  listCampuses(opts?: CatalogListOptions): Campus[]
-  getCampus(id: number): Campus
-  createCampus(input: unknown): Campus
-  updateCampus(id: number, input: unknown): Campus
-  archiveCampus(id: number): Campus
-  unarchiveCampus(id: number): Campus
+  // Every method is async: SQLite (default) or Postgres when DATABASE_URL is set.
+  listCampuses(opts?: CatalogListOptions): Promise<Campus[]>
+  getCampus(id: number): Promise<Campus>
+  createCampus(input: unknown): Promise<Campus>
+  updateCampus(id: number, input: unknown): Promise<Campus>
+  archiveCampus(id: number): Promise<Campus>
+  unarchiveCampus(id: number): Promise<Campus>
 
-  listDepartments(campusId?: number, opts?: CatalogListOptions): Department[]
-  getDepartment(id: number): Department
-  createDepartment(input: unknown): Department
-  updateDepartment(id: number, input: unknown): Department
-  archiveDepartment(id: number): Department
-  unarchiveDepartment(id: number): Department
+  listDepartments(campusId?: number, opts?: CatalogListOptions): Promise<Department[]>
+  getDepartment(id: number): Promise<Department>
+  createDepartment(input: unknown): Promise<Department>
+  updateDepartment(id: number, input: unknown): Promise<Department>
+  archiveDepartment(id: number): Promise<Department>
+  unarchiveDepartment(id: number): Promise<Department>
 
-  listCourses(departmentId?: number, opts?: CatalogListOptions): AcademicCourse[]
-  getCourse(id: number): AcademicCourse
-  createCourse(input: unknown): AcademicCourse
-  updateCourse(id: number, input: unknown): AcademicCourse
-  archiveCourse(id: number): AcademicCourse
-  unarchiveCourse(id: number): AcademicCourse
+  listCourses(departmentId?: number, opts?: CatalogListOptions): Promise<AcademicCourse[]>
+  getCourse(id: number): Promise<AcademicCourse>
+  createCourse(input: unknown): Promise<AcademicCourse>
+  updateCourse(id: number, input: unknown): Promise<AcademicCourse>
+  archiveCourse(id: number): Promise<AcademicCourse>
+  unarchiveCourse(id: number): Promise<AcademicCourse>
 }

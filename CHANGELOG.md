@@ -4,6 +4,10 @@ All notable changes to the metaCAMPUS demo repository are listed here.
 
 ## Unreleased
 
+### Neon Postgres adapter
+
+- With `DATABASE_URL` set, the catalog, student, badge-issuance and blank mC Token stores now use Postgres (Neon, `@neondatabase/serverless`) instead of returning 501. SQLite stays the default. The store interfaces are async; SQLite transactions stay atomic. Postgres schema: idempotent DDL plus a `schema_version` table (version 4). Blank mC Token reservation uses `SELECT ... FOR UPDATE SKIP LOCKED`; unique violations (23505) map to the same 409 messages. The same store checks also run on embedded Postgres (PGlite): `node scripts/admin/check-postgres-stores.mjs`.
+
 ### Writable academic catalog (sprint 0.1.7 item 1)
 
 - Campuses, departments and courses now go through a `CatalogStore` (`lib/storage/`). The local adapter is SQLite (`better-sqlite3`, `SQLITE_DB_PATH`). If `DATABASE_URL` is set, a Neon Postgres adapter is selected but is not implemented yet and throws a clear error.

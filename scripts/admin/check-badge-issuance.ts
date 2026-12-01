@@ -10,7 +10,8 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createRequire } from 'node:module'
 import algosdk from 'algosdk'
-import { AcademicError, AcademicStructureRepo, ACADEMIC_SCHEMA_VERSION, ensureAcademicSchema } from '../../lib/academic-structure'
+import { AcademicError, AcademicStructureRepo, ACADEMIC_SCHEMA_VERSION } from '../../lib/academic-structure'
+import { backendLabel, openTestDb } from './test-db'
 import { StudentRecordsRepo } from '../../lib/student-records'
 import {
   BadgeIssuanceRepo,
@@ -41,7 +42,6 @@ import { approveBadgeRequest, listBadgeRequests, type BadgeRequestDeps } from '.
 import type { ChainQueueResult } from '../../lib/badge-chain-queue'
 
 const require = createRequire(import.meta.url)
-const Database = require('better-sqlite3') as typeof import('better-sqlite3')
 
 let failures = 0
 const ok = (cond: boolean, label: string, extra = '') => {
@@ -69,10 +69,11 @@ const params: algosdk.SuggestedParams = {
 
 const work = mkdtempSync(join(tmpdir(), 'mc-badges-'))
 async function main() {
-  const db = new Database(join(work, 'metacampus.db'))
-  ensureAcademicSchema(db)
-  ok(Number(db.pragma('user_version', { simple: true })) === ACADEMIC_SCHEMA_VERSION && ACADEMIC_SCHEMA_VERSION === 4, 'schema is v4')
-  const tables = (db.prepare("SELECT name FROM sqlite_master WHERE type='table'").all() as Array<{ name: string }>).map((r) => r.name)
+  console.log(`backend: ${backendLabel()}`)
+  const t = await openTestDb(work)
+  const db = t.db
+  ok((await t.schemaVersion()) === ACADEMIC_SCHEMA_VERSION && ACADEMIC_SCHEMA_VERSION === 4, 'schema is v4')
+  const tables = await t.tables()
   ok(tables.includes('badge_issuances') && tables.includes('blank_mc_tokens'), 'badge_issuances and blank_mc_tokens tables exist')
 
   // Parity with mC Wallet BadgeID.swift: sorted keys, no slash escaping, sha256 hex, first 48.
@@ -86,19 +87,19 @@ async function main() {
   const issuances = new BadgeIssuanceRepo(db)
   const pool = new BlankMcTokenRepo(db)
   ok(!('delete' in issuances) && !('revoke' in issuances) && !('delete' in pool) && !('release' in pool), 'issuance store and pool have no delete, revoke or release')
-  const north = catalog.createCampus({ name: 'North Campus', code: 'NTH' })
-  const south = catalog.createCampus({ name: 'South Campus', code: 'STH' })
-  const dept = catalog.createDepartment({ campusId: north.id, name: 'Computer Science', code: 'CS' })
-  const southDept = catalog.createDepartment({ campusId: south.id, name: 'Math', code: 'MATH' })
-  const course = catalog.createCourse({ departmentId: dept.id, name: 'Intro to Programming', code: 'CS101', credits: 4 })
-  const southCourse = catalog.createCourse({ departmentId: southDept.id, name: 'Calculus', code: 'MATH1', credits: 3 })
+  const north = await catalog.createCampus({ name: 'North Campus', code: 'NTH' })
+  const south = await catalog.createCampus({ name: 'South Campus', code: 'STH' })
+  const dept = await catalog.createDepartment({ campusId: north.id, name: 'Computer Science', code: 'CS' })
+  const southDept = await catalog.createDepartment({ campusId: south.id, name: 'Math', code: 'MATH' })
+  const course = await catalog.createCourse({ departmentId: dept.id, name: 'Intro to Programming', code: 'CS101', credits: 4 })
+  const southCourse = await catalog.createCourse({ departmentId: southDept.id, name: 'Calculus', code: 'MATH1', credits: 3 })
 
   const issuer = algosdk.generateAccount().addr.toString()
   const wallet = algosdk.generateAccount().addr.toString()
   const stranger = algosdk.generateAccount().addr.toString()
   const studentHash = '0x' + 'ab'.repeat(32)
-  const s = students.createStudent({ campusId: north.id, studentId: 'S10001' })
-  students.linkStudent(s.id, { studentHash, walletAddress: wallet })
+  const s = await students.createStudent({ campusId: north.id, studentId: 'S10001' })
+  await students.linkStudent(s.id, { studentHash, walletAddress: wallet })
 
   const courseObject = { slo: 'Write programs', curriculum_id: 'cs', institution_id: 'nth', course: 'CS101', term: 'Fall 2026' }
   const reqHash = badgeRequestId({ ...courseObject, student_hash: studentHash })
@@ -154,10 +155,10 @@ async function main() {
   } catch (e) {
     ok(e instanceof AcademicError && e.message === 'No blank mC Token available; mint more first', 'empty-pool message is "No blank mC Token available; mint more first"')
   }
-  ok(issuances.list(north.id).length === 0, 'empty-pool approval stores nothing')
+  ok((await issuances.list(north.id)).length === 0, 'empty-pool approval stores nothing')
 
-  const plan = planBlankMints(blankDeps(), { campusId: north.id, count: 3 })
-  ok(plan.mints.length === 3 && pool.list(north.id).length === 0, 'mint plan returns N unsigned mints and stores nothing')
+  const plan = await planBlankMints(blankDeps(), { campusId: north.id, count: 3 })
+  ok(plan.mints.length === 3 && (await pool.list(north.id)).length === 0, 'mint plan returns N unsigned mints and stores nothing')
   const bm = plan.mints[0]
   ok(bm.type === 'acfg' && bm.action === 'create' && bm.total === 1 && bm.decimals === 0 && bm.note === null && bm.signed === false, 'blank mint: acfg create, total 1, decimals 0, no note, unsigned')
   ok(bm.unitName === 'mCT' && bm.assetName === 'mC Token' && bm.from === issuer, 'blank mint uses the placeholder unit mCT / name mC Token, from the issuer')
@@ -192,13 +193,13 @@ async function main() {
   } catch (e) {
     ok(e instanceof AcademicError && e.status === 409 && /reserve must be empty/.test(e.message), 'set-reserve refusal message is clear')
   }
-  ok(pool.list(north.id).length === 0, 'rejected records store nothing')
+  ok((await pool.list(north.id)).length === 0, 'rejected records store nothing')
   const t1 = await recordBlankMcToken(blankDeps({ readAsset: async () => goodChain }), { campusId: north.id, asaId: 700001 }, 'advisor@example.edu')
   ok(t1.status === 'available' && t1.chainVerified === true && t1.asaId === 700001 && t1.issuerAddress === issuer, 'record: chain-checked blank mC Token joins the pool as available')
   await rejects(() => recordBlankMcToken(blankDeps(), { campusId: north.id, asaId: 700001 }, null), 409, 'record: same ASA id twice → 409')
   const t2 = await recordBlankMcToken(blankDeps({ readAsset: async () => { throw new Error('offline') } }), { campusId: north.id, asaId: 700002 }, null)
   ok(t2.chainVerified === false && !!t2.notice, 'record: an unreachable node records the token as not chain-verified, with a notice')
-  const sSummary = poolSummary(pool.list(north.id))
+  const sSummary = poolSummary(await pool.list(north.id))
   ok(sSummary.available === 2 && sSummary.total === 2, 'pool summary counts available tokens')
 
   // --- Approve ----------------------------------------------------------------
@@ -222,13 +223,13 @@ async function main() {
     400,
     'ARC-69 note over 1024 bytes → 400'
   )
-  ok(issuances.list(north.id).length === 0 && poolSummary(pool.list(north.id)).available === 2, 'rejected approvals store nothing and reserve nothing')
+  ok((await issuances.list(north.id)).length === 0 && poolSummary(await pool.list(north.id)).available === 2, 'rejected approvals store nothing and reserve nothing')
   await rejects(() => approveBadgeRequest(deps({ issuerForCampus: () => stranger }), body, null), 409, 'a pool minted by another issuer is not used → 409')
 
   const rec = await approveBadgeRequest(deps(), { ...body, courseObject }, 'advisor@example.edu')
   ok(rec.status === 'seal_queued' && rec.hashVerified === true && rec.walletAddress === wallet && rec.issuerAddress === issuer, 'approve queues the seal, verified against the student hash')
   ok(rec.asaId === 700001 && rec.sessionAsa === 880001, 'approve reserved the chain-verified blank mC Token (700001) and kept the session ASA')
-  const reserved = pool.findByAsa(700001)!
+  const reserved = (await pool.findByAsa(700001))!
   ok(reserved.status === 'reserved' && reserved.issuanceId === rec.id, 'the blank mC Token is reserved for this issuance')
   const np = rec.note.properties
   ok(rec.note.standard === 'arc69' && np.request_id === reqHash && np.institution_id === 'nth' && np.course_id === 'nth:CS101' && np.term === 'Fall 2026', 'seal note: ARC-69, request id, institution, course, term')
@@ -236,7 +237,7 @@ async function main() {
   ok(!JSON.stringify(rec.note).includes('S10001') && !JSON.stringify(rec.note).includes('class' + '_asa'), 'seal note has no Student ID and uses session_asa, not the old name')
   ok(Buffer.byteLength(JSON.stringify(rec.note), 'utf8') <= MAX_BADGE_NOTE_BYTES, 'seal note fits 1024 bytes')
   await rejects(() => approveBadgeRequest(deps(), body, null), 409, 'second approval of the same request → 409')
-  ok(poolSummary(pool.list(north.id)).available === 1, 'a refused double approval does not reserve a second token')
+  ok(poolSummary(await pool.list(north.id)).available === 1, 'a refused double approval does not reserve a second token')
 
   const g = rec.seal
   ok(g.atomic && g.signed === false && g.steps.length === 3, 'seal is one unsigned atomic group of 3')
@@ -262,42 +263,44 @@ async function main() {
   ok(decoded.assetConfig?.manager?.toString() === issuer && decoded.assetConfig?.freeze?.toString() === issuer && decoded.assetConfig?.clawback?.toString() === issuer, 'encoded acfg keeps manager, freeze, clawback after decode')
 
   // --- Pool exclusivity ---------------------------------------------------------
-  const s2 = students.createStudent({ campusId: north.id, studentId: 'S10002' })
-  students.linkStudent(s2.id, { studentHash: '0x' + 'cd'.repeat(32), walletAddress: stranger })
+  const s2 = await students.createStudent({ campusId: north.id, studentId: 'S10002' })
+  await students.linkStudent(s2.id, { studentHash: '0x' + 'cd'.repeat(32), walletAddress: stranger })
   const rec2 = await approveBadgeRequest(deps(), { ...body, requestHash: strangerHash, sessionAsa: 880002 }, null)
   ok(rec2.asaId === 700002 && rec2.asaId !== rec.asaId && rec2.hashVerified === false, 'second approval reserves the OTHER token; no course object → hashVerified false')
-  ok(poolSummary(pool.list(north.id)).available === 0, 'pool is now empty')
-  const s3 = students.createStudent({ campusId: north.id, studentId: 'S10003' })
+  ok(poolSummary(await pool.list(north.id)).available === 0, 'pool is now empty')
+  const s3 = await students.createStudent({ campusId: north.id, studentId: 'S10003' })
   const third = algosdk.generateAccount().addr.toString()
-  students.linkStudent(s3.id, { studentHash: '0x' + 'ef'.repeat(32), walletAddress: third })
+  await students.linkStudent(s3.id, { studentHash: '0x' + 'ef'.repeat(32), walletAddress: third })
   chain.requests.push({ hash: 'd'.repeat(48), requestedAt: 4, approved: false, approvedAt: null, sender: third, txId: 'TX4', round: 12 } as never)
   await rejects(() => approveBadgeRequest(deps(), { ...body, requestHash: 'd'.repeat(48) }, null), 409, 'third approval with an empty pool → 409')
-  ok(issuances.list(north.id).length === 2, 'the failed third approval stored nothing')
+  ok((await issuances.list(north.id)).length === 2, 'the failed third approval stored nothing')
   // Direct repo race: two reservations for the last token cannot both win.
   const t3 = await recordBlankMcToken(blankDeps(), { campusId: north.id, asaId: 700003 }, null)
   const noteArgs = { campusId: north.id, studentRowId: s3.id, courseId: course.id, sessionAsa: 880003, walletAddress: third, issuerAddress: issuer, term: 'Fall 2026', hashVerified: false, note: rec.note, noteJson: JSON.stringify(rec.note), network: 'testnet' }
-  const first = issuances.approve({ ...noteArgs, requestHash: 'd'.repeat(48) })
-  let secondErr = 0
-  try {
-    issuances.approve({ ...noteArgs, requestHash: 'c'.repeat(48) })
-  } catch (e) {
-    if (e instanceof AcademicError) secondErr = e.status
-  }
-  ok(first.asaId === t3.asaId && secondErr === 409, 'one blank mC Token can only be reserved once (second reservation → 409)')
-  ok(issuances.list(north.id).length === 3 && !issuances.findByRequest(north.id, 'c'.repeat(48)), 'the losing reservation left no issuance behind (transaction rolled back)')
+  // Started concurrently: SQLite serialises the two transactions; Postgres uses FOR UPDATE SKIP LOCKED.
+  const race = await Promise.allSettled([
+    issuances.approve({ ...noteArgs, requestHash: 'd'.repeat(48) }),
+    issuances.approve({ ...noteArgs, requestHash: 'c'.repeat(48) }),
+  ])
+  const winner = race[0].status === 'fulfilled' ? race[0].value : null
+  const loser = race[1].status === 'rejected' ? race[1].reason : null
+  const secondErr = loser instanceof AcademicError ? loser.status : 0
+  ok(!!winner && winner.asaId === t3.asaId && secondErr === 409, 'one blank mC Token can only be reserved once (concurrent second reservation → 409)')
+  const first = winner!
+  ok((await issuances.list(north.id)).length === 3 && !await issuances.findByRequest(north.id, 'c'.repeat(48)), 'the losing reservation left no issuance behind (transaction rolled back)')
 
   // --- Release: return a reserved token; the request can be approved again ---------
-  const released = issuances.release(first.id, 'advisor@example.edu')
+  const released = await issuances.release(first.id, 'advisor@example.edu')
   ok(released.status === 'released' && released.releasedAt !== null && released.releasedBy === 'advisor@example.edu', 'release marks the issuance released and keeps the row')
-  ok(pool.findByAsa(700003)!.status === 'available' && pool.findByAsa(700003)!.issuanceId === null, 'the reserved blank mC Token returns to the pool as available')
-  ok(issuances.list(north.id).length === 3, 'release never deletes the issuance row')
-  ok(issuances.findByRequest(north.id, 'd'.repeat(48)) === null, 'findByRequest ignores a released issuance')
+  ok((await pool.findByAsa(700003))!.status === 'available' && (await pool.findByAsa(700003))!.issuanceId === null, 'the reserved blank mC Token returns to the pool as available')
+  ok((await issuances.list(north.id)).length === 3, 'release never deletes the issuance row')
+  ok(await issuances.findByRequest(north.id, 'd'.repeat(48)) === null, 'findByRequest ignores a released issuance')
   await rejects(() => issuances.release(first.id, null), 409, 'releasing an already-released issuance → 409')
   const reapproved = await approveBadgeRequest(deps(), { ...body, requestHash: 'd'.repeat(48), sessionAsa: 880003 }, 'advisor@example.edu')
   ok(reapproved.status === 'seal_queued' && reapproved.id !== first.id && reapproved.asaId === 700003, 're-approval after release takes a blank mC Token and writes a new issuance')
-  ok(issuances.findByRequest(north.id, 'd'.repeat(48))?.id === reapproved.id, 'findByRequest returns the new active issuance, not the released one')
-  ok(issuances.list(north.id).filter((i) => i.requestHash === 'd'.repeat(48)).length === 2, 'released and new rows coexist for the same request hash')
-  ok(pool.findByAsa(700003)!.status === 'reserved' && pool.findByAsa(700003)!.issuanceId === reapproved.id, 'the returned token is reserved for the new issuance')
+  ok((await issuances.findByRequest(north.id, 'd'.repeat(48)))?.id === reapproved.id, 'findByRequest returns the new active issuance, not the released one')
+  ok((await issuances.list(north.id)).filter((i) => i.requestHash === 'd'.repeat(48)).length === 2, 'released and new rows coexist for the same request hash')
+  ok((await pool.findByAsa(700003))!.status === 'reserved' && (await pool.findByAsa(700003))!.issuanceId === reapproved.id, 'the returned token is reserved for the new issuance')
   await rejects(() => approveBadgeRequest(deps(), { ...body, requestHash: 'd'.repeat(48) }, null), 409, 'a second active approval of the re-approved request → 409')
 
   // --- Record the seal, with on-chain verification --------------------------------
@@ -348,7 +351,7 @@ async function main() {
       `seal mismatch: ${label} → 409`
     )
   }
-  ok(issuances.get(rec.id).status === 'seal_queued' && pool.findByAsa(700001)!.status === 'reserved', 'mismatched seal checks store nothing')
+  ok((await issuances.get(rec.id)).status === 'seal_queued' && (await pool.findByAsa(700001))!.status === 'reserved', 'mismatched seal checks store nothing')
   try {
     await recordSealedIssuance(sealedDeps({ confirmed: false, txId, transactions: [], notFound: true }), rec.id, txId, null)
     ok(false, 'lagging indexer / txId not found → 409', 'did not throw')
@@ -361,11 +364,11 @@ async function main() {
   } catch (e) {
     ok(e instanceof AcademicError && e.status === 409 && e.message === SEAL_NOT_INDEXED_MESSAGE, 'empty group is treated as not indexed yet, not recorded as unverified')
   }
-  ok(issuances.get(rec.id).status === 'seal_queued' && pool.findByAsa(700001)!.status === 'reserved', 'a not-yet-indexed txId is not recorded')
+  ok((await issuances.get(rec.id)).status === 'seal_queued' && (await pool.findByAsa(700001))!.status === 'reserved', 'a not-yet-indexed txId is not recorded')
 
   const sealed = await recordSealedIssuance(sealedDeps(matchingGroup(rec)), rec.id, txId, 'advisor@example.edu')
   ok(sealed.status === 'sealed' && sealed.sealTxId === txId && sealed.sealedAt !== null && sealed.sealChainVerified === true, 'a matching confirmed group marks the metaBADGE sealed and chain-verified')
-  ok(pool.findByAsa(700001)!.status === 'sealed', 'the pool token is sealed too')
+  ok((await pool.findByAsa(700001))!.status === 'sealed', 'the pool token is sealed too')
   ok((await recordSealedIssuance(sealedDeps(matchingGroup(rec)), rec.id, txId, null)).status === 'sealed', 'recording the same transaction id again is idempotent')
   await rejects(() => recordSealedIssuance(sealedDeps(matchingGroup(rec, 'B'.repeat(52))), rec.id, 'B'.repeat(52), null), 409, 'changing a recorded transaction id → 409')
   await rejects(() => issuances.release(rec.id, null), 409, 'releasing a sealed issuance → 409')
@@ -374,7 +377,7 @@ async function main() {
   const rec2Tx = 'C'.repeat(52)
   const unverified = await recordSealedIssuance(sealedDeps(new Error('offline')), rec2.id, rec2Tx, null)
   ok(unverified.status === 'sealed' && unverified.sealChainVerified === false && !!unverified.notice, 'unreachable node records the seal as not chain-verified, with a notice')
-  ok(pool.findByAsa(700002)!.status === 'sealed', 'the unreachable-node seal still marks the pool token sealed')
+  ok((await pool.findByAsa(700002))!.status === 'sealed', 'the unreachable-node seal still marks the pool token sealed')
   // A later mismatch returns 409 and is logged; the unverified seal stays sealed, unchanged.
   try {
     await recordSealedIssuance(sealedDeps(matchingGroup(rec2, rec2Tx, (g) => { g.transactions[0] = { ...g.transactions[0], note: '{}' } })), rec2.id, rec2Tx, null)
@@ -382,7 +385,7 @@ async function main() {
   } catch (e) {
     ok(e instanceof AcademicError && e.status === 409 && /does not match/.test(e.message), 'later mismatch on an unverified seal → 409')
   }
-  const afterMismatch = issuances.get(rec2.id)
+  const afterMismatch = await issuances.get(rec2.id)
   ok(afterMismatch.status === 'sealed' && afterMismatch.sealChainVerified === false && afterMismatch.sealTxId === rec2Tx, 'a later mismatch leaves the unverified seal unchanged')
   // A later check with a matching group upgrades the flag.
   const upgraded = await recordSealedIssuance(sealedDeps(matchingGroup(rec2, rec2Tx)), rec2.id, rec2Tx, null)
@@ -392,7 +395,7 @@ async function main() {
   await rejects(() => approveBadgeRequest(deps(), { ...body, campusId: south.id, courseId: southCourse.id }, null), 409, 'South cannot approve a North-linked student')
 
   // Archived course: still approvable (courses are archive-only, history kept).
-  catalog.archiveCourse(course.id)
+  await catalog.archiveCourse(course.id)
   ok(buildArc69Note({ institutionId: 'nth', courseCode: 'C', courseName: 'N', term: 't', requestHash: reqHash, studentHash, sessionAsa: 1, slo: [] }).bytes <= MAX_BADGE_NOTE_BYTES, 'small note fits')
   ok(chainCalls > 0, 'chain reader is injected')
 
@@ -402,14 +405,14 @@ async function main() {
   await rejects(() => recordBlankMcToken(blankDeps({ network: 'mainnet' }), { campusId: north.id, asaId: 700099 }, null), 409, 'record blank mC Token on MainNet → 409')
   await rejects(() => approveBadgeRequest(deps({ network: 'mainnet' }), { ...body, requestHash: 'd'.repeat(48) }, null), 409, 'approve on MainNet → 409')
   try {
-    planBlankMints(blankDeps({ network: 'mainnet' }), { campusId: north.id, count: 1 })
+    await planBlankMints(blankDeps({ network: 'mainnet' }), { campusId: north.id, count: 1 })
   } catch (e) {
     ok(e instanceof AcademicError && e.message === MAINNET_BLOCKED_MESSAGE && /account recovery/.test(e.message), 'MainNet refusal names account recovery as the blocker')
   }
   await rejects(() => blankMintTxn({ ...bm, network: 'mainnet' }, params), 409, 'blank mint builder refuses MainNet')
   await rejects(() => sealTxns({ ...g, network: 'mainnet' }, params), 409, 'seal txn builder refuses MainNet')
   await rejects(() => issuances.approve({ ...noteArgs, requestHash: 'b'.repeat(48), network: 'mainnet' }), 409, 'seal group builder in approve refuses MainNet')
-  ok(pool.list(north.id).every((t) => t.network === 'testnet'), 'nothing was recorded for MainNet')
+  ok((await pool.list(north.id)).every((t) => t.network === 'testnet'), 'nothing was recorded for MainNet')
 
   const mainnetParams: algosdk.SuggestedParams = { ...params, genesisID: 'mainnet-v1.0' }
   const mainnetHashParams: algosdk.SuggestedParams = {
@@ -431,58 +434,58 @@ async function main() {
     ['MainNet hash with a testnet genesis-id', mainnetHashParams],
     ['MainNet id and hash', realMainnet],
   ]
-  const s4 = students.createStudent({ campusId: north.id, studentId: 'S10004' })
+  const s4 = await students.createStudent({ campusId: north.id, studentId: 'S10004' })
   const fourth = algosdk.generateAccount().addr.toString()
-  students.linkStudent(s4.id, { studentHash: '0x' + '4d'.repeat(32), walletAddress: fourth })
+  await students.linkStudent(s4.id, { studentHash: '0x' + '4d'.repeat(32), walletAddress: fourth })
   const guardHash = '7'.repeat(48)
   chain.requests.push({ hash: guardHash, requestedAt: 5, approved: false, approvedAt: null, sender: fourth, txId: 'TX5', round: 13 } as never)
   const guardToken = await recordBlankMcToken(blankDeps({ readAsset: async () => goodChain }), { campusId: north.id, asaId: 700060 }, null)
   ok(guardToken.status === 'available', 'guard setup: a fresh available blank mC Token is in the pool')
-  const reservedCount = () => pool.list(north.id).filter((t) => t.status === 'reserved').length
-  const issuanceCount = () => (db.prepare('SELECT COUNT(*) AS n FROM badge_issuances').get() as { n: number }).n
-  const tokenCount = () => (db.prepare('SELECT COUNT(*) AS n FROM blank_mc_tokens').get() as { n: number }).n
+  const reservedCount = async () => (await pool.list(north.id)).filter((tok) => tok.status === 'reserved').length
+  const issuanceCount = () => t.count('badge_issuances')
+  const tokenCount = () => t.count('blank_mc_tokens')
   const guardBody = { ...body, requestHash: guardHash, sessionAsa: 880060 }
   for (const [label, p] of mainnetVariants) {
-    const beforeIssuances = issuanceCount()
-    const beforeReserved = reservedCount()
+    const beforeIssuances = await issuanceCount()
+    const beforeReserved = await reservedCount()
     let fetched = 0
     await rejects(() => approveBadgeRequest(deps({ fetchParams: async () => { fetched++; return p } }), guardBody, null), 409, `approve: ${label} → 409`)
     ok(fetched === 1, `approve: ${label} fetched algod params`)
-    ok(issuanceCount() === beforeIssuances && !issuances.findByRequest(north.id, guardHash), `approve: ${label} stored no issuance row`)
-    ok(reservedCount() === beforeReserved && pool.findByAsa(700060)?.status === 'available', `approve: ${label} reserved no blank mC Token`)
+    ok(await issuanceCount() === beforeIssuances && !await issuances.findByRequest(north.id, guardHash), `approve: ${label} stored no issuance row`)
+    ok(await reservedCount() === beforeReserved && (await pool.findByAsa(700060))?.status === 'available', `approve: ${label} reserved no blank mC Token`)
   }
   {
-    const beforeIssuances = issuanceCount()
+    const beforeIssuances = await issuanceCount()
     await rejects(() => approveBadgeRequest(deps({ fetchParams: async () => { throw new Error('algod down') } }), guardBody, null), 503, 'approve: algod params unreachable → 503 (fail closed)')
-    ok(issuanceCount() === beforeIssuances && pool.findByAsa(700060)?.status === 'available', 'approve: unreachable params stored nothing and reserved nothing')
+    ok(await issuanceCount() === beforeIssuances && (await pool.findByAsa(700060))?.status === 'available', 'approve: unreachable params stored nothing and reserved nothing')
   }
   for (const [label, p] of mainnetVariants) {
-    const beforeTokens = tokenCount()
+    const beforeTokens = await tokenCount()
     let assetReads = 0
     await rejects(
       () => recordBlankMcToken(blankDeps({ fetchParams: async () => p, readAsset: async () => { assetReads++; return goodChain } }), { campusId: north.id, asaId: 700061 }, null),
       409,
       `record blank mC Token: ${label} → 409`
     )
-    ok(tokenCount() === beforeTokens && pool.findByAsa(700061) === null, `record blank mC Token: ${label} recorded no row`)
+    ok(await tokenCount() === beforeTokens && await pool.findByAsa(700061) === null, `record blank mC Token: ${label} recorded no row`)
     ok(assetReads === 0, `record blank mC Token: ${label} refused before the chain check (never chainVerified)`)
   }
   {
-    const beforeTokens = tokenCount()
+    const beforeTokens = await tokenCount()
     await rejects(
       () => recordBlankMcToken(blankDeps({ fetchParams: async () => { throw new Error('algod down') }, readAsset: async () => goodChain }), { campusId: north.id, asaId: 700061 }, null),
       503,
       'record blank mC Token: algod params unreachable → 503 (fail closed)'
     )
-    ok(tokenCount() === beforeTokens && pool.findByAsa(700061) === null, 'record blank mC Token: unreachable params recorded no row')
+    ok(await tokenCount() === beforeTokens && await pool.findByAsa(700061) === null, 'record blank mC Token: unreachable params recorded no row')
   }
   // Control: the same approve and record succeed on TestNet params, so the guard is what refused them.
   const guardOk = await approveBadgeRequest(deps(), guardBody, null)
-  ok(guardOk.status === 'seal_queued' && guardOk.asaId === 700060 && pool.findByAsa(700060)?.status === 'reserved', 'control: TestNet params approve the same request and reserve the token')
+  ok(guardOk.status === 'seal_queued' && guardOk.asaId === 700060 && (await pool.findByAsa(700060))?.status === 'reserved', 'control: TestNet params approve the same request and reserve the token')
   const recOk = await recordBlankMcToken(blankDeps({ readAsset: async () => goodChain }), { campusId: north.id, asaId: 700061 }, null)
   ok(recOk.chainVerified === true && recOk.network === 'testnet', 'control: TestNet params record the same ASA chain-verified')
   // Injected params fetcher: withUnsignedTxns / withBlankMintTxns must 409 and build nothing.
-  const queued = issuances.get(reapproved.id)
+  const queued = await issuances.get(reapproved.id)
   ok(queued.status === 'seal_queued', 're-approved issuance is still seal_queued for the params-fetcher tests')
   await rejects(() => withUnsignedTxns(queued, async () => mainnetParams), 409, 'withUnsignedTxns refuses MainNet genesis-id from an injected fetcher')
   await rejects(() => withUnsignedTxns(queued, async () => mainnetHashParams), 409, 'withUnsignedTxns refuses the MainNet genesis hash from an injected fetcher')

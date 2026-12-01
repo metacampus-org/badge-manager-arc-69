@@ -37,7 +37,7 @@ export async function POST(request: NextRequest) {
       rows = list
     }
 
-    assertCampusIdAccess(session, campusId, 'write access')
+    await assertCampusIdAccess(session, campusId, 'write access')
     return store.importStudents(campusId, rows)
   })
 }

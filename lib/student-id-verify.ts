@@ -11,7 +11,11 @@ export function isStudentIdVerifyEnabled(): boolean {
   return (process.env.STUDENT_ID_VERIFY || '').trim().toLowerCase() === 'true'
 }
 
-export function walletLinkedToActiveStudent(store: StudentStore, wallet: string | undefined | null): boolean {
+/** Async (the store is async): callers must await the result. */
+export async function walletLinkedToActiveStudent(
+  store: StudentStore,
+  wallet: string | undefined | null
+): Promise<boolean> {
   if (!wallet || typeof wallet !== 'string') return false
-  return store.findActiveStudentByWallet(wallet.trim()) != null
+  return (await store.findActiveStudentByWallet(wallet.trim())) != null
 }

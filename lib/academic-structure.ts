@@ -1,9 +1,11 @@
 import type Database from 'better-sqlite3'
+import { isForeignKeyViolation, isUniqueViolation, toSqlDb, type SqlDb } from './storage/sql-db'
 
 /**
  * Campuses → departments → courses for the University Admin area.
  *
- * Schema version is tracked with SQLite's PRAGMA user_version:
+ * Schema version is tracked with SQLite's PRAGMA user_version (Postgres: the
+ * schema_version table, see lib/storage/postgres-schema.ts):
  *   0 = original schema (transcripts, university_signups only)
  *   1 = adds campuses, departments, courses
  *   2 = adds archivedAt on campuses, departments and courses
@@ -399,11 +401,11 @@ function now(): string {
 }
 
 function translateConstraint(err: unknown, what: string): never {
-  const code = (err as { code?: string })?.code || ''
-  if (code === 'SQLITE_CONSTRAINT_UNIQUE') {
+  // SQLITE_CONSTRAINT_UNIQUE / Postgres 23505 and SQLITE_CONSTRAINT_FOREIGNKEY / 23503 map to the same 409s.
+  if (isUniqueViolation(err)) {
     throw new AcademicError(409, `${what} with that name or code already exists`)
   }
-  if (code === 'SQLITE_CONSTRAINT_FOREIGNKEY') {
+  if (isForeignKeyViolation(err)) {
     throw new AcademicError(409, `${what} is still referenced by other records`)
   }
   throw err
@@ -413,53 +415,72 @@ function notArchivedClause(alias: string, includeArchived?: boolean): string {
   return includeArchived ? '' : ` AND ${alias}.archivedAt IS NULL`
 }
 
+/**
+ * Case-insensitive sort/compare key. SQLite keeps `COLLATE NOCASE` exactly as before;
+ * Postgres uses lower(), matching its lower(...) unique indexes.
+ */
+export function nocase(db: SqlDb, expr: string): string {
+  return db.dialect === 'postgres' ? `lower(${expr})` : `${expr} COLLATE NOCASE`
+}
+
 // ---------------------------------------------------------------------------
-// Repository (SQLite implementation of CatalogStore)
+// Repository (CatalogStore on SQLite or Postgres via SqlDb)
 // ---------------------------------------------------------------------------
 
 export class AcademicStructureRepo {
-  constructor(private db: Database.Database) {}
+  private db: SqlDb
+
+  constructor(db: SqlDb | Database.Database) {
+    this.db = toSqlDb(db)
+  }
+
+  private ci(expr: string): string {
+    return nocase(this.db, expr)
+  }
 
   // Campuses ---------------------------------------------------------------
 
   private campusSelect = `SELECT c.*,
-      (SELECT COUNT(*) FROM departments d WHERE d.campusId = c.id AND d.archivedAt IS NULL) AS departmentCount
+      (SELECT CAST(COUNT(*) AS INTEGER) FROM departments d WHERE d.campusId = c.id AND d.archivedAt IS NULL) AS departmentCount
     FROM campuses c`
 
-  listCampuses(opts?: CatalogListOptions): Campus[] {
+  async listCampuses(opts?: CatalogListOptions): Promise<Campus[]> {
     const where = opts?.includeArchived ? '' : ' WHERE c.archivedAt IS NULL'
-    return this.db
-      .prepare(`${this.campusSelect}${where} ORDER BY c.name COLLATE NOCASE`)
-      .all() as Campus[]
+    return this.db.all<Campus>(`${this.campusSelect}${where} ORDER BY ${this.ci('c.name')}`)
   }
 
-  getCampus(id: number): Campus {
-    const row = this.db.prepare(`${this.campusSelect} WHERE c.id = ?`).get(id) as Campus | undefined
+  async getCampus(id: number): Promise<Campus> {
+    const row = await this.db.get<Campus>(`${this.campusSelect} WHERE c.id = ?`, [id])
     if (!row) throw new AcademicError(404, `Campus ${id} not found`)
     return row
   }
 
-  createCampus(input: unknown): Campus {
+  async createCampus(input: unknown): Promise<Campus> {
     const body = asObject(input)
     rejectUnknown(body, ['name', 'code', 'location'])
     const name = reqString(body, 'name', 120, false)!
     const code = reqCode(body, false)!
     const location = optString(body, 'location', 120) ?? null
     const ts = now()
+    let id: number
     try {
-      const r = this.db
-        .prepare('INSERT INTO campuses (name, code, location, createdAt, updatedAt) VALUES (?, ?, ?, ?, ?)')
-        .run(name, code, location, ts, ts)
-      return this.getCampus(Number(r.lastInsertRowid))
+      id = await this.db.insert('INSERT INTO campuses (name, code, location, createdAt, updatedAt) VALUES (?, ?, ?, ?, ?)', [
+        name,
+        code,
+        location,
+        ts,
+        ts,
+      ])
     } catch (e) {
       translateConstraint(e, 'A campus')
     }
+    return this.getCampus(id)
   }
 
-  updateCampus(id: number, input: unknown): Campus {
+  async updateCampus(id: number, input: unknown): Promise<Campus> {
     const body = asObject(input)
     rejectUnknown(body, ['name', 'code', 'location'])
-    const existing = this.getCampus(id)
+    const existing = await this.getCampus(id)
     if (existing.archivedAt) {
       throw new AcademicError(409, 'Cannot edit an archived campus; unarchive it first')
     }
@@ -468,43 +489,44 @@ export class AcademicStructureRepo {
     const loc = optString(body, 'location', 120)
     const location = loc === undefined ? existing.location : loc
     try {
-      this.db
-        .prepare('UPDATE campuses SET name = ?, code = ?, location = ?, updatedAt = ? WHERE id = ?')
-        .run(name, code, location, now(), id)
+      await this.db.run('UPDATE campuses SET name = ?, code = ?, location = ?, updatedAt = ? WHERE id = ?', [
+        name,
+        code,
+        location,
+        now(),
+        id,
+      ])
     } catch (e) {
       translateConstraint(e, 'A campus')
     }
     return this.getCampus(id)
   }
 
-  archiveCampus(id: number): Campus {
-    const existing = this.getCampus(id)
+  async archiveCampus(id: number): Promise<Campus> {
+    const existing = await this.getCampus(id)
     if (existing.archivedAt) return existing
     const ts = now()
-    const run = this.db.transaction(() => {
-      this.db
-        .prepare(
-          `UPDATE courses SET archivedAt = ?, updatedAt = ?
-           WHERE archivedAt IS NULL AND departmentId IN (SELECT id FROM departments WHERE campusId = ?)`
-        )
-        .run(ts, ts, id)
-      this.db
-        .prepare(
-          `UPDATE departments SET archivedAt = ?, updatedAt = ?
-           WHERE archivedAt IS NULL AND campusId = ?`
-        )
-        .run(ts, ts, id)
-      this.db.prepare('UPDATE campuses SET archivedAt = ?, updatedAt = ? WHERE id = ?').run(ts, ts, id)
+    await this.db.transaction(async () => {
+      await this.db.run(
+        `UPDATE courses SET archivedAt = ?, updatedAt = ?
+         WHERE archivedAt IS NULL AND departmentId IN (SELECT id FROM departments WHERE campusId = ?)`,
+        [ts, ts, id]
+      )
+      await this.db.run(
+        `UPDATE departments SET archivedAt = ?, updatedAt = ?
+         WHERE archivedAt IS NULL AND campusId = ?`,
+        [ts, ts, id]
+      )
+      await this.db.run('UPDATE campuses SET archivedAt = ?, updatedAt = ? WHERE id = ?', [ts, ts, id])
     })
-    run()
     return this.getCampus(id)
   }
 
-  unarchiveCampus(id: number): Campus {
-    const existing = this.getCampus(id)
+  async unarchiveCampus(id: number): Promise<Campus> {
+    const existing = await this.getCampus(id)
     if (!existing.archivedAt) return existing
     try {
-      this.db.prepare('UPDATE campuses SET archivedAt = NULL, updatedAt = ? WHERE id = ?').run(now(), id)
+      await this.db.run('UPDATE campuses SET archivedAt = NULL, updatedAt = ? WHERE id = ?', [now(), id])
     } catch (e) {
       translateConstraint(e, 'A campus')
     }
@@ -514,59 +536,62 @@ export class AcademicStructureRepo {
   // Departments ------------------------------------------------------------
 
   private deptSelect = `SELECT d.*, c.name AS campusName,
-      (SELECT COUNT(*) FROM courses k WHERE k.departmentId = d.id AND k.archivedAt IS NULL) AS courseCount
+      (SELECT CAST(COUNT(*) AS INTEGER) FROM courses k WHERE k.departmentId = d.id AND k.archivedAt IS NULL) AS courseCount
     FROM departments d JOIN campuses c ON c.id = d.campusId`
 
-  listDepartments(campusId?: number, opts?: CatalogListOptions): Department[] {
+  async listDepartments(campusId?: number, opts?: CatalogListOptions): Promise<Department[]> {
     const hide = notArchivedClause('d', opts?.includeArchived)
     if (campusId !== undefined) {
-      this.getCampus(campusId)
-      return this.db
-        .prepare(`${this.deptSelect} WHERE d.campusId = ?${hide} ORDER BY d.name COLLATE NOCASE`)
-        .all(campusId) as Department[]
+      await this.getCampus(campusId)
+      return this.db.all<Department>(
+        `${this.deptSelect} WHERE d.campusId = ?${hide} ORDER BY ${this.ci('d.name')}`,
+        [campusId]
+      )
     }
-    return this.db
-      .prepare(`${this.deptSelect} WHERE 1=1${hide} ORDER BY c.name COLLATE NOCASE, d.name COLLATE NOCASE`)
-      .all() as Department[]
+    return this.db.all<Department>(
+      `${this.deptSelect} WHERE 1=1${hide} ORDER BY ${this.ci('c.name')}, ${this.ci('d.name')}`
+    )
   }
 
-  getDepartment(id: number): Department {
-    const row = this.db.prepare(`${this.deptSelect} WHERE d.id = ?`).get(id) as Department | undefined
+  async getDepartment(id: number): Promise<Department> {
+    const row = await this.db.get<Department>(`${this.deptSelect} WHERE d.id = ?`, [id])
     if (!row) throw new AcademicError(404, `Department ${id} not found`)
     return row
   }
 
-  createDepartment(input: unknown): Department {
+  async createDepartment(input: unknown): Promise<Department> {
     const body = asObject(input)
     rejectUnknown(body, ['campusId', 'name', 'code'])
     const campusId = parseId(body.campusId, 'campusId')
     const name = reqString(body, 'name', 120, false)!
     const code = reqCode(body, false)!
-    const campus = this.getCampus(campusId)
+    const campus = await this.getCampus(campusId)
     if (campus.archivedAt) {
       throw new AcademicError(409, 'Cannot add a department to an archived campus')
     }
     const ts = now()
+    let id: number
     try {
-      const r = this.db
-        .prepare('INSERT INTO departments (campusId, name, code, createdAt, updatedAt) VALUES (?, ?, ?, ?, ?)')
-        .run(campusId, name, code, ts, ts)
-      return this.getDepartment(Number(r.lastInsertRowid))
+      id = await this.db.insert(
+        'INSERT INTO departments (campusId, name, code, createdAt, updatedAt) VALUES (?, ?, ?, ?, ?)',
+        [campusId, name, code, ts, ts]
+      )
     } catch (e) {
       translateConstraint(e, 'A department on this campus')
     }
+    return this.getDepartment(id)
   }
 
-  updateDepartment(id: number, input: unknown): Department {
+  async updateDepartment(id: number, input: unknown): Promise<Department> {
     const body = asObject(input)
     rejectUnknown(body, ['campusId', 'name', 'code'])
-    const existing = this.getDepartment(id)
+    const existing = await this.getDepartment(id)
     if (existing.archivedAt) {
       throw new AcademicError(409, 'Cannot edit an archived department; unarchive it first')
     }
     const campusId = body.campusId === undefined ? existing.campusId : parseId(body.campusId, 'campusId')
     if (campusId !== existing.campusId) {
-      const campus = this.getCampus(campusId)
+      const campus = await this.getCampus(campusId)
       if (campus.archivedAt) {
         throw new AcademicError(409, 'Cannot move a department to an archived campus')
       }
@@ -574,41 +599,43 @@ export class AcademicStructureRepo {
     const name = reqString(body, 'name', 120, true) ?? existing.name
     const code = reqCode(body, true) ?? existing.code
     try {
-      this.db
-        .prepare('UPDATE departments SET campusId = ?, name = ?, code = ?, updatedAt = ? WHERE id = ?')
-        .run(campusId, name, code, now(), id)
+      await this.db.run('UPDATE departments SET campusId = ?, name = ?, code = ?, updatedAt = ? WHERE id = ?', [
+        campusId,
+        name,
+        code,
+        now(),
+        id,
+      ])
     } catch (e) {
       translateConstraint(e, 'A department on this campus')
     }
     return this.getDepartment(id)
   }
 
-  archiveDepartment(id: number): Department {
-    const existing = this.getDepartment(id)
+  async archiveDepartment(id: number): Promise<Department> {
+    const existing = await this.getDepartment(id)
     if (existing.archivedAt) return existing
     const ts = now()
-    const run = this.db.transaction(() => {
-      this.db
-        .prepare(
-          `UPDATE courses SET archivedAt = ?, updatedAt = ?
-           WHERE archivedAt IS NULL AND departmentId = ?`
-        )
-        .run(ts, ts, id)
-      this.db.prepare('UPDATE departments SET archivedAt = ?, updatedAt = ? WHERE id = ?').run(ts, ts, id)
+    await this.db.transaction(async () => {
+      await this.db.run(
+        `UPDATE courses SET archivedAt = ?, updatedAt = ?
+         WHERE archivedAt IS NULL AND departmentId = ?`,
+        [ts, ts, id]
+      )
+      await this.db.run('UPDATE departments SET archivedAt = ?, updatedAt = ? WHERE id = ?', [ts, ts, id])
     })
-    run()
     return this.getDepartment(id)
   }
 
-  unarchiveDepartment(id: number): Department {
-    const existing = this.getDepartment(id)
+  async unarchiveDepartment(id: number): Promise<Department> {
+    const existing = await this.getDepartment(id)
     if (!existing.archivedAt) return existing
-    const campus = this.getCampus(existing.campusId)
+    const campus = await this.getCampus(existing.campusId)
     if (campus.archivedAt) {
       throw new AcademicError(409, 'Cannot unarchive a department while its campus is archived')
     }
     try {
-      this.db.prepare('UPDATE departments SET archivedAt = NULL, updatedAt = ? WHERE id = ?').run(now(), id)
+      await this.db.run('UPDATE departments SET archivedAt = NULL, updatedAt = ? WHERE id = ?', [now(), id])
     } catch (e) {
       translateConstraint(e, 'A department on this campus')
     }
@@ -620,26 +647,27 @@ export class AcademicStructureRepo {
   private courseSelect = `SELECT k.*, d.name AS departmentName, d.campusId AS campusId
     FROM courses k JOIN departments d ON d.id = k.departmentId`
 
-  listCourses(departmentId?: number, opts?: CatalogListOptions): AcademicCourse[] {
+  async listCourses(departmentId?: number, opts?: CatalogListOptions): Promise<AcademicCourse[]> {
     const hide = notArchivedClause('k', opts?.includeArchived)
     if (departmentId !== undefined) {
-      this.getDepartment(departmentId)
-      return this.db
-        .prepare(`${this.courseSelect} WHERE k.departmentId = ?${hide} ORDER BY k.code COLLATE NOCASE`)
-        .all(departmentId) as AcademicCourse[]
+      await this.getDepartment(departmentId)
+      return this.db.all<AcademicCourse>(
+        `${this.courseSelect} WHERE k.departmentId = ?${hide} ORDER BY ${this.ci('k.code')}`,
+        [departmentId]
+      )
     }
-    return this.db
-      .prepare(`${this.courseSelect} WHERE 1=1${hide} ORDER BY d.name COLLATE NOCASE, k.code COLLATE NOCASE`)
-      .all() as AcademicCourse[]
+    return this.db.all<AcademicCourse>(
+      `${this.courseSelect} WHERE 1=1${hide} ORDER BY ${this.ci('d.name')}, ${this.ci('k.code')}`
+    )
   }
 
-  getCourse(id: number): AcademicCourse {
-    const row = this.db.prepare(`${this.courseSelect} WHERE k.id = ?`).get(id) as AcademicCourse | undefined
+  async getCourse(id: number): Promise<AcademicCourse> {
+    const row = await this.db.get<AcademicCourse>(`${this.courseSelect} WHERE k.id = ?`, [id])
     if (!row) throw new AcademicError(404, `Course ${id} not found`)
     return row
   }
 
-  createCourse(input: unknown): AcademicCourse {
+  async createCourse(input: unknown): Promise<AcademicCourse> {
     const body = asObject(input)
     rejectUnknown(body, ['departmentId', 'name', 'code', 'credits', 'description'])
     const departmentId = parseId(body.departmentId, 'departmentId')
@@ -647,35 +675,35 @@ export class AcademicStructureRepo {
     const code = reqCode(body, false)!
     const credits = optCredits(body) ?? null
     const description = optString(body, 'description', 1000) ?? null
-    const department = this.getDepartment(departmentId)
+    const department = await this.getDepartment(departmentId)
     if (department.archivedAt) {
       throw new AcademicError(409, 'Cannot add a course to an archived department')
     }
     const ts = now()
+    let id: number
     try {
-      const r = this.db
-        .prepare(
-          `INSERT INTO courses (departmentId, name, code, credits, description, createdAt, updatedAt)
-           VALUES (?, ?, ?, ?, ?, ?, ?)`
-        )
-        .run(departmentId, name, code, credits, description, ts, ts)
-      return this.getCourse(Number(r.lastInsertRowid))
+      id = await this.db.insert(
+        `INSERT INTO courses (departmentId, name, code, credits, description, createdAt, updatedAt)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`,
+        [departmentId, name, code, credits, description, ts, ts]
+      )
     } catch (e) {
       translateConstraint(e, 'A course in this department')
     }
+    return this.getCourse(id)
   }
 
-  updateCourse(id: number, input: unknown): AcademicCourse {
+  async updateCourse(id: number, input: unknown): Promise<AcademicCourse> {
     const body = asObject(input)
     rejectUnknown(body, ['departmentId', 'name', 'code', 'credits', 'description'])
-    const existing = this.getCourse(id)
+    const existing = await this.getCourse(id)
     if (existing.archivedAt) {
       throw new AcademicError(409, 'Cannot edit an archived course; unarchive it first')
     }
     const departmentId =
       body.departmentId === undefined ? existing.departmentId : parseId(body.departmentId, 'departmentId')
     if (departmentId !== existing.departmentId) {
-      const department = this.getDepartment(departmentId)
+      const department = await this.getDepartment(departmentId)
       if (department.archivedAt) {
         throw new AcademicError(409, 'Cannot move a course to an archived department')
       }
@@ -687,35 +715,34 @@ export class AcademicStructureRepo {
     const ds = optString(body, 'description', 1000)
     const description = ds === undefined ? existing.description : ds
     try {
-      this.db
-        .prepare(
-          `UPDATE courses SET departmentId = ?, name = ?, code = ?, credits = ?, description = ?, updatedAt = ?
-           WHERE id = ?`
-        )
-        .run(departmentId, name, code, credits, description, now(), id)
+      await this.db.run(
+        `UPDATE courses SET departmentId = ?, name = ?, code = ?, credits = ?, description = ?, updatedAt = ?
+         WHERE id = ?`,
+        [departmentId, name, code, credits, description, now(), id]
+      )
     } catch (e) {
       translateConstraint(e, 'A course in this department')
     }
     return this.getCourse(id)
   }
 
-  archiveCourse(id: number): AcademicCourse {
-    const existing = this.getCourse(id)
+  async archiveCourse(id: number): Promise<AcademicCourse> {
+    const existing = await this.getCourse(id)
     if (existing.archivedAt) return existing
     const ts = now()
-    this.db.prepare('UPDATE courses SET archivedAt = ?, updatedAt = ? WHERE id = ?').run(ts, ts, id)
+    await this.db.run('UPDATE courses SET archivedAt = ?, updatedAt = ? WHERE id = ?', [ts, ts, id])
     return this.getCourse(id)
   }
 
-  unarchiveCourse(id: number): AcademicCourse {
-    const existing = this.getCourse(id)
+  async unarchiveCourse(id: number): Promise<AcademicCourse> {
+    const existing = await this.getCourse(id)
     if (!existing.archivedAt) return existing
-    const department = this.getDepartment(existing.departmentId)
+    const department = await this.getDepartment(existing.departmentId)
     if (department.archivedAt) {
       throw new AcademicError(409, 'Cannot unarchive a course while its department is archived')
     }
     try {
-      this.db.prepare('UPDATE courses SET archivedAt = NULL, updatedAt = ? WHERE id = ?').run(now(), id)
+      await this.db.run('UPDATE courses SET archivedAt = NULL, updatedAt = ? WHERE id = ?', [now(), id])
     } catch (e) {
       translateConstraint(e, 'A course in this department')
     }

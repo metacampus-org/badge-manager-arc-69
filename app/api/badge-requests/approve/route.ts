@@ -20,7 +20,7 @@ export async function POST(request: NextRequest) {
   return studentRoute(request, async (_store, session) => {
     const body = await readJson(request)
     const campusId = parseId((body as Record<string, unknown> | null)?.campusId, 'campusId')
-    assertCampusIdAccess(session, campusId, 'write access')
+    await assertCampusIdAccess(session, campusId, 'write access')
     // approveBadgeRequest checks algod params for MainNet before persisting; reuse the same params.
     const deps = badgeRequestDeps()
     const record = await approveBadgeRequest(deps, body, session.email)

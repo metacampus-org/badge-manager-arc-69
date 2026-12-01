@@ -18,8 +18,8 @@ export async function POST(request: NextRequest) {
   return studentRoute(request, async (_store, session) => {
     const body = await readJson(request)
     const campusId = parseId((body as Record<string, unknown> | null)?.campusId, 'campusId')
-    assertCampusIdAccess(session, campusId, 'write access')
-    return withBlankMintTxns(planBlankMints(blankMcTokenDeps(), body))
+    await assertCampusIdAccess(session, campusId, 'write access')
+    return withBlankMintTxns(await planBlankMints(blankMcTokenDeps(), body))
   })
 }
 

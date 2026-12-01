@@ -55,9 +55,9 @@ function issuanceView(i: BadgeIssuanceRecord | null): BadgeRequestView['issuance
 }
 
 export async function listBadgeRequests(deps: BadgeRequestDeps, campusId: number) {
-  deps.catalog.getCampus(campusId)
+  await deps.catalog.getCampus(campusId)
   const chain = await deps.readChain()
-  const issued = deps.issuances.list(campusId)
+  const issued = await deps.issuances.list(campusId)
   const byHash = new Map<string, BadgeIssuanceRecord>()
   for (const i of issued) {
     const cur = byHash.get(i.requestHash)
@@ -67,7 +67,7 @@ export async function listBadgeRequests(deps: BadgeRequestDeps, campusId: number
   const requests: BadgeRequestView[] = []
   for (const r of chain.requests) {
     const hash = typeof r.hash === 'string' ? r.hash.toLowerCase() : ''
-    const linked = r.sender ? deps.students.findActiveStudentByWallet(r.sender, campusId) : null
+    const linked = r.sender ? await deps.students.findActiveStudentByWallet(r.sender, campusId) : null
     if (deps.studentIdVerify && !linked) {
       hidden++
       continue
@@ -134,13 +134,13 @@ export async function approveBadgeRequest(deps: BadgeRequestDeps, body: unknown,
   const slo = validateSlo(o.slo)
   const courseObject = parseCourseObject(o.courseObject)
 
-  const campus = deps.catalog.getCampus(campusId)
+  const campus = await deps.catalog.getCampus(campusId)
   if (campus.archivedAt) throw new AcademicError(409, 'Cannot approve badges on an archived campus')
-  const course = deps.catalog.getCourse(courseId)
+  const course = await deps.catalog.getCourse(courseId)
   if (course.campusId !== undefined && course.campusId !== campusId) {
     throw new AcademicError(409, 'That course does not belong to this campus')
   }
-  if (deps.issuances.findByRequest(campusId, requestHash)) {
+  if (await deps.issuances.findByRequest(campusId, requestHash)) {
     throw new AcademicError(409, 'This badge request is already approved on this campus')
   }
 
@@ -154,7 +154,7 @@ export async function approveBadgeRequest(deps: BadgeRequestDeps, body: unknown,
   if (!onChain.sender) {
     throw new AcademicError(409, 'The requester wallet is not known yet (indexer). Try again shortly.')
   }
-  const student = deps.students.findActiveStudentByWallet(onChain.sender, campusId)
+  const student = await deps.students.findActiveStudentByWallet(onChain.sender, campusId)
   if (!student || !student.studentHash) {
     throw new AcademicError(409, 'The requester wallet is not linked to an active student on this campus')
   }

@@ -15,8 +15,8 @@ export async function GET(request: NextRequest) {
     const raw = optionalQueryId(request, 'campusId')
     if (!raw) throw new AcademicError(400, 'campusId is required')
     const campusId = parseId(raw, 'campusId')
-    assertCampusIdAccess(session, campusId)
-    const tokens = getBlankMcTokenStore().list(campusId)
+    await assertCampusIdAccess(session, campusId)
+    const tokens = await getBlankMcTokenStore().list(campusId)
     return { campusId, summary: poolSummary(tokens), tokens }
   })
 }
@@ -32,7 +32,7 @@ export async function POST(request: NextRequest) {
   return studentRoute(request, async (_store, session) => {
     const body = await readJson(request)
     const campusId = parseId((body as Record<string, unknown> | null)?.campusId, 'campusId')
-    assertCampusIdAccess(session, campusId, 'write access')
+    await assertCampusIdAccess(session, campusId, 'write access')
     return recordBlankMcToken(blankMcTokenDeps(), body, session.email)
   }, 201)
 }

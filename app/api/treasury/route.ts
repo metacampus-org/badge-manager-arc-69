@@ -21,20 +21,20 @@ export async function GET(request: NextRequest) {
     const catalog = getCatalogStore()
     const scope = campusScopeOf(session)
 
-    const campuses = catalog.listCampuses().filter((c) => campusInScope(scope, c))
+    const campuses = (await catalog.listCampuses()).filter((c) => campusInScope(scope, c))
     if (campuses.length === 0) {
       throw new AcademicError(403, 'You do not have access to this campus.')
     }
 
     const campus = rawCampus
-      ? catalog.getCampus(parseId(rawCampus, 'campusId'))
+      ? await catalog.getCampus(parseId(rawCampus, 'campusId'))
       : campuses[0]
-    assertCampusIdAccess(session, campus.id)
+    await assertCampusIdAccess(session, campus.id)
 
     const treasuryAddress = treasuryAddressForCampus(campus)
     const balances = await readTreasuryBalances(treasuryAddress)
-    const seedQueue = store.listSeedQueue(campus.id)
-    const seedHistory = store.listSeedHistory(campus.id)
+    const seedQueue = await store.listSeedQueue(campus.id)
+    const seedHistory = await store.listSeedHistory(campus.id)
     const amountMicroAlgos = treasurySeedMicroAlgos()
 
     return {

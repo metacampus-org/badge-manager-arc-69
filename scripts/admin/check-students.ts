@@ -2,30 +2,25 @@
  * Unit checks for student records, Campus Treasury seed queue, campus scoping,
  * and STUDENT_ID_VERIFY. No HTTP server and no network.
  *
- *   node --import tsx scripts/admin/check-students.ts
+ *   node --import tsx scripts/admin/check-students.ts               (SQLite)
+ *   TEST_DB=pglite node --import tsx scripts/admin/check-students.ts (embedded Postgres)
  */
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { createRequire } from 'node:module'
 import algosdk from 'algosdk'
 import {
   AcademicError,
   AcademicStructureRepo,
   ACADEMIC_SCHEMA_VERSION,
-  ensureAcademicSchema,
 } from '../../lib/academic-structure'
 import { StudentRecordsRepo, parseStudentCsv, validateStudentHash, STUDENT_IMPORT_ROW_CAP, TREASURY_SEED_NOTE } from '../../lib/student-records'
 import { withCampusScope, campusScopeTokensFor, parseAdminCampusScopes } from '../../lib/admin-campus-scope'
 import { isStudentIdVerifyEnabled, walletLinkedToActiveStudent } from '../../lib/student-id-verify'
-import {
-  createStudentStore,
-  POSTGRES_CATALOG_NOT_IMPLEMENTED,
-} from '../../lib/storage'
+import { createStudentStore, resetPostgresSqlDbForTests } from '../../lib/storage'
+import { backendLabel, openTestDb } from './test-db'
 import type { AdminSessionPayload } from '../../lib/admin-session-token'
 
-const require = createRequire(import.meta.url)
-const Database = require('better-sqlite3') as typeof import('better-sqlite3')
 
 let failures = 0
 const ok = (cond: boolean, label: string, extra = '') => {
@@ -49,20 +44,20 @@ function session(over: Partial<AdminSessionPayload>): AdminSessionPayload {
 }
 
 const work = mkdtempSync(join(tmpdir(), 'mc-students-'))
-const dbPath = join(work, 'metacampus.db')
 
+async function main() {
 try {
-  const db = new Database(dbPath)
-  ensureAcademicSchema(db)
-  ok(Number(db.pragma('user_version', { simple: true })) === ACADEMIC_SCHEMA_VERSION, 'student tables live on the current schema')
-  const tables = (db.prepare("SELECT name FROM sqlite_master WHERE type='table'").all() as Array<{ name: string }>).map((r) => r.name)
+  console.log(`backend: ${backendLabel()}`)
+  const t = await openTestDb(work)
+  ok((await t.schemaVersion()) === ACADEMIC_SCHEMA_VERSION, 'student tables live on the current schema')
+  const tables = await t.tables()
   ok(tables.includes('students') && tables.includes('treasury_seeds'), 'students and treasury_seeds tables exist')
-  ok(!('deleteStudent' in new StudentRecordsRepo(db)), 'student store has no delete method')
+  ok(!('deleteStudent' in new StudentRecordsRepo(t.db)), 'student store has no delete method')
 
-  const catalog = new AcademicStructureRepo(db)
-  const students = new StudentRecordsRepo(db)
-  const north = catalog.createCampus({ name: 'North Campus', code: 'NTH' })
-  const south = catalog.createCampus({ name: 'South Campus', code: 'STH' })
+  const catalog = new AcademicStructureRepo(t.db)
+  const students = new StudentRecordsRepo(t.db)
+  const north = await catalog.createCampus({ name: 'North Campus', code: 'NTH' })
+  const south = await catalog.createCampus({ name: 'South Campus', code: 'STH' })
 
   const acctA = algosdk.generateAccount()
   const acctB = algosdk.generateAccount()
@@ -70,18 +65,18 @@ try {
   const hashA = 'sha256hash0000aaaa'
   const hashB = 'sha256hash0000bbbb'
 
-  const s1 = students.createStudent({ campusId: north.id, studentId: 'S10001', name: 'Alex Example', source: 'single' })
+  const s1 = await students.createStudent({ campusId: north.id, studentId: 'S10001', name: 'Alex Example', source: 'single' })
   ok(s1.studentId === 'S10001' && s1.source === 'single' && s1.studentHash == null, 'single create stores SIS id and leaves hash unset')
   ok(s1.name === 'Alex Example' && !('email' in s1 && (s1 as { email?: string }).email), 'optional name is stored; no extra PII fields required')
 
   try {
-    students.createStudent({ campusId: north.id, studentId: 'S10001' })
+    await students.createStudent({ campusId: north.id, studentId: 'S10001' })
     ok(false, 'duplicate Student ID should throw')
   } catch (e) {
     ok(e instanceof AcademicError && e.status === 409, 'duplicate (campus, studentId) → 409')
   }
 
-  const imported = students.importStudents(north.id, [
+  const imported = await students.importStudents(north.id, [
     { studentId: 'S10001', name: 'Alex Example' },
     { studentId: 'S10002', name: 'Blair Example' },
     { student_id: 'S10003' },
@@ -91,10 +86,10 @@ try {
   ok(imported.summary.unchanged === 1 && imported.summary.created === 2 && imported.summary.updated === 1 && imported.summary.error === 1,
     'import is idempotent and returns per-row created/updated/unchanged/error',
     JSON.stringify(imported.summary))
-  ok(students.getStudent(s1.id).name === 'Alex Updated', 'import updates the optional name')
+  ok((await students.getStudent(s1.id)).name === 'Alex Updated', 'import updates the optional name')
 
   try {
-    students.importStudents(north.id, Array.from({ length: STUDENT_IMPORT_ROW_CAP + 1 }, (_, i) => ({ studentId: `X${i}` })))
+    await students.importStudents(north.id, Array.from({ length: STUDENT_IMPORT_ROW_CAP + 1 }, (_, i) => ({ studentId: `X${i}` })))
     ok(false, 'over-cap import should throw')
   } catch (e) {
     ok(e instanceof AcademicError && e.status === 400, `import cap ${STUDENT_IMPORT_ROW_CAP} → 400`)
@@ -119,11 +114,11 @@ try {
     ok(e instanceof AcademicError && e.status === 400, 'CSV with an unterminated quote → 400')
   }
 
-  const southStudent = students.createStudent({ campusId: south.id, studentId: 'S10001' })
+  const southStudent = await students.createStudent({ campusId: south.id, studentId: 'S10001' })
   ok(southStudent.campusId === south.id, 'same Student ID is allowed on a different campus')
 
   try {
-    students.createStudent({ campusId: north.id, studentId: 'S10001', studentHash: 'S10001-not-the-same' })
+    await students.createStudent({ campusId: north.id, studentId: 'S10001', studentHash: 'S10001-not-the-same' })
     ok(false, 'hash without wallet should throw')
   } catch (e) {
     ok(e instanceof AcademicError && e.status === 400, 'studentHash and walletAddress must be provided together')
@@ -131,7 +126,7 @@ try {
 
   for (const h of ['salt0000S10001pepper', 'xxs10001yyyyyyyyyyyy']) {
     try {
-      students.linkStudent(s1.id, { studentHash: h, walletAddress: acctA.addr.toString() })
+      await students.linkStudent(s1.id, { studentHash: h, walletAddress: acctA.addr.toString() })
       ok(false, `hash containing Student ID (${h}) should throw`)
     } catch (e) {
       ok(e instanceof AcademicError && e.status === 400, `hash containing the Student ID (${h}) → 400`)
@@ -146,24 +141,24 @@ try {
     ok(e instanceof AcademicError && e.status === 400, 'contains-check applies at 4 chars (A1B2) → 400')
   }
   try {
-    students.linkStudent(s1.id, { studentHash: 'S10001', walletAddress: acctA.addr.toString() })
+    await students.linkStudent(s1.id, { studentHash: 'S10001', walletAddress: acctA.addr.toString() })
     ok(false, 'hash equal to Student ID should throw')
   } catch (e) {
     ok(e instanceof AcademicError && e.status === 400, 'studentHash must not equal the Student ID')
   }
 
   try {
-    students.linkStudent(s1.id, { studentHash: hashA, walletAddress: 'not-an-address' })
+    await students.linkStudent(s1.id, { studentHash: hashA, walletAddress: 'not-an-address' })
     ok(false, 'invalid wallet should throw')
   } catch (e) {
     ok(e instanceof AcademicError && e.status === 400, 'invalid Algorand address → 400')
   }
 
-  const linked = students.linkStudent(s1.id, { studentHash: hashA, walletAddress: acctA.addr.toString() })
+  const linked = await students.linkStudent(s1.id, { studentHash: hashA, walletAddress: acctA.addr.toString() })
   ok(linked.studentHash === hashA && linked.walletAddress === acctA.addr.toString() && typeof linked.linkedAt === 'string', 'link stores hash and wallet')
-  ok(students.linkStudent(s1.id, { studentHash: hashA, walletAddress: acctA.addr.toString() }).linkedAt === linked.linkedAt, 're-link with the same values is idempotent')
+  ok((await students.linkStudent(s1.id, { studentHash: hashA, walletAddress: acctA.addr.toString() })).linkedAt === linked.linkedAt, 're-link with the same values is idempotent')
   try {
-    students.linkStudent(s1.id, { studentHash: hashB, walletAddress: acctA.addr.toString() })
+    await students.linkStudent(s1.id, { studentHash: hashB, walletAddress: acctA.addr.toString() })
     ok(false, 'relink to a different hash should throw')
   } catch (e) {
     ok(e instanceof AcademicError && e.status === 409, 'existing hash cannot be replaced → 409')
@@ -171,38 +166,38 @@ try {
 
   const createdRow = imported.results.find((r) => r.status === 'created' && r.studentId === 'S10002')
   if (!createdRow || createdRow.status === 'error') throw new Error('expected S10002 to be created')
-  const s2 = students.getStudent(createdRow.id)
-  students.linkStudent(s2.id, { studentHash: hashB, walletAddress: acctB.addr.toString() })
+  const s2 = await students.getStudent(createdRow.id)
+  await students.linkStudent(s2.id, { studentHash: hashB, walletAddress: acctB.addr.toString() })
 
-  ok(students.findActiveStudentByWallet(acctA.addr.toString())?.id === s1.id, 'findActiveStudentByWallet finds the linked student')
-  const archived = students.archiveStudent(s1.id)
+  ok((await students.findActiveStudentByWallet(acctA.addr.toString()))?.id === s1.id, 'findActiveStudentByWallet finds the linked student')
+  const archived = await students.archiveStudent(s1.id)
   ok(archived.archivedAt != null, 'archiveStudent sets archivedAt')
-  ok(students.listStudents(north.id).every((s) => s.id !== s1.id), 'list hides archived students')
-  ok(students.findActiveStudentByWallet(acctA.addr.toString()) == null, 'archived student is not an active wallet link')
-  students.unarchiveStudent(s1.id)
-  ok(students.findActiveStudentByWallet(acctA.addr.toString())?.id === s1.id, 'unarchive restores the active wallet link')
+  ok((await students.listStudents(north.id)).every((s) => s.id !== s1.id), 'list hides archived students')
+  ok(await students.findActiveStudentByWallet(acctA.addr.toString()) == null, 'archived student is not an active wallet link')
+  await students.unarchiveStudent(s1.id)
+  ok((await students.findActiveStudentByWallet(acctA.addr.toString()))?.id === s1.id, 'unarchive restores the active wallet link')
 
-  catalog.archiveCampus(south.id)
+  await catalog.archiveCampus(south.id)
   try {
-    students.createStudent({ campusId: south.id, studentId: 'S99999' })
+    await students.createStudent({ campusId: south.id, studentId: 'S99999' })
     ok(false, 'create on archived campus should throw')
   } catch (e) {
     ok(e instanceof AcademicError && e.status === 409, 'cannot add a student to an archived campus → 409')
   }
-  catalog.unarchiveCampus(south.id)
+  await catalog.unarchiveCampus(south.id)
 
-  const queue = students.listSeedQueue(north.id)
+  const queue = await students.listSeedQueue(north.id)
   ok(queue.length === 2 && queue.every((s) => s.studentHash && s.walletAddress), 'seed queue lists linked, unseeded students')
 
   for (const amount of [100_000_001, Number.MAX_SAFE_INTEGER]) {
     try {
-      students.queueSeed(north.id, s1.id, { treasuryAddress: treasury.addr.toString(), amountMicroAlgos: amount, network: 'testnet' })
+      await students.queueSeed(north.id, s1.id, { treasuryAddress: treasury.addr.toString(), amountMicroAlgos: amount, network: 'testnet' })
       ok(false, `seed of ${amount} microAlgos should throw`)
     } catch (e) {
       ok(e instanceof AcademicError && e.status === 400, `seed above 100 ALGO (${amount}) → 400`)
     }
   }
-  const seed = students.queueSeed(north.id, s1.id, {
+  const seed = await students.queueSeed(north.id, s1.id, {
     treasuryAddress: treasury.addr.toString(),
     amountMicroAlgos: 1000000,
     network: 'testnet',
@@ -212,10 +207,10 @@ try {
   ok(seed.payment.to === acctA.addr.toString() && seed.payment.from === treasury.addr.toString() && seed.payment.amountMicroAlgos === 1000000, 'unsigned payment has treasury, wallet and 1.0 ALGO')
   const paymentText = JSON.stringify(seed.payment)
   ok(!paymentText.includes('S10001') && !paymentText.includes('Alex') && !paymentText.includes('example.edu'), 'unsigned payment has no Student ID, name or email')
-  ok(students.listSeedQueue(north.id).every((s) => s.id !== s1.id), 'seeded student leaves the queue')
-  ok(students.listSeedHistory(north.id).length === 1, 'seed history has the queued payment')
+  ok((await students.listSeedQueue(north.id)).every((s) => s.id !== s1.id), 'seeded student leaves the queue')
+  ok((await students.listSeedHistory(north.id)).length === 1, 'seed history has the queued payment')
   try {
-    students.queueSeed(north.id, s1.id, {
+    await students.queueSeed(north.id, s1.id, {
       treasuryAddress: treasury.addr.toString(),
       amountMicroAlgos: 1000000,
       network: 'testnet',
@@ -230,30 +225,30 @@ try {
   ok(campusScopeTokensFor('boss@example.edu', true, 'advisor@example.edu:NTH') === null, 'super admin scope is all campuses (null)')
   ok(parseAdminCampusScopes('advisor@example.edu:NTH+STH').get('advisor@example.edu')?.length === 2, 'plus-separated campus list')
   const scoped = withCampusScope(catalog, session({ campusScopes: ['NTH'] }))
-  ok(scoped.listCampuses().every((c) => c.code === 'NTH') && scoped.listCampuses().length === 1, 'university admin listCampuses is scoped')
-  ok(scoped.getCampus(north.id).id === north.id, 'university admin can read their campus')
+  ok((await scoped.listCampuses()).every((c) => c.code === 'NTH') && (await scoped.listCampuses()).length === 1, 'university admin listCampuses is scoped')
+  ok((await scoped.getCampus(north.id)).id === north.id, 'university admin can read their campus')
   try {
-    scoped.getCampus(south.id)
+    await scoped.getCampus(south.id)
     ok(false, 'cross-campus get should throw')
   } catch (e) {
     ok(e instanceof AcademicError && e.status === 403, 'university admin GET other campus → 403')
   }
   try {
-    scoped.createCampus({ name: 'West', code: 'WST' })
+    await scoped.createCampus({ name: 'West', code: 'WST' })
     ok(false, 'university admin createCampus should throw')
   } catch (e) {
     ok(e instanceof AcademicError && e.status === 403, 'university admin cannot create a campus → 403')
   }
   try {
-    scoped.createDepartment({ campusId: south.id, name: 'Physics', code: 'PHY' })
+    await scoped.createDepartment({ campusId: south.id, name: 'Physics', code: 'PHY' })
     ok(false, 'cross-campus department create should throw')
   } catch (e) {
     ok(e instanceof AcademicError && e.status === 403, 'university admin POST department on other campus → 403')
   }
-  const dept = scoped.createDepartment({ campusId: north.id, name: 'Computer Science', code: 'CS' })
+  const dept = await scoped.createDepartment({ campusId: north.id, name: 'Computer Science', code: 'CS' })
   ok(dept.campusId === north.id, 'university admin can write their own campus')
   const passThrough = withCampusScope(catalog, session({ email: 'boss@example.edu', isSuperAdmin: true, campusScopes: null }))
-  ok(passThrough.listCampuses().length === catalog.listCampuses().length, 'super admin is not scoped')
+  ok((await passThrough.listCampuses()).length === (await catalog.listCampuses()).length, 'super admin is not scoped')
 
   // STUDENT_ID_VERIFY helper (env default is off)
   const prev = process.env.STUDENT_ID_VERIFY
@@ -261,29 +256,34 @@ try {
   ok(!isStudentIdVerifyEnabled(), 'STUDENT_ID_VERIFY defaults to off')
   process.env.STUDENT_ID_VERIFY = 'true'
   ok(isStudentIdVerifyEnabled(), 'STUDENT_ID_VERIFY=true enables the filter')
-  ok(walletLinkedToActiveStudent(students, acctA.addr.toString()), 'linked active wallet passes the filter')
-  ok(!walletLinkedToActiveStudent(students, algosdk.generateAccount().addr.toString()), 'unknown wallet is filtered out')
-  students.archiveStudent(s2.id)
-  ok(!walletLinkedToActiveStudent(students, acctB.addr.toString()), 'archived student wallet is filtered out')
+  ok(await walletLinkedToActiveStudent(students, acctA.addr.toString()), 'linked active wallet passes the filter')
+  ok(!(await walletLinkedToActiveStudent(students, algosdk.generateAccount().addr.toString())), 'unknown wallet is filtered out')
+  await students.archiveStudent(s2.id)
+  ok(!(await walletLinkedToActiveStudent(students, acctB.addr.toString())), 'archived student wallet is filtered out')
   if (prev === undefined) delete process.env.STUDENT_ID_VERIFY
   else process.env.STUDENT_ID_VERIFY = prev
 
-  db.close()
+  await t.close()
 
-  try {
-    createStudentStore({ databaseUrl: 'postgres://catalog@127.0.0.1:5432/metacampus' })
-    ok(false, 'createStudentStore with DATABASE_URL should throw')
-  } catch (e) {
-    ok(
-      e instanceof AcademicError && e.status === 501 && e.message === POSTGRES_CATALOG_NOT_IMPLEMENTED,
-      'Postgres student stub throws 501 with the clear message'
-    )
-  }
+  // DATABASE_URL selects the Postgres adapter; construction is lazy and never connects
+  // (placeholder documentation address; no query is made).
+  resetPostgresSqlDbForTests()
+  const pgStudents = createStudentStore({ databaseUrl: 'postgres://user:password@192.0.2.10/db?sslmode=require' })
+  ok(pgStudents instanceof StudentRecordsRepo && typeof pgStudents.listStudents === 'function', 'DATABASE_URL selects the Postgres student adapter (lazy, no connection)')
+  resetPostgresSqlDbForTests()
   const sqliteStudents = createStudentStore({ dbPath: join(work, 'factory.db'), databaseUrl: null })
-  ok(sqliteStudents.listStudents().length === 0, 'databaseUrl: null forces the SQLite student adapter')
+  ok((await sqliteStudents.listStudents()).length === 0, 'databaseUrl: null forces the SQLite student adapter')
 } finally {
   rmSync(work, { recursive: true, force: true })
 }
+}
 
-console.log(failures ? `\n${failures} check(s) FAILED` : '\nAll checks passed')
-process.exit(failures ? 1 : 0)
+main()
+  .catch((e) => {
+    console.error(e)
+    failures++
+  })
+  .finally(() => {
+    console.log(failures ? `\n${failures} check(s) FAILED` : '\nAll checks passed')
+    process.exit(failures ? 1 : 0)
+  })
