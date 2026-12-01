@@ -407,8 +407,12 @@ export class StudentRecordsRepo implements StudentStore {
       throw new AcademicError(409, 'Student must be linked to a wallet before seeding')
     }
     const from = validateAlgorandAddress(input.treasuryAddress, 'treasuryAddress')
-    if (!Number.isInteger(input.amountMicroAlgos) || input.amountMicroAlgos <= 0) {
-      throw new AcademicError(400, 'amountMicroAlgos must be a positive integer')
+    if (
+      !Number.isInteger(input.amountMicroAlgos) ||
+      input.amountMicroAlgos <= 0 ||
+      input.amountMicroAlgos > MAX_TREASURY_SEED_MICRO_ALGOS
+    ) {
+      throw new AcademicError(400, 'amountMicroAlgos must be a positive integer of at most 100 ALGO')
     }
     const payment = buildUnsignedSeedPayment({
       from,
@@ -446,18 +450,21 @@ export class StudentRecordsRepo implements StudentStore {
   }
 }
 
-/** Parse a simple CSV (header row required). Supports student_id/studentId and optional name. */
+/** Upper bound for any queued seed payment (100 ALGO), matching TREASURY_SEED_ALGO's cap. */
+export const MAX_TREASURY_SEED_MICRO_ALGOS = 100_000_000
+
+/** Parse CSV (RFC 4180 style, header row required). Quoted fields may contain commas,
+ *  doubled quotes and newlines. Supports student_id/studentId and optional name. */
 export function parseStudentCsv(text: string): Record<string, string>[] {
-  const raw = text.replace(/^\uFEFF/, '').trim()
-  if (!raw) throw new AcademicError(400, 'CSV body is empty')
-  const lines = raw.split(/\r?\n/).filter((l) => l.trim().length > 0)
-  if (lines.length < 2) throw new AcademicError(400, 'CSV must include a header and at least one row')
-  const headers = splitCsvLine(lines[0]).map((h) => h.trim())
+  const raw = text.replace(/^\uFEFF/, '')
+  if (!raw.trim()) throw new AcademicError(400, 'CSV body is empty')
+  const records = parseCsvRecords(raw).filter((r) => r.some((c) => c.trim().length > 0))
+  if (records.length < 2) throw new AcademicError(400, 'CSV must include a header and at least one row')
+  const headers = records[0].map((h) => h.trim())
   if (!headers.some((h) => h === 'studentId' || h === 'student_id')) {
     throw new AcademicError(400, 'CSV must include a studentId or student_id column')
   }
-  return lines.slice(1).map((line) => {
-    const cols = splitCsvLine(line)
+  return records.slice(1).map((cols) => {
     const row: Record<string, string> = {}
     headers.forEach((h, i) => {
       row[h] = cols[i] ?? ''
@@ -466,15 +473,16 @@ export function parseStudentCsv(text: string): Record<string, string>[] {
   })
 }
 
-function splitCsvLine(line: string): string[] {
-  const out: string[] = []
+function parseCsvRecords(text: string): string[][] {
+  const records: string[][] = []
+  let row: string[] = []
   let cur = ''
   let inQuotes = false
-  for (let i = 0; i < line.length; i++) {
-    const ch = line[i]
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i]
     if (inQuotes) {
       if (ch === '"') {
-        if (line[i + 1] === '"') {
+        if (text[i + 1] === '"') {
           cur += '"'
           i++
         } else {
@@ -486,12 +494,22 @@ function splitCsvLine(line: string): string[] {
     } else if (ch === '"') {
       inQuotes = true
     } else if (ch === ',') {
-      out.push(cur)
+      row.push(cur)
+      cur = ''
+    } else if (ch === '\r' || ch === '\n') {
+      if (ch === '\r' && text[i + 1] === '\n') i++
+      row.push(cur)
+      records.push(row)
+      row = []
       cur = ''
     } else {
       cur += ch
     }
   }
-  out.push(cur)
-  return out
+  if (inQuotes) throw new AcademicError(400, 'CSV has an unterminated quoted field')
+  if (cur.length > 0 || row.length > 0) {
+    row.push(cur)
+    records.push(row)
+  }
+  return records
 }

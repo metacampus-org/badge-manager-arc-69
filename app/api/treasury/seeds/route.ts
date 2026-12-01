@@ -12,7 +12,7 @@ export const dynamic = 'force-dynamic'
 
 /**
  * POST /api/treasury/seeds — queue an unsigned seed payment for a linked student.
- * Body: { campusId, studentId }. Does not sign or send. One seed per student hash per campus.
+ * Body: { campusId, studentId }. Amount comes from TREASURY_SEED_ALGO only. Does not sign or send. One seed per student hash per campus.
  * Payment note is always `mcseed/1` (no PII).
  */
 export async function POST(request: NextRequest) {
@@ -33,10 +33,9 @@ export async function POST(request: NextRequest) {
         'Campus Treasury address is not configured. Set CAMPUS_TREASURY_ADDRESSES or NEXT_PUBLIC_CAMPUS_TREASURY_ADDRESS.'
       )
     }
-    const amountMicroAlgos =
-      obj.amountMicroAlgos !== undefined
-        ? parseId(obj.amountMicroAlgos, 'amountMicroAlgos')
-        : treasurySeedMicroAlgos()
+    // The seed amount is server-configured only (TREASURY_SEED_ALGO, default 0.3, cap 100).
+    // Any client-supplied amount is ignored.
+    const amountMicroAlgos = treasurySeedMicroAlgos()
     const record = store.queueSeed(campusId, studentId, {
       treasuryAddress,
       amountMicroAlgos,

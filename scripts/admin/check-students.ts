@@ -102,6 +102,22 @@ try {
 
   const csv = parseStudentCsv('student_id,name\nS20001,Casey Example\nS20002,')
   ok(csv.length === 2 && csv[0].student_id === 'S20001', 'CSV parser reads student_id header')
+  const quoted = parseStudentCsv('student_id,name\r\nS10017,"Alex\nExample"\r\nS10018,"Doe, ""Jo"""\n')
+  ok(
+    quoted.length === 2 &&
+      quoted[0].student_id === 'S10017' &&
+      quoted[0].name === 'Alex\nExample' &&
+      quoted[1].student_id === 'S10018' &&
+      quoted[1].name === 'Doe, "Jo"' &&
+      !quoted.some((r) => r.student_id === 'Example'),
+    'CSV parser keeps embedded newlines, commas and quotes inside one field (no invented rows)'
+  )
+  try {
+    parseStudentCsv('student_id,name\nS10019,"unterminated')
+    ok(false, 'unterminated quote should throw')
+  } catch (e) {
+    ok(e instanceof AcademicError && e.status === 400, 'CSV with an unterminated quote → 400')
+  }
 
   const southStudent = students.createStudent({ campusId: south.id, studentId: 'S10001' })
   ok(southStudent.campusId === south.id, 'same Student ID is allowed on a different campus')
@@ -162,6 +178,14 @@ try {
   const queue = students.listSeedQueue(north.id)
   ok(queue.length === 2 && queue.every((s) => s.studentHash && s.walletAddress), 'seed queue lists linked, unseeded students')
 
+  for (const amount of [100_000_001, Number.MAX_SAFE_INTEGER]) {
+    try {
+      students.queueSeed(north.id, s1.id, { treasuryAddress: treasury.addr.toString(), amountMicroAlgos: amount, network: 'testnet' })
+      ok(false, `seed of ${amount} microAlgos should throw`)
+    } catch (e) {
+      ok(e instanceof AcademicError && e.status === 400, `seed above 100 ALGO (${amount}) → 400`)
+    }
+  }
   const seed = students.queueSeed(north.id, s1.id, {
     treasuryAddress: treasury.addr.toString(),
     amountMicroAlgos: 300000,

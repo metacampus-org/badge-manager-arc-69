@@ -120,10 +120,8 @@ export async function readTreasuryBalances(address: string | null): Promise<Trea
         } & Record<string, unknown>
         account = (lookup.account || lookup) as Record<string, unknown>
       } catch (e) {
-        return {
-          ...base,
-          error: e instanceof Error ? e.message : 'Unable to read treasury account',
-        }
+        console.error('[treasury] account lookup failed', e)
+        return { ...base, error: 'Unable to read treasury account right now' }
       }
     }
     if (!account) {
@@ -146,6 +144,7 @@ export async function readTreasuryBalances(address: string | null): Promise<Trea
       mcToken: token,
     }
   } catch (e) {
-    return { ...base, error: e instanceof Error ? e.message : 'Unable to read treasury balances' }
+    console.error('[treasury] balance read failed', e)
+    return { ...base, error: 'Unable to read treasury balances right now' }
   }
 }
