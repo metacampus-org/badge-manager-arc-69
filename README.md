@@ -80,32 +80,33 @@ The official TestNet auth and badge apps are deployed and managed by metaCAMPUS.
 
 The admin areas of this demo (University Admin and Super Admin) are open only to signed-in, approved administrators. Today the demo uses a Google sign-in limited to approved accounts. That is a stopgap for the pilot, not the long-term design.
 
-The direction is **Institutional SSO**: administrators sign in with their own university's identity provider, so access follows the institution's own accounts, roles and offboarding. The **mC Badge Manager App** is the surface where that authentication will live. It is the one official place where institutions sign in, manage their campuses and courses, and review and issue metaBADGES.
+Access is scoped per campus. University admins only see the campuses listed for them in `ADMIN_CAMPUS_SCOPES` (a campus id or code). Super admin access comes only from an explicit `SUPER_ADMIN_EMAIL_ALLOWLIST`; if that list is empty, nobody is a super admin. A university admin with no scope entry cannot access any campus. Only a super admin can create a campus. Scopes are re-read from the environment on every request.
+
+The direction is **Institutional SSO**: administrators sign in with their own university's identity provider, so access follows the institution's own accounts, roles and offboarding. The **mC Badge Manager App** is the surface where that authentication will live. It is the one official place where institutions sign in, manage their campuses, courses and students, and review and issue metaBADGES.
 
 Issuer authority stays on chain. Only institutions registered by metaCAMPUS on the official metaCAMPUS apps can issue metaBADGES, whichever web front end is used. Badges issued anywhere else are not metaCAMPUS credentials.
 
 This section will be expanded as Institutional SSO is rolled out with pilot institutions.
 
-
 ### Campuses, departments and courses (University Admin)
 
-Signed-in admins manage the academic structure at `/university-admin/academics` (the **Campuses & Courses** button on the dashboard, next to **Manage Students**). It has tabs for campuses, departments (per campus) and courses (per department), with add, edit, archive and restore.
+Signed-in admins manage the academic catalog at `/university-admin/academics` (**Campuses & Courses** on the dashboard). It has tabs for campuses, departments (per campus) and courses (per department), with add, edit, archive and restore.
 
-The catalog is a `CatalogStore` (`lib/storage/`). Locally it uses SQLite (`SQLITE_DB_PATH` or `data/metacampus.db`, foreign keys on). If `DATABASE_URL` is set, the app selects a Neon Postgres adapter that is not implemented yet and throws a clear error; leave `DATABASE_URL` unset until that adapter lands. These catalog writes stay available even when `DEMO_READ_ONLY=true` (on-chain and badge-mint paths stay read-only).
+The catalog is a `CatalogStore` (`lib/storage/`). Locally it uses SQLite (`SQLITE_DB_PATH` or `data/metacampus.db`, foreign keys on). If `DATABASE_URL` is set, a Neon Postgres adapter is selected, but that path is still a stub and catalog and student routes return `501`. Leave `DATABASE_URL` unset until the adapter lands. Catalog, student and treasury-queue writes stay available even when `DEMO_READ_ONLY=true` (on-chain and badge-mint paths stay read-only).
 
 **Tables:**
 
-| Table | Columns | Unique |
+| Table | Columns | Unique (active rows only) |
 | --- | --- | --- |
-| `campuses` | `id`, `name`, `code`, `location`, `createdAt`, `updatedAt`, `archivedAt` | `code`, `name` (case-insensitive, including archived rows) |
-| `departments` | `id`, `campusId` → `campuses.id`, `name`, `code`, timestamps, `archivedAt` | `code` and `name` within a campus (including archived rows) |
-| `courses` | `id`, `departmentId` → `departments.id`, `name`, `code`, `credits` (0–60, optional), `description`, timestamps, `archivedAt` | `code` within a department (including archived rows) |
+| `campuses` | `id`, `name`, `code`, `location`, `createdAt`, `updatedAt`, `archivedAt` | `code`, `name` (case-insensitive). Archived names and codes may be reused. |
+| `departments` | `id`, `campusId` → `campuses.id`, `name`, `code`, timestamps, `archivedAt` | `code` and `name` within a campus, among active rows |
+| `courses` | `id`, `departmentId` → `departments.id`, `name`, `code`, `credits` (0–60, optional), `description`, timestamps, `archivedAt` | `code` within a department, among active rows |
 
-**Migration.** `lib/academic-structure.ts` creates the tables with `CREATE TABLE IF NOT EXISTS`, adds `archivedAt` if it is missing, and records schema version 2 in `PRAGMA user_version`. It runs whenever the database is opened (`lib/sqlite-service.ts`, `lib/db-init.ts`), so an existing database gains the new tables or the new column on first use without touching `transcripts` or `university_signups`.
+**Migration.** `lib/academic-structure.ts` records schema version 3 in `PRAGMA user_version`. It creates the tables with `CREATE TABLE IF NOT EXISTS`, adds `archivedAt` if it is missing, keeps unique name/code indexes only on active rows (`WHERE archivedAt IS NULL`), and creates the `students` and `treasury_seeds` tables. It runs whenever the database is opened (`lib/sqlite-service.ts`, `lib/db-init.ts`) and does not touch `transcripts` or `university_signups`.
 
-**Archive, not delete.** Courses are never deleted; `DELETE` returns `405` and the store has no delete method. Campuses and departments are archived too, because courses reference them. Lists hide archived rows unless `includeArchived=true`. `GET` by id still returns an archived row. Archiving a campus also archives its unarchived departments and their unarchived courses; archiving a department archives its unarchived courses. Unarchive does not cascade: restore the parent first. You cannot add a child under an archived parent. Foreign keys are `ON DELETE RESTRICT`.
+**Archive, not delete.** Campuses, departments and courses are never deleted; `DELETE` returns `405` and the store has no delete method. Lists hide archived rows unless `includeArchived=true`. `GET` by id still returns an archived row. Archiving a campus also archives its unarchived departments and their unarchived courses; archiving a department archives its unarchived courses. Unarchive does not cascade: restore the parent first, then the children. You cannot add a child under an archived parent. Archived records are read-only: `PATCH`/`PUT` returns `409` until the row is unarchived. Foreign keys are `ON DELETE RESTRICT`.
 
-**APIs** (all require a signed-in admin session, same as the other admin APIs):
+**APIs** (all require a signed-in, campus-scoped admin session):
 
 | Method | Path | Notes |
 | --- | --- | --- |
@@ -119,9 +120,41 @@ The catalog is a `CatalogStore` (`lib/storage/`). Locally it uses SQLite (`SQLIT
 | `GET`, `PATCH`/`PUT` | `/api/admin/courses/:id` | |
 | `POST` | `/api/admin/courses/:id/archive` and `.../unarchive` | |
 
-Status codes: `200` read/update/archive, `201` create, `400` bad input or bad id, `401` no valid admin session, `404` unknown id (including a missing parent `campusId`/`departmentId`), `405` `DELETE` (not offered; archive instead), `409` duplicate code/name or an archive rule (for example adding a department to an archived campus). The data isn't scoped per institution yet, because admin sessions don't carry an institution; every approved admin sees the same list.
+Status codes: `200` read/update/archive, `201` create, `400` bad input or bad id, `401` no valid admin session, `403` outside the admin's campus scope, `404` unknown id (including a missing parent `campusId`/`departmentId`), `405` `DELETE` (not offered; archive instead), `409` a duplicate active code/name or an archive rule (for example adding a department to an archived campus, or editing an archived row), `501` if `DATABASE_URL` is set before the Postgres adapter lands.
 
 Tests: `node --import tsx scripts/admin/check-catalog-store.ts` (store, migration, factory, read-only exceptions) and `node --import tsx scripts/admin/check-students.ts` (student records, treasury seed queue, campus scoping). After `npm run build`, `OLD_DB=/path/to/old.db node scripts/admin/e2e-academics.mjs`. To make an old-schema database from scratch (as at `eaad502a`, with two fake rows), run `node scripts/fixtures/build-old-db.mjs /tmp/old.db`; never commit a `.db` file. (OLD_DB is optional; the script copies it, never edits it, and checks the migration, the 401 guard, list/add/edit/archive, student import/link, campus-scoped 403s, and the 405 on DELETE).
+
+### Student records (University Admin)
+
+Signed-in admins manage SIS student records at `/university-admin/students` (**Student records** on the dashboard). Students are archived, never deleted; `DELETE` returns `405`.
+
+Badge Manager does not generate a student hash. The hash comes from mC Wallet. Badge Manager only links the SIS record and Student ID to that hash and the student's Algorand address. A hash must not equal the Student ID, and for Student IDs of four or more characters it must not contain the Student ID either. The same wallet or hash may be linked on more than one campus. Archived Student IDs are never reused.
+
+`POST /api/students/import` accepts SIS JSON (`{ campusId, rows }` or `{ campusId, students }`) or CSV (`text/csv` with a `campusId` query parameter; the header must include `studentId` or `student_id`, and `name` is optional). At most 500 rows per request. Import is idempotent per campus and Student ID (created, updated, unchanged, or error per row).
+
+Optional `STUDENT_ID_VERIFY` is off by default. When set to `true`, badge requests whose sender wallet is not linked to an active (non-archived) student are hidden from the approval queue. It is a filter only: it does not write on chain and does not change a badge after issue.
+
+**APIs** (signed-in, campus-scoped admin session):
+
+| Method | Path | Notes |
+| --- | --- | --- |
+| `GET`, `POST` | `/api/students` | list / create one record; `?campusId=` and `?includeArchived=true` |
+| `POST` | `/api/students/import` | SIS JSON or CSV, max 500 rows |
+| `GET` | `/api/students/:id` | includes archived records |
+| `POST` | `/api/students/:id/link` | link the mC Wallet hash and Algorand address |
+| `POST` | `/api/students/:id/archive` and `.../unarchive` | |
+
+You cannot add or import students under an archived campus, link an archived student, or unarchive a student while their campus is archived.
+
+### Campus Treasury (University Admin)
+
+The Campus Treasury page is `/university-admin/treasury` (**Campus Treasury** on the dashboard). This sprint, the Treasury is the issuer wallet.
+
+`GET /api/treasury` (`?campusId=`) returns read-only ALGO and mC Token balances, the unsigned seed queue, and off-chain seed history. `POST /api/treasury/seeds` queues an unsigned payment only (`{ campusId, studentId }`). A human signs and sends every payment in their wallet; the app never signs or sends, and it does not hold Treasury keys.
+
+The seed amount is server-configured (`TREASURY_SEED_ALGO`, default 1.0 ALGO, inclusive cap 100 ALGO). The server ignores any amount sent by the client. The payment note is always `mcseed/1` (no Student ID or other personal data). One seed is allowed per student hash per campus.
+
+Set the Treasury address with `CAMPUS_TREASURY_ADDRESSES` or `NEXT_PUBLIC_CAMPUS_TREASURY_ADDRESS`. The TestNet mC Token ASA id `773957514` may be set with `NEXT_PUBLIC_MC_TOKEN_ASA_ID`; if it is unset, the page shows "not configured". Chain lookup failures return a generic message to the client; raw algod errors are not forwarded.
 
 ---
 
