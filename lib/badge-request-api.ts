@@ -144,6 +144,10 @@ export async function approveBadgeRequest(deps: BadgeRequestDeps, body: unknown,
     throw new AcademicError(409, 'This badge request is already approved on this campus')
   }
 
+  // algod params first: node unavailable → 503, MainNet genesis id/hash → 409. This runs BEFORE the
+  // chain read and lookup, so an algod outage is a 503 (not a misleading 404) and nothing is stored.
+  await confirmNotMainnetParams(deps.fetchParams)
+
   const chain = await deps.readChain()
   const onChain: ChainBadgeRequest | undefined = chain.requests.find(
     (r) => typeof r.hash === 'string' && r.hash.toLowerCase() === requestHash
@@ -186,9 +190,7 @@ export async function approveBadgeRequest(deps: BadgeRequestDeps, body: unknown,
     sessionAsa,
     slo,
   })
-  // MainNet genesis guard (id or hash) BEFORE persisting: on refusal no issuance is stored and
-  // no blank mC Token is reserved. Fails closed (503) if algod params cannot be read.
-  await confirmNotMainnetParams(deps.fetchParams)
+  // The MainNet genesis guard already ran above (before the chain lookup); nothing is stored on refusal.
   return deps.issuances.approve({
     campusId,
     requestHash,

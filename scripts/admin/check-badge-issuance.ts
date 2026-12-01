@@ -459,6 +459,26 @@ async function main() {
     await rejects(() => approveBadgeRequest(deps({ fetchParams: async () => { throw new Error('algod down') } }), guardBody, null), 503, 'approve: algod params unreachable → 503 (fail closed)')
     ok(await issuanceCount() === beforeIssuances && (await pool.findByAsa(700060))?.status === 'available', 'approve: unreachable params stored nothing and reserved nothing')
   }
+  {
+    // algod fully down: params AND chain read fail. Must be 503 (not 404), nothing stored.
+    const beforeIssuances = await issuanceCount()
+    const beforeReserved = await reservedCount()
+    let chainReads = 0
+    const down = deps({
+      fetchParams: async () => {
+        throw new TypeError('fetch failed')
+      },
+      readChain: async () => {
+        chainReads++
+        throw new TypeError('fetch failed')
+      },
+    })
+    await rejects(() => approveBadgeRequest(down, guardBody, null), 503, 'approve: algod fully down → 503 (not 404)')
+    await rejects(() => approveBadgeRequest(down, { ...guardBody, requestHash: '6'.repeat(48) }, null), 503, 'approve: algod fully down with an unknown hash → 503 too')
+    ok(chainReads === 0, 'approve: params are checked before the chain read (no chain read while algod is down)')
+    ok((await issuanceCount()) === beforeIssuances && (await reservedCount()) === beforeReserved && (await pool.findByAsa(700060))?.status === 'available', 'approve: algod down stored no issuance and reserved no token')
+    await rejects(() => approveBadgeRequest(deps(), { ...guardBody, requestHash: '6'.repeat(48) }, null), 404, 'approve: unknown hash with healthy algod is still 404')
+  }
   for (const [label, p] of mainnetVariants) {
     const beforeTokens = await tokenCount()
     let assetReads = 0

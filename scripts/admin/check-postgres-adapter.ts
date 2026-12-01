@@ -25,7 +25,8 @@ import {
   type PgPoolLike,
   type SqlDb,
 } from '../../lib/storage/sql-db'
-import { createPgSqlDb } from '../../lib/storage/postgres'
+import { Pool } from '@neondatabase/serverless'
+import { createPgSqlDb, NEON_CONNECTION_TIMEOUT_MS, neonPoolConfig } from '../../lib/storage/postgres'
 import { ensurePostgresSchema, readPostgresSchemaVersion, POSTGRES_SCHEMA_STATEMENTS } from '../../lib/storage/postgres-schema'
 import {
   createCatalogStore,
@@ -241,6 +242,13 @@ async function main() {
     ])
     ok(dup[0].status === 'rejected' && (dup[0].reason as AcademicError).status === 409, 'approving the same request twice → 409')
     ok((await pg.rawQuery(`SELECT 1 AS one`)).rows.length === 1, 'connection still usable after the concurrent approvals')
+
+    // --- Neon pool fails fast on an unresponsive host (config only; nothing connects) ---
+    const cfg = neonPoolConfig(PLACEHOLDER_URL)
+    ok(NEON_CONNECTION_TIMEOUT_MS === 5000 && cfg.connectionTimeoutMillis === 5000 && cfg.connectionString === PLACEHOLDER_URL, 'Neon pool config sets connectionTimeoutMillis = 5000')
+    const neonPool = new Pool(cfg) as unknown as { options?: { connectionTimeoutMillis?: number }; end(): Promise<void> }
+    ok(neonPool.options?.connectionTimeoutMillis === 5000, 'a Neon Pool built from that config carries the 5000 ms connect timeout')
+    await neonPool.end()
 
     // --- Factory and getters pick Postgres when DATABASE_URL is set (lazy; no connection) ---
     resetPostgresSqlDbForTests()

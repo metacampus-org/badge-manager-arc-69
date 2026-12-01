@@ -18,12 +18,23 @@ export function createPgSqlDb(pool: PgPoolLike): PgSqlDb {
   return new PgSqlDb(pool, ensurePostgresSchema)
 }
 
+/**
+ * Fail fast when the Postgres host does not answer: the connect attempt gives up after
+ * this many ms and the route returns its existing generic 500 (no request hangs).
+ */
+export const NEON_CONNECTION_TIMEOUT_MS = 5000
+
+/** Pool options for a connection string (exported so tests can check them without connecting). */
+export function neonPoolConfig(databaseUrl: string): { connectionString: string; connectionTimeoutMillis: number } {
+  return { connectionString: databaseUrl, connectionTimeoutMillis: NEON_CONNECTION_TIMEOUT_MS }
+}
+
 /** Open a Neon pool for a connection string. Does not connect until the first query. */
 export function createNeonSqlDb(databaseUrl: string): PgSqlDb {
   if (typeof globalThis.WebSocket === 'undefined') {
     throw new Error('Postgres (DATABASE_URL) needs Node 22+ (global WebSocket) for @neondatabase/serverless')
   }
-  const pool = new Pool({ connectionString: databaseUrl })
+  const pool = new Pool(neonPoolConfig(databaseUrl))
   return createPgSqlDb(pool as unknown as PgPoolLike)
 }
 
