@@ -4,10 +4,11 @@
  *
  * Starts `next start` itself (run `npm run build` first) against a COPY of an
  * old-schema SQLite database, then checks:
- *   - migration: the copy gains campuses/departments/courses (user_version 1)
- *     and the existing transcripts / university_signups rows survive unchanged
+ *   - migration: the copy gains campuses/departments/courses and archivedAt
+ *     (user_version 2); existing transcripts / university_signups rows survive
  *   - the 401 guard on /api/admin/* (no session, bad signature, expired token)
- *   - CRUD + 400 / 404 / 409 handling, filters, and DELETE → 405 (no delete offered)
+ *   - CRUD + archive/unarchive, filters, includeArchived, and DELETE → 405
+ *   - catalog writes still work when DEMO_READ_ONLY=true; mint/storage stay blocked
  *   - idempotence: a second server start on the migrated copy keeps the data
  *
  *   npm run build
@@ -86,7 +87,7 @@ ok(!before.tables.includes("campuses") && before.version === 0, "copy starts on 
 // ---------------------------------------------------------------------------
 // Server
 // ---------------------------------------------------------------------------
-async function startServer() {
+async function startServer(extraEnv = {}) {
   const child = spawn(path.join(ROOT, "node_modules/.bin/next"), ["start", "-p", String(PORT), "-H", "127.0.0.1"], {
     cwd: ROOT,
     env: {
@@ -96,6 +97,8 @@ async function startServer() {
       AUTH_SESSION_SECRET: SECRET,
       ADMIN_EMAIL_ALLOWLIST: "admin@example.edu",
       SUPER_ADMIN_EMAIL_ALLOWLIST: "",
+      DEMO_READ_ONLY: "",
+      ...extraEnv,
     },
     stdio: ["ignore", "pipe", "pipe"],
   })
@@ -228,6 +231,31 @@ try {
   const c201Edit = await call("PATCH", `/api/admin/courses/${c201.data.id}`, { body: { credits: null, description: "Updated" } })
   ok(c201Edit.status === 200 && c201Edit.data.credits === null && c201Edit.data.description === "Updated", "PATCH course → 200")
 
+  // Archive (not delete): hidden from default lists, still GET-able, restorable
+  const archived = await call("POST", `/api/admin/courses/${c201.data.id}/archive`)
+  ok(archived.status === 200 && archived.data.archivedAt, "POST course archive → 200 with archivedAt", `${archived.status}`)
+  const csAfterArchive = await call("GET", `/api/admin/courses?departmentId=${cs.data.id}`)
+  ok(csAfterArchive.status === 200 && csAfterArchive.data.length === 1 && csAfterArchive.data.every((c) => !c.archivedAt), "archived course hidden from default list")
+  const csWithArchived = await call("GET", `/api/admin/courses?departmentId=${cs.data.id}&includeArchived=true`)
+  ok(csWithArchived.status === 200 && csWithArchived.data.length === 2 && csWithArchived.data.some((c) => c.id === c201.data.id && c.archivedAt), "includeArchived=true lists the archived course")
+  ok((await call("GET", `/api/admin/courses/${c201.data.id}`)).status === 200, "GET archived course by id still → 200")
+  ok((await call("POST", "/api/admin/courses", { body: { departmentId: cs.data.id, name: "Dup archived code", code: "CS201" } })).status === 409, "archived course still occupies its unique code → 409")
+  const restored = await call("POST", `/api/admin/courses/${c201.data.id}/unarchive`)
+  ok(restored.status === 200 && restored.data.archivedAt == null && (await call("GET", `/api/admin/courses?departmentId=${cs.data.id}`)).data.length === 2, "POST course unarchive restores it to the default list")
+
+  // Cascade: archiving a campus archives its departments and courses; unarchive does not cascade
+  const cascade = await call("POST", `/api/admin/campuses/${south.data.id}/archive`)
+  ok(cascade.status === 200 && cascade.data.archivedAt, "POST campus archive → 200")
+  ok((await call("GET", "/api/admin/campuses")).data.every((c) => c.id !== south.data.id), "archived campus hidden from default list")
+  const southDept = await call("GET", `/api/admin/departments/${csSouth.data.id}`)
+  ok(southDept.status === 200 && southDept.data.archivedAt, "department under archived campus was cascade-archived")
+  ok((await call("POST", "/api/admin/departments", { body: { campusId: south.data.id, name: "New Dept", code: "ND" } })).status === 409, "cannot add a department to an archived campus → 409")
+  ok((await call("POST", `/api/admin/departments/${csSouth.data.id}/unarchive`)).status === 409, "cannot unarchive a department while its campus is archived → 409")
+  const southRestored = await call("POST", `/api/admin/campuses/${south.data.id}/unarchive`)
+  ok(southRestored.status === 200 && southRestored.data.archivedAt == null, "POST campus unarchive restores the campus only")
+  ok((await call("GET", `/api/admin/departments/${csSouth.data.id}`)).data.archivedAt, "unarchive campus does not unarchive its departments")
+  ok((await call("POST", `/api/admin/departments/${csSouth.data.id}/unarchive`)).status === 200, "department can be unarchived after its campus is restored")
+
   // No delete: DELETE is not offered, so every admin DELETE → 405 and nothing is removed
   for (const [path, label] of [
     [`/api/admin/campuses/${north.data.id}`, "campus"],
@@ -251,7 +279,7 @@ try {
 // Migration result on the copy
 const after = snapshot(dbCopy)
 ok(["campuses", "departments", "courses"].every((t) => after.tables.includes(t)), "copy gained campuses, departments, courses tables")
-ok(after.version === 1, "PRAGMA user_version is 1 after migration", `${after.version}`)
+ok(after.version === 2, "PRAGMA user_version is 2 after migration", `${after.version}`)
 ok(JSON.stringify(after.transcripts) === JSON.stringify(before.transcripts) && after.transcripts.length >= 1, `existing transcripts row(s) unchanged (${after.transcripts.length})`)
 ok(JSON.stringify(after.signups) === JSON.stringify(before.signups) && after.signups.length >= 1, `existing university_signups row(s) unchanged (${after.signups.length})`)
 {
@@ -276,7 +304,24 @@ try {
   await stopServer(server)
 }
 const again = snapshot(dbCopy)
-ok(again.version === 1 && JSON.stringify(again.transcripts) === JSON.stringify(before.transcripts) && JSON.stringify(again.signups) === JSON.stringify(before.signups), "old rows still intact after second start")
+ok(again.version === 2 && JSON.stringify(again.transcripts) === JSON.stringify(before.transcripts) && JSON.stringify(again.signups) === JSON.stringify(before.signups), "old rows still intact after second start")
+
+// ---------------------------------------------------------------------------
+// Run 3: catalog writes stay open when DEMO_READ_ONLY=true
+// ---------------------------------------------------------------------------
+server = await startServer({ DEMO_READ_ONLY: "true" })
+try {
+  const roCampus = await call("POST", "/api/admin/campuses", { body: { name: "Read-Only Campus", code: "ROC" } })
+  ok(roCampus.status === 201 && roCampus.data.code === "ROC", "DEMO_READ_ONLY=true still allows POST /api/admin/campuses", `${roCampus.status}`)
+  const roArchive = await call("POST", `/api/admin/campuses/${roCampus.data.id}/archive`)
+  ok(roArchive.status === 200 && roArchive.data.archivedAt, "DEMO_READ_ONLY=true still allows archive")
+  const blockedMint = await call("POST", "/api/blockchain/mint-badge", { body: {} })
+  ok(blockedMint.status === 503 && blockedMint.json.readOnly === true, "DEMO_READ_ONLY=true still blocks POST /api/blockchain/mint-badge → 503")
+  const blockedSave = await call("POST", "/api/storage/save", { body: {} })
+  ok(blockedSave.status === 503 && blockedSave.json.readOnly === true, "DEMO_READ_ONLY=true still blocks POST /api/storage/save → 503")
+} finally {
+  await stopServer(server)
+}
 
 rmSync(work, { recursive: true, force: true })
 console.log(failures ? `\n${failures} check(s) FAILED` : "\nAll checks passed")

@@ -1,24 +1,24 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { requireAdminSession } from '@/lib/server-auth'
-import { getSQLiteService } from '@/lib/sqlite-service'
-import { AcademicError, AcademicStructureRepo } from '@/lib/academic-structure'
+import { AcademicError } from '@/lib/academic-structure'
+import { getCatalogStore, type CatalogStore } from '@/lib/storage'
 
 /**
  * Shared wrapper for /api/admin/{campuses,departments,courses} routes.
  * - 401 unless a valid metacampus-auth Google admin session is present
  *   (signed x-metacampus-admin-token header or mc_admin_session cookie).
- * - AcademicError → its status (400 / 404 / 409); anything else → 500.
+ * - AcademicError → its status (400 / 404 / 405 / 409); anything else → 500.
  */
 export async function academicRoute(
   request: NextRequest,
-  handler: (repo: AcademicStructureRepo) => unknown | Promise<unknown>,
+  handler: (repo: CatalogStore) => unknown | Promise<unknown>,
   successStatus = 200
 ): Promise<NextResponse> {
   const auth = await requireAdminSession(request)
   if (!auth.ok) return auth.response
 
   try {
-    const repo = getSQLiteService().getAcademicRepo()
+    const repo = getCatalogStore()
     const data = await handler(repo)
     if (successStatus === 204) return new NextResponse(null, { status: 204 })
     return NextResponse.json({ success: true, data }, { status: successStatus })
@@ -47,4 +47,25 @@ export async function readJson(request: NextRequest): Promise<unknown> {
 export function optionalQueryId(request: NextRequest, name: string): string | undefined {
   const v = request.nextUrl.searchParams.get(name)
   return v === null || v === '' ? undefined : v
+}
+
+/** Optional boolean query flag (1/true/yes/on). Missing or anything else → false. */
+export function optionalQueryFlag(request: NextRequest, name: string): boolean {
+  const v = request.nextUrl.searchParams.get(name)
+  if (v === null || v === '') return false
+  return ['1', 'true', 'yes', 'on'].includes(v.trim().toLowerCase())
+}
+
+/**
+ * DELETE is not offered for the academic catalog. Auth is still required so
+ * unauthenticated DELETE stays 401 (middleware and this helper agree).
+ */
+export async function academicMethodNotAllowed(
+  request: NextRequest,
+  message: string,
+  allow: string
+): Promise<NextResponse> {
+  const auth = await requireAdminSession(request)
+  if (!auth.ok) return auth.response
+  return NextResponse.json({ success: false, error: message }, { status: 405, headers: { Allow: allow } })
 }

@@ -2,7 +2,7 @@
 
 import { useCallback, useEffect, useMemo, useState } from "react"
 import Link from "next/link"
-import { ArrowLeft, BookOpen, Building2, Landmark, Pencil, Plus, Users } from "lucide-react"
+import { Archive, ArchiveRestore, ArrowLeft, BookOpen, Building2, Landmark, Pencil, Plus, Users } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { Badge } from "@/components/ui/badge"
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card"
@@ -28,6 +28,7 @@ interface Campus {
   code: string
   location: string | null
   departmentCount: number
+  archivedAt: string | null
 }
 interface Department {
   id: number
@@ -36,6 +37,7 @@ interface Department {
   name: string
   code: string
   courseCount: number
+  archivedAt: string | null
 }
 interface Course {
   id: number
@@ -45,6 +47,7 @@ interface Course {
   code: string
   credits: number | null
   description: string | null
+  archivedAt: string | null
 }
 
 type Kind = "campus" | "department" | "course"
@@ -89,6 +92,8 @@ export default function AcademicStructurePage() {
   const [courseDept, setCourseDept] = useState<string>("")
   const [allDepartments, setAllDepartments] = useState<Department[]>([])
   const [loading, setLoading] = useState(true)
+  const [showArchived, setShowArchived] = useState(false)
+  const [archivingId, setArchivingId] = useState<string | null>(null)
 
   const [dialog, setDialog] = useState<{ kind: Kind; editId: number | null } | null>(null)
   const [form, setForm] = useState<FormState>(EMPTY_FORM)
@@ -105,16 +110,18 @@ export default function AcademicStructurePage() {
   )
 
   const loadCampuses = useCallback(async () => {
-    const list = await api<Campus[]>(API.campus)
+    const list = await api<Campus[]>(`${API.campus}?includeArchived=true`)
     setCampuses(list)
-    setDeptCampus((cur) => (cur && list.some((c) => String(c.id) === cur) ? cur : list[0] ? String(list[0].id) : ""))
-  }, [])
+    const visible = list.filter((c) => showArchived || !c.archivedAt)
+    setDeptCampus((cur) => (cur && visible.some((c) => String(c.id) === cur) ? cur : visible[0] ? String(visible[0].id) : ""))
+  }, [showArchived])
 
   const loadAllDepartments = useCallback(async () => {
-    const list = await api<Department[]>(API.department)
+    const list = await api<Department[]>(`${API.department}?includeArchived=true`)
     setAllDepartments(list)
-    setCourseDept((cur) => (cur && list.some((d) => String(d.id) === cur) ? cur : list[0] ? String(list[0].id) : ""))
-  }, [])
+    const visible = list.filter((d) => showArchived || !d.archivedAt)
+    setCourseDept((cur) => (cur && visible.some((d) => String(d.id) === cur) ? cur : visible[0] ? String(visible[0].id) : ""))
+  }, [showArchived])
 
   const refreshAll = useCallback(async () => {
     try {
@@ -132,12 +139,12 @@ export default function AcademicStructurePage() {
 
   useEffect(() => {
     if (!deptCampus) return setDepartments([])
-    api<Department[]>(`${API.department}?campusId=${deptCampus}`).then(setDepartments).catch(fail)
+    api<Department[]>(`${API.department}?campusId=${deptCampus}&includeArchived=true`).then(setDepartments).catch(fail)
   }, [deptCampus, campuses, allDepartments, fail])
 
   useEffect(() => {
     if (!courseDept) return setCourses([])
-    api<Course[]>(`${API.course}?departmentId=${courseDept}`).then(setCourses).catch(fail)
+    api<Course[]>(`${API.course}?departmentId=${courseDept}&includeArchived=true`).then(setCourses).catch(fail)
   }, [courseDept, allDepartments, fail])
 
   const openCreate = (kind: Kind) => {
@@ -192,19 +199,67 @@ export default function AcademicStructurePage() {
     }
   }
 
+  const visibleCampuses = useMemo(
+    () => campuses.filter((c) => showArchived || !c.archivedAt),
+    [campuses, showArchived]
+  )
+  const visibleDepartments = useMemo(
+    () => departments.filter((d) => showArchived || !d.archivedAt),
+    [departments, showArchived]
+  )
+  const visibleCourses = useMemo(
+    () => courses.filter((c) => showArchived || !c.archivedAt),
+    [courses, showArchived]
+  )
+  const visibleAllDepartments = useMemo(
+    () => allDepartments.filter((d) => showArchived || !d.archivedAt),
+    [allDepartments, showArchived]
+  )
+  const activeCampuses = useMemo(() => campuses.filter((c) => !c.archivedAt), [campuses])
+  const activeDepartments = useMemo(() => allDepartments.filter((d) => !d.archivedAt), [allDepartments])
+
   const selectedCampus = useMemo(() => campuses.find((c) => String(c.id) === deptCampus), [campuses, deptCampus])
   const selectedDept = useMemo(
     () => allDepartments.find((d) => String(d.id) === courseDept),
     [allDepartments, courseDept]
   )
 
-  const rowActions = (kind: Kind, row: Campus | Department | Course) => (
-    <div className="flex justify-end gap-2">
-      <Button variant="outline" size="sm" onClick={() => openEdit(kind, row)} aria-label={`Edit ${row.name}`}>
-        <Pencil className="h-4 w-4" /> Edit
-      </Button>
-    </div>
-  )
+  const toggleArchive = async (kind: Kind, row: Campus | Department | Course) => {
+    const archived = Boolean(row.archivedAt)
+    const key = `${kind}-${row.id}`
+    setArchivingId(key)
+    try {
+      await api(`${API[kind]}/${row.id}/${archived ? "unarchive" : "archive"}`, { method: "POST" })
+      toast({ title: `${LABEL[kind]} ${archived ? "restored" : "archived"}`, description: row.name })
+      await refreshAll()
+    } catch (e) {
+      fail(e)
+    } finally {
+      setArchivingId(null)
+    }
+  }
+
+  const rowActions = (kind: Kind, row: Campus | Department | Course) => {
+    const archived = Boolean(row.archivedAt)
+    const busy = archivingId === `${kind}-${row.id}`
+    return (
+      <div className="flex justify-end gap-2">
+        <Button variant="outline" size="sm" onClick={() => openEdit(kind, row)} aria-label={`Edit ${row.name}`}>
+          <Pencil className="h-4 w-4" /> Edit
+        </Button>
+        <Button
+          variant="outline"
+          size="sm"
+          onClick={() => toggleArchive(kind, row)}
+          disabled={busy}
+          aria-label={`${archived ? "Restore" : "Archive"} ${row.name}`}
+        >
+          {archived ? <ArchiveRestore className="h-4 w-4" /> : <Archive className="h-4 w-4" />}
+          {busy ? "Saving…" : archived ? "Restore" : "Archive"}
+        </Button>
+      </div>
+    )
+  }
 
   const empty = (text: string, cols: number) => (
     <TableRow>
@@ -223,23 +278,34 @@ export default function AcademicStructurePage() {
               <ArrowLeft className="mr-1 h-4 w-4" /> Back to dashboard
             </Link>
             <h2 className="text-3xl font-bold text-foreground">Campuses, Departments &amp; Courses</h2>
-            <p className="text-muted-foreground">Manage your institution&apos;s academic structure in metaCAMPUS.</p>
+            <p className="text-muted-foreground">Manage your institution&apos;s academic structure in metaCAMPUS. Courses, departments and campuses can be archived, never deleted.</p>
           </div>
+          <div className="flex flex-col items-stretch gap-3 sm:items-end">
+          <label className="flex items-center gap-2 text-sm text-muted-foreground">
+            <input
+              type="checkbox"
+              checked={showArchived}
+              onChange={(e) => setShowArchived(e.target.checked)}
+              className="h-4 w-4 accent-primary"
+            />
+            Show archived
+          </label>
           <Link href="/university-admin/transcript">
             <Button size="lg" variant="outline">
               <Users className="mr-2 h-5 w-5" /> Manage Students
             </Button>
           </Link>
+          </div>
         </div>
 
         <div className="grid gap-6 md:grid-cols-3">
           {[
-            { icon: Landmark, label: "Campuses", value: campuses.length },
-            { icon: Building2, label: "Departments", value: allDepartments.length },
+            { icon: Landmark, label: "Campuses", value: activeCampuses.length },
+            { icon: Building2, label: "Departments", value: activeDepartments.length },
             {
               icon: BookOpen,
               label: "Courses",
-              value: allDepartments.reduce((n, d) => n + (d.courseCount || 0), 0),
+              value: activeDepartments.reduce((n, d) => n + (d.courseCount || 0), 0),
             },
           ].map(({ icon: Icon, label, value }) => (
             <Card key={label} className="border-border">
@@ -266,7 +332,7 @@ export default function AcademicStructurePage() {
               <CardHeader className="flex flex-row items-start justify-between gap-4">
                 <div>
                   <CardTitle>Campuses</CardTitle>
-                  <CardDescription>{campuses.length} campus(es)</CardDescription>
+                  <CardDescription>{visibleCampuses.length} campus(es)</CardDescription>
                 </div>
                 <Button onClick={() => openCreate("campus")}>
                   <Plus className="h-4 w-4" /> Add campus
@@ -284,12 +350,15 @@ export default function AcademicStructurePage() {
                     </TableRow>
                   </TableHeader>
                   <TableBody>
-                    {campuses.length === 0
+                    {visibleCampuses.length === 0
                       ? empty("No campuses yet. Add your first campus.", 5)
-                      : campuses.map((c) => (
-                          <TableRow key={c.id}>
+                      : visibleCampuses.map((c) => (
+                          <TableRow key={c.id} className={c.archivedAt ? "opacity-60" : undefined}>
                             <TableCell><Badge variant="secondary" className="font-mono">{c.code}</Badge></TableCell>
-                            <TableCell className="font-medium">{c.name}</TableCell>
+                            <TableCell className="font-medium">
+                              {c.name}
+                              {c.archivedAt ? <Badge variant="outline" className="ml-2">Archived</Badge> : null}
+                            </TableCell>
                             <TableCell className="text-muted-foreground">{c.location || "—"}</TableCell>
                             <TableCell>{c.departmentCount}</TableCell>
                             <TableCell>{rowActions("campus", c)}</TableCell>
@@ -308,21 +377,21 @@ export default function AcademicStructurePage() {
                 <div>
                   <CardTitle>Departments</CardTitle>
                   <CardDescription>
-                    {selectedCampus ? `${departments.length} department(s) at ${selectedCampus.name}` : "Add a campus first"}
+                    {selectedCampus ? `${visibleDepartments.length} department(s) at ${selectedCampus.name}` : "Add a campus first"}
                   </CardDescription>
                 </div>
                 <div className="flex flex-wrap items-center gap-3">
-                  <Select value={deptCampus} onValueChange={setDeptCampus} disabled={campuses.length === 0}>
+                  <Select value={deptCampus} onValueChange={setDeptCampus} disabled={visibleCampuses.length === 0}>
                     <SelectTrigger className="w-56" aria-label="Campus">
                       <SelectValue placeholder="Choose a campus" />
                     </SelectTrigger>
                     <SelectContent>
-                      {campuses.map((c) => (
-                        <SelectItem key={c.id} value={String(c.id)}>{c.name}</SelectItem>
+                      {visibleCampuses.map((c) => (
+                        <SelectItem key={c.id} value={String(c.id)}>{c.name}{c.archivedAt ? " (archived)" : ""}</SelectItem>
                       ))}
                     </SelectContent>
                   </Select>
-                  <Button onClick={() => openCreate("department")} disabled={!deptCampus}>
+                  <Button onClick={() => openCreate("department")} disabled={!deptCampus || Boolean(selectedCampus?.archivedAt)}>
                     <Plus className="h-4 w-4" /> Add department
                   </Button>
                 </div>
@@ -338,12 +407,15 @@ export default function AcademicStructurePage() {
                     </TableRow>
                   </TableHeader>
                   <TableBody>
-                    {departments.length === 0
+                    {visibleDepartments.length === 0
                       ? empty(deptCampus ? "No departments on this campus yet." : "Add a campus first.", 4)
-                      : departments.map((d) => (
-                          <TableRow key={d.id}>
+                      : visibleDepartments.map((d) => (
+                          <TableRow key={d.id} className={d.archivedAt ? "opacity-60" : undefined}>
                             <TableCell><Badge variant="secondary" className="font-mono">{d.code}</Badge></TableCell>
-                            <TableCell className="font-medium">{d.name}</TableCell>
+                            <TableCell className="font-medium">
+                              {d.name}
+                              {d.archivedAt ? <Badge variant="outline" className="ml-2">Archived</Badge> : null}
+                            </TableCell>
                             <TableCell>{d.courseCount}</TableCell>
                             <TableCell>{rowActions("department", d)}</TableCell>
                           </TableRow>
@@ -362,24 +434,24 @@ export default function AcademicStructurePage() {
                   <CardTitle>Courses</CardTitle>
                   <CardDescription>
                     {selectedDept
-                      ? `${courses.length} course(s) in ${selectedDept.name} · ${selectedDept.campusName}`
+                      ? `${visibleCourses.length} course(s) in ${selectedDept.name} · ${selectedDept.campusName}`
                       : "Add a department first"}
                   </CardDescription>
                 </div>
                 <div className="flex flex-wrap items-center gap-3">
-                  <Select value={courseDept} onValueChange={setCourseDept} disabled={allDepartments.length === 0}>
+                  <Select value={courseDept} onValueChange={setCourseDept} disabled={visibleAllDepartments.length === 0}>
                     <SelectTrigger className="w-72" aria-label="Department">
                       <SelectValue placeholder="Choose a department" />
                     </SelectTrigger>
                     <SelectContent>
-                      {allDepartments.map((d) => (
+                      {visibleAllDepartments.map((d) => (
                         <SelectItem key={d.id} value={String(d.id)}>
-                          {d.campusName} · {d.name}
+                          {d.campusName} · {d.name}{d.archivedAt ? " (archived)" : ""}
                         </SelectItem>
                       ))}
                     </SelectContent>
                   </Select>
-                  <Button onClick={() => openCreate("course")} disabled={!courseDept}>
+                  <Button onClick={() => openCreate("course")} disabled={!courseDept || Boolean(selectedDept?.archivedAt)}>
                     <Plus className="h-4 w-4" /> Add course
                   </Button>
                 </div>
@@ -396,12 +468,15 @@ export default function AcademicStructurePage() {
                     </TableRow>
                   </TableHeader>
                   <TableBody>
-                    {courses.length === 0
+                    {visibleCourses.length === 0
                       ? empty(courseDept ? "No courses in this department yet." : "Add a department first.", 5)
-                      : courses.map((k) => (
-                          <TableRow key={k.id}>
+                      : visibleCourses.map((k) => (
+                          <TableRow key={k.id} className={k.archivedAt ? "opacity-60" : undefined}>
                             <TableCell><Badge variant="secondary" className="font-mono">{k.code}</Badge></TableCell>
-                            <TableCell className="font-medium">{k.name}</TableCell>
+                            <TableCell className="font-medium">
+                              {k.name}
+                              {k.archivedAt ? <Badge variant="outline" className="ml-2">Archived</Badge> : null}
+                            </TableCell>
                             <TableCell>{k.credits ?? "—"}</TableCell>
                             <TableCell className="max-w-xs truncate text-muted-foreground">{k.description || "—"}</TableCell>
                             <TableCell>{rowActions("course", k)}</TableCell>
@@ -441,7 +516,7 @@ export default function AcademicStructurePage() {
                   <Select value={form.parentId} onValueChange={(v) => setForm({ ...form, parentId: v })}>
                     <SelectTrigger aria-label="Campus"><SelectValue placeholder="Choose a campus" /></SelectTrigger>
                     <SelectContent>
-                      {campuses.map((c) => (
+                      {activeCampuses.map((c) => (
                         <SelectItem key={c.id} value={String(c.id)}>{c.name}</SelectItem>
                       ))}
                     </SelectContent>
@@ -454,7 +529,7 @@ export default function AcademicStructurePage() {
                   <Select value={form.parentId} onValueChange={(v) => setForm({ ...form, parentId: v })}>
                     <SelectTrigger aria-label="Department"><SelectValue placeholder="Choose a department" /></SelectTrigger>
                     <SelectContent>
-                      {allDepartments.map((d) => (
+                      {activeDepartments.map((d) => (
                         <SelectItem key={d.id} value={String(d.id)}>{d.campusName} · {d.name}</SelectItem>
                       ))}
                     </SelectContent>

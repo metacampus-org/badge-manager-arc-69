@@ -14,10 +14,9 @@ const blocked = [
   ['POST', '/api/blockchain/badge-request'],
   ['POST', '/api/blockchain/approve-badge'],
   ['POST', '/api/update-transcript'],
-  ['POST', '/api/admin/campuses'],
-  ['PATCH', '/api/admin/campuses/1'],
   ['PUT', '/api/curriculum/courses/1'],
   ['DELETE', '/api/curriculum/courses/1'],
+  ['POST', '/api/admin/badge-requests/chain'],
 ];
 const open = [
   ['GET', '/api/storage/load'],
@@ -26,6 +25,12 @@ const open = [
   ['POST', '/api/blockchain/verify-badge'],
   ['POST', '/api/curriculum/validate/completion'],
   ['POST', '/api/university-signup'],
+  // Academic catalog stays writable in the public demo (item 1).
+  ['POST', '/api/admin/campuses'],
+  ['PATCH', '/api/admin/campuses/1'],
+  ['POST', '/api/admin/departments'],
+  ['POST', '/api/admin/courses'],
+  ['POST', '/api/admin/courses/1/archive'],
   // Google admin sign-in lives outside /api, so it needs no exemption.
   // GET /auth/logout is the confirm page; POST /auth/logout is the real sign-out.
   ['GET', '/auth/unauthorized'],

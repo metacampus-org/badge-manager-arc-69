@@ -89,34 +89,39 @@ This section will be expanded as Institutional SSO is rolled out with pilot inst
 
 ### Campuses, departments and courses (University Admin)
 
-Signed-in admins manage the academic structure at `/university-admin/academics` (the **Campuses & Courses** button on the dashboard, next to **Manage Students**). It has tabs for campuses, departments (per campus) and courses (per department), with add and edit dialogs.
+Signed-in admins manage the academic structure at `/university-admin/academics` (the **Campuses & Courses** button on the dashboard, next to **Manage Students**). It has tabs for campuses, departments (per campus) and courses (per department), with add, edit, archive and restore.
 
-**Tables** (SQLite, `SQLITE_DB_PATH` or `data/metacampus.db`, foreign keys on):
+The catalog is a `CatalogStore` (`lib/storage/`). Locally it uses SQLite (`SQLITE_DB_PATH` or `data/metacampus.db`, foreign keys on). If `DATABASE_URL` is set, the app selects a Neon Postgres adapter that is not implemented yet and throws a clear error; leave `DATABASE_URL` unset until that adapter lands. These catalog writes stay available even when `DEMO_READ_ONLY=true` (on-chain and badge-mint paths stay read-only).
+
+**Tables:**
 
 | Table | Columns | Unique |
 | --- | --- | --- |
-| `campuses` | `id`, `name`, `code`, `location`, `createdAt`, `updatedAt` | `code`, `name` (case-insensitive) |
-| `departments` | `id`, `campusId` → `campuses.id`, `name`, `code`, timestamps | `code` and `name` within a campus |
-| `courses` | `id`, `departmentId` → `departments.id`, `name`, `code`, `credits` (0–60, optional), `description`, timestamps | `code` within a department |
+| `campuses` | `id`, `name`, `code`, `location`, `createdAt`, `updatedAt`, `archivedAt` | `code`, `name` (case-insensitive, including archived rows) |
+| `departments` | `id`, `campusId` → `campuses.id`, `name`, `code`, timestamps, `archivedAt` | `code` and `name` within a campus (including archived rows) |
+| `courses` | `id`, `departmentId` → `departments.id`, `name`, `code`, `credits` (0–60, optional), `description`, timestamps, `archivedAt` | `code` within a department (including archived rows) |
 
-**Migration.** `lib/academic-structure.ts` creates the tables with `CREATE TABLE IF NOT EXISTS` and records schema version 1 in `PRAGMA user_version`. It runs whenever the database is opened (`lib/sqlite-service.ts`, `lib/db-init.ts`), so an existing database gains the new tables on first use without touching `transcripts` or `university_signups`.
+**Migration.** `lib/academic-structure.ts` creates the tables with `CREATE TABLE IF NOT EXISTS`, adds `archivedAt` if it is missing, and records schema version 2 in `PRAGMA user_version`. It runs whenever the database is opened (`lib/sqlite-service.ts`, `lib/db-init.ts`), so an existing database gains the new tables or the new column on first use without touching `transcripts` or `university_signups`.
 
-**No delete.** Campuses, departments and courses can be listed, added and edited, but never deleted; `DELETE` returns `405`. Courses come from the institution's curriculum system of record, so at most they will be archivable. The foreign keys are `ON DELETE RESTRICT`.
+**Archive, not delete.** Courses are never deleted; `DELETE` returns `405` and the store has no delete method. Campuses and departments are archived too, because courses reference them. Lists hide archived rows unless `includeArchived=true`. `GET` by id still returns an archived row. Archiving a campus also archives its unarchived departments and their unarchived courses; archiving a department archives its unarchived courses. Unarchive does not cascade: restore the parent first. You cannot add a child under an archived parent. Foreign keys are `ON DELETE RESTRICT`.
 
 **APIs** (all require a signed-in admin session, same as the other admin APIs):
 
 | Method | Path | Notes |
 | --- | --- | --- |
-| `GET`, `POST` | `/api/admin/campuses` | list / create |
+| `GET`, `POST` | `/api/admin/campuses` | list / create; `?includeArchived=true` |
 | `GET`, `PATCH`/`PUT` | `/api/admin/campuses/:id` | |
-| `GET`, `POST` | `/api/admin/departments` | `?campusId=` filter |
+| `POST` | `/api/admin/campuses/:id/archive` and `.../unarchive` | |
+| `GET`, `POST` | `/api/admin/departments` | `?campusId=` and `?includeArchived=` |
 | `GET`, `PATCH`/`PUT` | `/api/admin/departments/:id` | |
-| `GET`, `POST` | `/api/admin/courses` | `?departmentId=` filter |
+| `POST` | `/api/admin/departments/:id/archive` and `.../unarchive` | |
+| `GET`, `POST` | `/api/admin/courses` | `?departmentId=` and `?includeArchived=` |
 | `GET`, `PATCH`/`PUT` | `/api/admin/courses/:id` | |
+| `POST` | `/api/admin/courses/:id/archive` and `.../unarchive` | |
 
-Status codes: `200` read/update, `201` create, `400` bad input or bad id, `401` no valid admin session, `404` unknown id (including a missing parent `campusId`/`departmentId`), `405` `DELETE` (not offered), `409` duplicate code/name. The data isn't scoped per institution yet, because admin sessions don't carry an institution; every approved admin sees the same list.
+Status codes: `200` read/update/archive, `201` create, `400` bad input or bad id, `401` no valid admin session, `404` unknown id (including a missing parent `campusId`/`departmentId`), `405` `DELETE` (not offered; archive instead), `409` duplicate code/name or an archive rule (for example adding a department to an archived campus). The data isn't scoped per institution yet, because admin sessions don't carry an institution; every approved admin sees the same list.
 
-Test: `npm run build`, then `OLD_DB=/path/to/old.db node scripts/admin/e2e-academics.mjs`. To make an old-schema database from scratch (as at `eaad502a`, with two fake rows), run `node scripts/fixtures/build-old-db.mjs /tmp/old.db`; never commit a `.db` file. (OLD_DB is optional; the script copies it, never edits it, and checks the migration, the 401 guard, list/add/edit and the 405 on DELETE).
+Tests: `node --import tsx scripts/admin/check-catalog-store.ts` (store, migration, factory, read-only exceptions). After `npm run build`, `OLD_DB=/path/to/old.db node scripts/admin/e2e-academics.mjs`. To make an old-schema database from scratch (as at `eaad502a`, with two fake rows), run `node scripts/fixtures/build-old-db.mjs /tmp/old.db`; never commit a `.db` file. (OLD_DB is optional; the script copies it, never edits it, and checks the migration, the 401 guard, list/add/edit/archive and the 405 on DELETE).
 
 ---
 

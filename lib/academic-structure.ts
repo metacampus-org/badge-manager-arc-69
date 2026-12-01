@@ -6,15 +6,23 @@ import type Database from 'better-sqlite3'
  * Schema version is tracked with SQLite's PRAGMA user_version:
  *   0 = original schema (transcripts, university_signups only)
  *   1 = adds campuses, departments, courses
- * Every statement is CREATE ... IF NOT EXISTS, so running this on any database
- * (new, old or already migrated) is safe and never touches existing rows.
+ *   2 = adds archivedAt on campuses, departments and courses
+ * Every statement is CREATE ... IF NOT EXISTS or ADD COLUMN if missing, so
+ * running this on any database (new, old or already migrated) is safe and
+ * never touches existing rows.
  *
- * No delete for now: the app offers list, add and edit only (DELETE → 405).
- * The foreign keys still use ON DELETE RESTRICT, with PRAGMA foreign_keys = ON,
- * so a later delete feature can't orphan rows by accident.
+ * No delete: the store and API offer list, add, edit, archive and unarchive.
+ * DELETE on the HTTP API returns 405. Courses are never deleted. Campuses and
+ * departments are archived too, because departments and courses reference them.
+ * Foreign keys still use ON DELETE RESTRICT, with PRAGMA foreign_keys = ON.
+ *
+ * Archiving a campus also archives its unarchived departments and their
+ * unarchived courses (one transaction). Archiving a department archives its
+ * unarchived courses. Unarchive does not cascade: restore the parent first,
+ * then the children. Unique name/code indexes still apply to archived rows.
  */
 
-export const ACADEMIC_SCHEMA_VERSION = 1
+export const ACADEMIC_SCHEMA_VERSION = 2
 
 const ACADEMIC_SCHEMA_SQL = `
   CREATE TABLE IF NOT EXISTS campuses (
@@ -23,7 +31,8 @@ const ACADEMIC_SCHEMA_SQL = `
     code TEXT NOT NULL,
     location TEXT,
     createdAt TEXT NOT NULL,
-    updatedAt TEXT NOT NULL
+    updatedAt TEXT NOT NULL,
+    archivedAt TEXT
   );
   CREATE UNIQUE INDEX IF NOT EXISTS ux_campuses_code ON campuses(code COLLATE NOCASE);
   CREATE UNIQUE INDEX IF NOT EXISTS ux_campuses_name ON campuses(name COLLATE NOCASE);
@@ -34,7 +43,8 @@ const ACADEMIC_SCHEMA_SQL = `
     name TEXT NOT NULL,
     code TEXT NOT NULL,
     createdAt TEXT NOT NULL,
-    updatedAt TEXT NOT NULL
+    updatedAt TEXT NOT NULL,
+    archivedAt TEXT
   );
   CREATE INDEX IF NOT EXISTS idx_departments_campus ON departments(campusId);
   CREATE UNIQUE INDEX IF NOT EXISTS ux_departments_campus_code ON departments(campusId, code COLLATE NOCASE);
@@ -48,18 +58,35 @@ const ACADEMIC_SCHEMA_SQL = `
     credits INTEGER,
     description TEXT,
     createdAt TEXT NOT NULL,
-    updatedAt TEXT NOT NULL
+    updatedAt TEXT NOT NULL,
+    archivedAt TEXT
   );
   CREATE INDEX IF NOT EXISTS idx_courses_department ON courses(departmentId);
   CREATE UNIQUE INDEX IF NOT EXISTS ux_courses_department_code ON courses(departmentId, code COLLATE NOCASE);
 `
 
-/** Idempotent migration: creates the academic tables and bumps user_version to 1. */
+function tableHasColumn(db: Database.Database, table: string, column: string): boolean {
+  const cols = db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>
+  return cols.some((c) => c.name === column)
+}
+
+/** Idempotent migration: creates the academic tables, adds archivedAt, bumps user_version to 2. */
 export function ensureAcademicSchema(db: Database.Database): void {
   db.pragma('foreign_keys = ON')
   const current = Number(db.pragma('user_version', { simple: true }) || 0)
   const migrate = db.transaction(() => {
     db.exec(ACADEMIC_SCHEMA_SQL)
+    // Version-1 databases already have the tables without archivedAt; ADD COLUMN if missing.
+    for (const table of ['campuses', 'departments', 'courses'] as const) {
+      if (!tableHasColumn(db, table, 'archivedAt')) {
+        db.exec(`ALTER TABLE ${table} ADD COLUMN archivedAt TEXT`)
+      }
+    }
+    db.exec(`
+      CREATE INDEX IF NOT EXISTS idx_campuses_archived ON campuses(archivedAt);
+      CREATE INDEX IF NOT EXISTS idx_departments_archived ON departments(archivedAt);
+      CREATE INDEX IF NOT EXISTS idx_courses_archived ON courses(archivedAt);
+    `)
     if (current < ACADEMIC_SCHEMA_VERSION) {
       db.pragma(`user_version = ${ACADEMIC_SCHEMA_VERSION}`)
     }
@@ -71,6 +98,11 @@ export function ensureAcademicSchema(db: Database.Database): void {
 // Types
 // ---------------------------------------------------------------------------
 
+export interface CatalogListOptions {
+  /** When true, lists include archived rows. Default: hide archived. */
+  includeArchived?: boolean
+}
+
 export interface Campus {
   id: number
   name: string
@@ -78,6 +110,7 @@ export interface Campus {
   location: string | null
   createdAt: string
   updatedAt: string
+  archivedAt: string | null
   departmentCount?: number
 }
 
@@ -89,6 +122,7 @@ export interface Department {
   code: string
   createdAt: string
   updatedAt: string
+  archivedAt: string | null
   courseCount?: number
 }
 
@@ -103,6 +137,7 @@ export interface AcademicCourse {
   description: string | null
   createdAt: string
   updatedAt: string
+  archivedAt: string | null
 }
 
 /** Error carrying the HTTP status the API should return. */
@@ -199,8 +234,12 @@ function translateConstraint(err: unknown, what: string): never {
   throw err
 }
 
+function notArchivedClause(alias: string, includeArchived?: boolean): string {
+  return includeArchived ? '' : ` AND ${alias}.archivedAt IS NULL`
+}
+
 // ---------------------------------------------------------------------------
-// Repository
+// Repository (SQLite implementation of CatalogStore)
 // ---------------------------------------------------------------------------
 
 export class AcademicStructureRepo {
@@ -208,22 +247,19 @@ export class AcademicStructureRepo {
 
   // Campuses ---------------------------------------------------------------
 
-  listCampuses(): Campus[] {
+  private campusSelect = `SELECT c.*,
+      (SELECT COUNT(*) FROM departments d WHERE d.campusId = c.id AND d.archivedAt IS NULL) AS departmentCount
+    FROM campuses c`
+
+  listCampuses(opts?: CatalogListOptions): Campus[] {
+    const where = opts?.includeArchived ? '' : ' WHERE c.archivedAt IS NULL'
     return this.db
-      .prepare(
-        `SELECT c.*, (SELECT COUNT(*) FROM departments d WHERE d.campusId = c.id) AS departmentCount
-         FROM campuses c ORDER BY c.name COLLATE NOCASE`
-      )
+      .prepare(`${this.campusSelect}${where} ORDER BY c.name COLLATE NOCASE`)
       .all() as Campus[]
   }
 
   getCampus(id: number): Campus {
-    const row = this.db
-      .prepare(
-        `SELECT c.*, (SELECT COUNT(*) FROM departments d WHERE d.campusId = c.id) AS departmentCount
-         FROM campuses c WHERE c.id = ?`
-      )
-      .get(id) as Campus | undefined
+    const row = this.db.prepare(`${this.campusSelect} WHERE c.id = ?`).get(id) as Campus | undefined
     if (!row) throw new AcademicError(404, `Campus ${id} not found`)
     return row
   }
@@ -263,21 +299,52 @@ export class AcademicStructureRepo {
     return this.getCampus(id)
   }
 
+  archiveCampus(id: number): Campus {
+    const existing = this.getCampus(id)
+    if (existing.archivedAt) return existing
+    const ts = now()
+    const run = this.db.transaction(() => {
+      this.db
+        .prepare(
+          `UPDATE courses SET archivedAt = ?, updatedAt = ?
+           WHERE archivedAt IS NULL AND departmentId IN (SELECT id FROM departments WHERE campusId = ?)`
+        )
+        .run(ts, ts, id)
+      this.db
+        .prepare(
+          `UPDATE departments SET archivedAt = ?, updatedAt = ?
+           WHERE archivedAt IS NULL AND campusId = ?`
+        )
+        .run(ts, ts, id)
+      this.db.prepare('UPDATE campuses SET archivedAt = ?, updatedAt = ? WHERE id = ?').run(ts, ts, id)
+    })
+    run()
+    return this.getCampus(id)
+  }
+
+  unarchiveCampus(id: number): Campus {
+    const existing = this.getCampus(id)
+    if (!existing.archivedAt) return existing
+    this.db.prepare('UPDATE campuses SET archivedAt = NULL, updatedAt = ? WHERE id = ?').run(now(), id)
+    return this.getCampus(id)
+  }
+
   // Departments ------------------------------------------------------------
 
   private deptSelect = `SELECT d.*, c.name AS campusName,
-      (SELECT COUNT(*) FROM courses k WHERE k.departmentId = d.id) AS courseCount
+      (SELECT COUNT(*) FROM courses k WHERE k.departmentId = d.id AND k.archivedAt IS NULL) AS courseCount
     FROM departments d JOIN campuses c ON c.id = d.campusId`
 
-  listDepartments(campusId?: number): Department[] {
+  listDepartments(campusId?: number, opts?: CatalogListOptions): Department[] {
+    const hide = notArchivedClause('d', opts?.includeArchived)
     if (campusId !== undefined) {
       this.getCampus(campusId)
       return this.db
-        .prepare(`${this.deptSelect} WHERE d.campusId = ? ORDER BY d.name COLLATE NOCASE`)
+        .prepare(`${this.deptSelect} WHERE d.campusId = ?${hide} ORDER BY d.name COLLATE NOCASE`)
         .all(campusId) as Department[]
     }
     return this.db
-      .prepare(`${this.deptSelect} ORDER BY c.name COLLATE NOCASE, d.name COLLATE NOCASE`)
+      .prepare(`${this.deptSelect} WHERE 1=1${hide} ORDER BY c.name COLLATE NOCASE, d.name COLLATE NOCASE`)
       .all() as Department[]
   }
 
@@ -293,7 +360,10 @@ export class AcademicStructureRepo {
     const campusId = parseId(body.campusId, 'campusId')
     const name = reqString(body, 'name', 120, false)!
     const code = reqCode(body, false)!
-    this.getCampus(campusId)
+    const campus = this.getCampus(campusId)
+    if (campus.archivedAt) {
+      throw new AcademicError(409, 'Cannot add a department to an archived campus')
+    }
     const ts = now()
     try {
       const r = this.db
@@ -310,7 +380,12 @@ export class AcademicStructureRepo {
     rejectUnknown(body, ['campusId', 'name', 'code'])
     const existing = this.getDepartment(id)
     const campusId = body.campusId === undefined ? existing.campusId : parseId(body.campusId, 'campusId')
-    if (campusId !== existing.campusId) this.getCampus(campusId)
+    if (campusId !== existing.campusId) {
+      const campus = this.getCampus(campusId)
+      if (campus.archivedAt) {
+        throw new AcademicError(409, 'Cannot move a department to an archived campus')
+      }
+    }
     const name = reqString(body, 'name', 120, true) ?? existing.name
     const code = reqCode(body, true) ?? existing.code
     try {
@@ -323,20 +398,49 @@ export class AcademicStructureRepo {
     return this.getDepartment(id)
   }
 
+  archiveDepartment(id: number): Department {
+    const existing = this.getDepartment(id)
+    if (existing.archivedAt) return existing
+    const ts = now()
+    const run = this.db.transaction(() => {
+      this.db
+        .prepare(
+          `UPDATE courses SET archivedAt = ?, updatedAt = ?
+           WHERE archivedAt IS NULL AND departmentId = ?`
+        )
+        .run(ts, ts, id)
+      this.db.prepare('UPDATE departments SET archivedAt = ?, updatedAt = ? WHERE id = ?').run(ts, ts, id)
+    })
+    run()
+    return this.getDepartment(id)
+  }
+
+  unarchiveDepartment(id: number): Department {
+    const existing = this.getDepartment(id)
+    if (!existing.archivedAt) return existing
+    const campus = this.getCampus(existing.campusId)
+    if (campus.archivedAt) {
+      throw new AcademicError(409, 'Cannot unarchive a department while its campus is archived')
+    }
+    this.db.prepare('UPDATE departments SET archivedAt = NULL, updatedAt = ? WHERE id = ?').run(now(), id)
+    return this.getDepartment(id)
+  }
+
   // Courses ------------------------------------------------------------------
 
   private courseSelect = `SELECT k.*, d.name AS departmentName, d.campusId AS campusId
     FROM courses k JOIN departments d ON d.id = k.departmentId`
 
-  listCourses(departmentId?: number): AcademicCourse[] {
+  listCourses(departmentId?: number, opts?: CatalogListOptions): AcademicCourse[] {
+    const hide = notArchivedClause('k', opts?.includeArchived)
     if (departmentId !== undefined) {
       this.getDepartment(departmentId)
       return this.db
-        .prepare(`${this.courseSelect} WHERE k.departmentId = ? ORDER BY k.code COLLATE NOCASE`)
+        .prepare(`${this.courseSelect} WHERE k.departmentId = ?${hide} ORDER BY k.code COLLATE NOCASE`)
         .all(departmentId) as AcademicCourse[]
     }
     return this.db
-      .prepare(`${this.courseSelect} ORDER BY d.name COLLATE NOCASE, k.code COLLATE NOCASE`)
+      .prepare(`${this.courseSelect} WHERE 1=1${hide} ORDER BY d.name COLLATE NOCASE, k.code COLLATE NOCASE`)
       .all() as AcademicCourse[]
   }
 
@@ -354,7 +458,10 @@ export class AcademicStructureRepo {
     const code = reqCode(body, false)!
     const credits = optCredits(body) ?? null
     const description = optString(body, 'description', 1000) ?? null
-    this.getDepartment(departmentId)
+    const department = this.getDepartment(departmentId)
+    if (department.archivedAt) {
+      throw new AcademicError(409, 'Cannot add a course to an archived department')
+    }
     const ts = now()
     try {
       const r = this.db
@@ -375,7 +482,12 @@ export class AcademicStructureRepo {
     const existing = this.getCourse(id)
     const departmentId =
       body.departmentId === undefined ? existing.departmentId : parseId(body.departmentId, 'departmentId')
-    if (departmentId !== existing.departmentId) this.getDepartment(departmentId)
+    if (departmentId !== existing.departmentId) {
+      const department = this.getDepartment(departmentId)
+      if (department.archivedAt) {
+        throw new AcademicError(409, 'Cannot move a course to an archived department')
+      }
+    }
     const name = reqString(body, 'name', 160, true) ?? existing.name
     const code = reqCode(body, true) ?? existing.code
     const cr = optCredits(body)
@@ -395,4 +507,22 @@ export class AcademicStructureRepo {
     return this.getCourse(id)
   }
 
+  archiveCourse(id: number): AcademicCourse {
+    const existing = this.getCourse(id)
+    if (existing.archivedAt) return existing
+    const ts = now()
+    this.db.prepare('UPDATE courses SET archivedAt = ?, updatedAt = ? WHERE id = ?').run(ts, ts, id)
+    return this.getCourse(id)
+  }
+
+  unarchiveCourse(id: number): AcademicCourse {
+    const existing = this.getCourse(id)
+    if (!existing.archivedAt) return existing
+    const department = this.getDepartment(existing.departmentId)
+    if (department.archivedAt) {
+      throw new AcademicError(409, 'Cannot unarchive a course while its department is archived')
+    }
+    this.db.prepare('UPDATE courses SET archivedAt = NULL, updatedAt = ? WHERE id = ?').run(now(), id)
+    return this.getCourse(id)
+  }
 }

@@ -3,8 +3,10 @@
  * where the disk is read-only). Off unless DEMO_READ_ONLY=true.
  *
  * When on, middleware answers every write to /api/* with 503 and `readOnly: true`,
- * except the sign-in and verify routes below, which never write to disk.
- * Edge-safe: no Node imports, so middleware can use it.
+ * except the sign-in, verify, and academic-catalog routes below. Campus,
+ * department and course writes stay open so the demo can use a writable catalog
+ * (local SQLite, or later Neon via DATABASE_URL). On-chain and badge-mint
+ * paths stay blocked. Edge-safe: no Node imports, so middleware can use it.
  */
 
 export const DEMO_READ_ONLY_MESSAGE =
@@ -16,11 +18,17 @@ export function isDemoReadOnly(): boolean {
 
 const READ_METHODS = new Set(['GET', 'HEAD', 'OPTIONS']);
 
-/** Write-method API routes that stay open in read-only mode (they keep no state on disk). */
+/** Write-method API routes that stay open in read-only mode. */
 const ALLOWED_WRITE_PREFIXES = [
   '/api/auth/',
   '/api/blockchain/verify-badge',
   '/api/curriculum/validate/',
+  // Academic catalog (campuses, departments, courses) is writable even in the
+  // public demo. Do not widen this to all of /api/admin — badge-request
+  // chain routes under /api/admin must stay blocked.
+  '/api/admin/campuses',
+  '/api/admin/departments',
+  '/api/admin/courses',
 ];
 
 // Exact paths allowed to write in read-only mode. The university sign-up

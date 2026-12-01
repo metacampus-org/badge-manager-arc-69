@@ -1,5 +1,5 @@
 import { NextRequest } from 'next/server'
-import { academicRoute, readJson } from '@/lib/academic-api'
+import { academicMethodNotAllowed, academicRoute, readJson } from '@/lib/academic-api'
 import { parseId } from '@/lib/academic-structure'
 
 export const runtime = 'nodejs'
@@ -7,7 +7,7 @@ export const dynamic = 'force-dynamic'
 
 type Ctx = { params: Promise<{ id: string }> }
 
-/** GET /api/admin/campuses/:id */
+/** GET /api/admin/campuses/:id (includes archived campuses) */
 export async function GET(request: NextRequest, { params }: Ctx) {
   const { id } = await params
   return academicRoute(request, (repo) => repo.getCampus(parseId(id)))
@@ -21,4 +21,10 @@ export async function PATCH(request: NextRequest, { params }: Ctx) {
 
 export const PUT = PATCH
 
-// No DELETE handler: deletes are not offered yet, so Next.js answers DELETE with 405.
+export async function DELETE(request: NextRequest) {
+  return academicMethodNotAllowed(
+    request,
+    'Campuses cannot be deleted; archive them instead.',
+    'GET, PATCH, PUT'
+  )
+}

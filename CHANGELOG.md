@@ -2,6 +2,16 @@
 
 All notable changes to the metaCAMPUS demo repository are listed here.
 
+## Unreleased
+
+### Writable academic catalog (sprint 0.1.7 item 1)
+
+- Campuses, departments and courses now go through a `CatalogStore` (`lib/storage/`). The local adapter is SQLite (`better-sqlite3`, `SQLITE_DB_PATH`). If `DATABASE_URL` is set, a Neon Postgres adapter is selected but is not implemented yet and throws a clear error.
+- Schema version 2 adds `archivedAt`. Lists hide archived rows unless `includeArchived=true`. Courses cannot be deleted (`DELETE` → 405); campuses and departments are archived too, because courses reference them. Archiving a campus or department cascades to its children; unarchive does not cascade.
+- Catalog writes stay open when `DEMO_READ_ONLY=true`. On-chain and badge-mint paths stay read-only. Admin authentication is still required on write routes.
+- University Admin (`/university-admin/academics`) can archive and restore rows, and can show archived ones.
+- Tests: `scripts/admin/check-catalog-store.ts` and updates to `scripts/admin/e2e-academics.mjs`.
+
 ## 0.1.3 (2026-11-26)
 
 This sprint put the metaCAMPUS Badge Manager on Algorand TestNet, with a TestNet badge app (777395328) and auth app (777397044).
