@@ -10,7 +10,20 @@ const {
   ADMIN_TOKEN_HEADER,
   verifyAdminToken,
   loadLocalEnvFiles,
+  isEmailAllowed,
 } = require('./lib/auth-helpers');
+
+// Super admin fails closed: with SUPER_ADMIN_EMAIL_ALLOWLIST empty, nobody is super admin.
+{
+  const admins = new Set(['allowed.admin@example.edu']);
+  const noSuper = isEmailAllowed('allowed.admin@example.edu', admins, new Set());
+  if (!noSuper.allowed || noSuper.isSuperAdmin !== false || noSuper.role !== 'university_admin') {
+    throw new Error('Expected university_admin (not super) when SUPER_ADMIN_EMAIL_ALLOWLIST is empty');
+  }
+  const withSuper = isEmailAllowed('allowed.admin@example.edu', admins, admins);
+  if (!withSuper.isSuperAdmin) throw new Error('Expected super admin when listed in SUPER_ADMIN_EMAIL_ALLOWLIST');
+  console.log('PASS 0: Super admin requires SUPER_ADMIN_EMAIL_ALLOWLIST (fails closed when empty)');
+}
 
 class MockGoogleStrategy extends passport.Strategy {
   constructor(verify, getProfile) {
@@ -127,6 +140,7 @@ async function run() {
       AUTH_PROXY_SESSION_SECRET: 'test-session-secret',
       ADMIN_AUTH_SHARED_SECRET: SHARED_SECRET,
       ADMIN_EMAIL_ALLOWLIST: ALLOWLIST,
+      SUPER_ADMIN_EMAIL_ALLOWLIST: ALLOWLIST,
     },
     strategy: (verify) => new MockGoogleStrategy(verify, () => nextMockProfile),
     upstreamHandler: (req, res) => {

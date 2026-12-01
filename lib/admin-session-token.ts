@@ -108,7 +108,8 @@ function checkNextAllowlist(payload: AdminSessionPayload): {
     return { allowed: false, isSuperAdmin: false }
   }
 
-  const isSuperAdmin = superList.size > 0 ? inSuper : inAdmin
+  // Fail closed: super admin only when listed in SUPER_ADMIN_EMAIL_ALLOWLIST.
+  const isSuperAdmin = inSuper
   return { allowed: true, isSuperAdmin }
 }
 

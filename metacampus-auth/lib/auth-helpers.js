@@ -116,9 +116,9 @@ function isEmailAllowed(email, adminAllowlist, superAdminAllowlist) {
     return { allowed: false, reason: 'email_not_allowlisted' };
   }
 
-  // If SUPER_ADMIN_EMAIL_ALLOWLIST is not separately configured,
-  // ADMIN_EMAIL_ALLOWLIST accounts are granted super-admin too (single-admin mode).
-  const isSuperAdmin = hasSuperList ? inSuper : inAdmin;
+  // Super admin only via SUPER_ADMIN_EMAIL_ALLOWLIST. If it is empty, nobody is
+  // super admin (fail closed); ADMIN_EMAIL_ALLOWLIST accounts are university admins.
+  const isSuperAdmin = Boolean(inSuper);
 
   return {
     allowed: true,

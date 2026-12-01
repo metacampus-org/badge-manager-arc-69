@@ -51,8 +51,8 @@ export type AllowDecision =
       reason: 'unverified_or_missing_email' | 'allowlist_empty' | 'email_not_allowlisted';
     };
 
-/** Same rules as metacampus-auth: fails closed when both lists are empty; with only
- *  ADMIN_EMAIL_ALLOWLIST set, those accounts are super admins too (single-admin mode). */
+/** Same rules as metacampus-auth: fails closed when both lists are empty; super admin
+ *  only via SUPER_ADMIN_EMAIL_ALLOWLIST (empty list = no super admins). */
 export function decideAdminEmail(email: unknown): AllowDecision {
   const normalized = typeof email === 'string' ? email.trim().toLowerCase() : '';
   if (!normalized) return { allowed: false, reason: 'unverified_or_missing_email' };
@@ -62,7 +62,7 @@ export function decideAdminEmail(email: unknown): AllowDecision {
   const inSuper = supers.size > 0 && supers.has(normalized);
   const inAdmin = admins.size > 0 && admins.has(normalized);
   if (!inSuper && !inAdmin) return { allowed: false, reason: 'email_not_allowlisted' };
-  return { allowed: true, email: normalized, isSuperAdmin: supers.size > 0 ? inSuper : inAdmin };
+  return { allowed: true, email: normalized, isSuperAdmin: inSuper };
 }
 
 /** Only same-site ASCII paths: no scheme, host, backslash, control characters,

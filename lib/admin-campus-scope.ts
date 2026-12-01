@@ -1,8 +1,8 @@
 /**
  * University admin sessions are scoped to one or more campuses.
  *
- * SUPER_ADMIN_EMAIL_ALLOWLIST accounts (and, in single-list mode, everyone on
- * ADMIN_EMAIL_ALLOWLIST) are super admins and may read and write every campus.
+ * Only SUPER_ADMIN_EMAIL_ALLOWLIST accounts are super admins and may read and
+ * write every campus. If that list is empty, nobody is super admin (fail closed).
  *
  * University admins are limited to the campuses listed for their email in
  * ADMIN_CAMPUS_SCOPES. The value is a comma-separated list of email:campus
