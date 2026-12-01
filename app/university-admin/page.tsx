@@ -175,7 +175,7 @@ export default function AdminDashboard() {
               <p className="text-muted-foreground">Review and approve student badge requests</p>
             </div>
             <div className="flex gap-3">
-              <Link href="/university-admin/transcript">
+              <Link href="/university-admin/students">
                 <Button size="lg" className="bg-primary hover:bg-primary/90">
                   <Users className="mr-2 h-5 w-5" />
                   Manage Students

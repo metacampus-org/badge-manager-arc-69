@@ -13,7 +13,7 @@ export interface StudentRecord {
   studentId: string
   /** Optional minimal display name. Off-chain only. */
   name: string | null
-  /** Assigned by mC Wallet at account creation. Badge Manager only links it. */
+  /** Created by mC Wallet on the student's first badge request (device-random secret, SHA-256). Badge Manager never generates it; it only links it. */
   studentHash: string | null
   walletAddress: string | null
   linkedAt: string | null

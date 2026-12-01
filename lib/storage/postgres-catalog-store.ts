@@ -8,7 +8,7 @@ import type { CatalogStore } from './types'
  * (throws 501) rather than silently falling back to a local SQLite file.
  */
 export const POSTGRES_CATALOG_NOT_IMPLEMENTED =
-  'Postgres catalog store is not implemented yet. Unset DATABASE_URL to use the local SQLite adapter (SQLITE_DB_PATH), or wait for the Neon Postgres adapter.'
+  'Postgres storage (DATABASE_URL) is not implemented yet for catalog, student or badge records. Unset DATABASE_URL to use the local SQLite adapter (SQLITE_DB_PATH), or wait for the Neon Postgres adapter.'
 
 export function createPostgresCatalogStore(): CatalogStore {
   throw new AcademicError(501, POSTGRES_CATALOG_NOT_IMPLEMENTED)

@@ -69,7 +69,7 @@ function tableHasColumn(db: Database.Database, table: string, column: string): b
   return cols.some((c) => c.name === column)
 }
 
-/** Idempotent migration: creates the academic tables, adds archivedAt, bumps user_version to 2. */
+/** Idempotent migration: creates the academic, student and badge-issuance tables, adds archivedAt, and sets user_version to ACADEMIC_SCHEMA_VERSION. */
 export function ensureAcademicSchema(db: Database.Database): void {
   db.pragma('foreign_keys = ON')
   const current = Number(db.pragma('user_version', { simple: true }) || 0)
