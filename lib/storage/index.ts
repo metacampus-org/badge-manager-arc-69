@@ -1,7 +1,10 @@
 import { getSQLiteService } from '../sqlite-service'
 import { createPostgresCatalogStore } from './postgres-catalog-store'
 import { createSqliteCatalogStore } from './sqlite-catalog-store'
+import { createPostgresStudentStore } from './postgres-student-store'
+import { createSqliteStudentStore } from './sqlite-student-store'
 import type { CatalogStore } from './types'
+import type { StudentStore } from './student-types'
 
 export type { CatalogStore, CatalogListOptions, Campus, Department, AcademicCourse } from './types'
 export { createPostgresCatalogStore, POSTGRES_CATALOG_NOT_IMPLEMENTED } from './postgres-catalog-store'
@@ -42,4 +45,36 @@ export function getCatalogStore(dbPath?: string): CatalogStore {
 /** Test-only: drop the catalog singleton so the next getCatalogStore() rebuilds it. */
 export function resetCatalogStoreForTests(): void {
   store = null
+}
+
+export type { StudentStore, StudentRecord, StudentImportResult, TreasurySeedRecord, UnsignedSeedPayment } from './student-types'
+export { STUDENT_IMPORT_ROW_CAP, TREASURY_SEED_NOTE, DEFAULT_TREASURY_SEED_ALGO } from './student-types'
+export { createPostgresStudentStore } from './postgres-student-store'
+export { createSqliteStudentStore, SqliteStudentStore } from './sqlite-student-store'
+
+let studentStore: StudentStore | null = null
+
+export function createStudentStore(options?: {
+  dbPath?: string
+  databaseUrl?: string | null
+}): StudentStore {
+  const url = options && 'databaseUrl' in options ? options.databaseUrl : process.env.DATABASE_URL
+  if (typeof url === 'string' && url.trim()) {
+    return createPostgresStudentStore()
+  }
+  if (options?.dbPath) {
+    return createSqliteStudentStore(options.dbPath)
+  }
+  return getSQLiteService().getStudentRepo()
+}
+
+export function getStudentStore(dbPath?: string): StudentStore {
+  if (!studentStore) {
+    studentStore = createStudentStore({ dbPath })
+  }
+  return studentStore
+}
+
+export function resetStudentStoreForTests(): void {
+  studentStore = null
 }

@@ -8,7 +8,7 @@ import { Button } from "@/components/ui/button"
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card"
 import { Badge } from "@/components/ui/badge"
 import { Input } from "@/components/ui/input"
-import { Shield, Users, Award, Clock, CheckCircle, XCircle, Search, ArrowLeft, Eye, Check, X, Hash, BookOpen, Link2, AlertTriangle } from "lucide-react"
+import { Shield, Users, Award, Clock, CheckCircle, XCircle, Search, ArrowLeft, Eye, Check, X, Hash, BookOpen, Link2, AlertTriangle, Landmark } from "lucide-react"
 import { badgeService } from "@/lib/badge-service"
 import { isApprovedLocallyOnly, type QueueBadgeRequest } from "@/lib/badge-chain-queue"
 import { useToast } from "@/hooks/use-toast"
@@ -185,6 +185,18 @@ export default function AdminDashboard() {
                 <Button size="lg" variant="outline">
                   <BookOpen className="mr-2 h-5 w-5" />
                   Campuses &amp; Courses
+                </Button>
+              </Link>
+              <Link href="/university-admin/students">
+                <Button size="lg" variant="outline">
+                  <Users className="mr-2 h-5 w-5" />
+                  Student records
+                </Button>
+              </Link>
+              <Link href="/university-admin/treasury">
+                <Button size="lg" variant="outline">
+                  <Landmark className="mr-2 h-5 w-5" />
+                  Campus Treasury
                 </Button>
               </Link>
             </div>

@@ -12,7 +12,8 @@
 
 import type { NextRequest } from 'next/server';
 import { NextResponse } from 'next/server';
-import { ADMIN_COOKIE_NAME, type AdminSessionPayload } from '@/lib/admin-session-token';
+import { ADMIN_COOKIE_NAME, type AdminSessionPayload } from '@/lib/admin-session-token'
+import { campusScopeTokensFor } from '@/lib/admin-campus-scope-config';
 import { ADMIN_SESSION_PURPOSE, signToken } from '@/lib/admin-session-sign';
 
 export const OAUTH_STATE_COOKIE = 'mc_admin_oauth_state';
@@ -208,6 +209,7 @@ export async function signAdminSession(
     name: user.name || user.email,
     role: user.isSuperAdmin ? 'super_admin' : 'university_admin',
     isSuperAdmin: user.isSuperAdmin,
+    campusScopes: campusScopeTokensFor(user.email, user.isSuperAdmin),
     provider: 'google',
     iat: now,
     exp: now + sessionTtlSec(),

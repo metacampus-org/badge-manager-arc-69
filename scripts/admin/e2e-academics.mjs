@@ -4,11 +4,12 @@
  *
  * Starts `next start` itself (run `npm run build` first) against a COPY of an
  * old-schema SQLite database, then checks:
- *   - migration: the copy gains campuses/departments/courses and archivedAt
- *     (user_version 2); existing transcripts / university_signups rows survive
+ *   - migration: the copy gains campuses/departments/courses/students and
+ *     archivedAt (user_version 3); existing transcripts / university_signups survive
  *   - the 401 guard on /api/admin/* (no session, bad signature, expired token)
  *   - CRUD + archive/unarchive, filters, includeArchived, and DELETE → 405
- *   - catalog writes still work when DEMO_READ_ONLY=true; mint/storage stay blocked
+ *   - student import/create/link, treasury seed queue, campus-scoped 403s
+ *   - catalog and student writes still work when DEMO_READ_ONLY=true; mint stays blocked
  *   - idempotence: a second server start on the migrated copy keeps the data
  *
  *   npm run build
@@ -25,6 +26,7 @@ import { copyFileSync, existsSync, mkdtempSync, readFileSync, rmSync } from "nod
 import { createRequire } from "node:module"
 import { tmpdir } from "node:os"
 import path from "node:path"
+import algosdk from "algosdk"
 
 const require = createRequire(import.meta.url)
 const Database = require("better-sqlite3")
@@ -95,8 +97,9 @@ async function startServer(extraEnv = {}) {
       NODE_ENV: "production",
       SQLITE_DB_PATH: dbCopy,
       AUTH_SESSION_SECRET: SECRET,
-      ADMIN_EMAIL_ALLOWLIST: "admin@example.edu",
-      SUPER_ADMIN_EMAIL_ALLOWLIST: "",
+      ADMIN_EMAIL_ALLOWLIST: "admin@example.edu,advisor@example.edu,unscoped@example.edu",
+      SUPER_ADMIN_EMAIL_ALLOWLIST: "admin@example.edu",
+      ADMIN_CAMPUS_SCOPES: "advisor@example.edu:NTH",
       DEMO_READ_ONLY: "",
       ...extraEnv,
     },
@@ -239,7 +242,11 @@ try {
   const csWithArchived = await call("GET", `/api/admin/courses?departmentId=${cs.data.id}&includeArchived=true`)
   ok(csWithArchived.status === 200 && csWithArchived.data.length === 2 && csWithArchived.data.some((c) => c.id === c201.data.id && c.archivedAt), "includeArchived=true lists the archived course")
   ok((await call("GET", `/api/admin/courses/${c201.data.id}`)).status === 200, "GET archived course by id still → 200")
-  ok((await call("POST", "/api/admin/courses", { body: { departmentId: cs.data.id, name: "Dup archived code", code: "CS201" } })).status === 409, "archived course still occupies its unique code → 409")
+  ok((await call("PATCH", `/api/admin/courses/${c201.data.id}`, { body: { name: "Nope" } })).status === 409, "PATCH archived course → 409")
+  const reused = await call("POST", "/api/admin/courses", { body: { departmentId: cs.data.id, name: "Dup archived code", code: "CS201" } })
+  ok(reused.status === 201, "archived course code can be reused on a new active course → 201")
+  ok((await call("POST", `/api/admin/courses/${c201.data.id}/unarchive`)).status === 409, "unarchive conflicts with the reused active code → 409")
+  ok((await call("POST", `/api/admin/courses/${reused.data.id}/archive`)).status === 200, "archive the reused course so the original can be restored")
   const restored = await call("POST", `/api/admin/courses/${c201.data.id}/unarchive`)
   ok(restored.status === 200 && restored.data.archivedAt == null && (await call("GET", `/api/admin/courses?departmentId=${cs.data.id}`)).data.length === 2, "POST course unarchive restores it to the default list")
 
@@ -249,6 +256,7 @@ try {
   ok((await call("GET", "/api/admin/campuses")).data.every((c) => c.id !== south.data.id), "archived campus hidden from default list")
   const southDept = await call("GET", `/api/admin/departments/${csSouth.data.id}`)
   ok(southDept.status === 200 && southDept.data.archivedAt, "department under archived campus was cascade-archived")
+  ok((await call("PATCH", `/api/admin/campuses/${south.data.id}`, { body: { location: "Elsewhere" } })).status === 409, "PATCH archived campus → 409")
   ok((await call("POST", "/api/admin/departments", { body: { campusId: south.data.id, name: "New Dept", code: "ND" } })).status === 409, "cannot add a department to an archived campus → 409")
   ok((await call("POST", `/api/admin/departments/${csSouth.data.id}/unarchive`)).status === 409, "cannot unarchive a department while its campus is archived → 409")
   const southRestored = await call("POST", `/api/admin/campuses/${south.data.id}/unarchive`)
@@ -267,6 +275,51 @@ try {
     ok((await call("GET", path)).status === 200, `${label} still there after DELETE attempt`)
   }
   ok((await call("DELETE", "/api/admin/campuses")).status === 405, "DELETE on the campuses list → 405")
+
+  // Students, link, import, treasury seed queue, campus scoping
+  ok((await call("GET", "/api/students", { token: null })).status === 401, "GET /api/students without session → 401")
+  const st1 = await call("POST", "/api/students", { body: { campusId: north.data.id, studentId: "S10001", name: "Alex Example" } })
+  ok(st1.status === 201 && st1.data.studentId === "S10001" && st1.data.source === "single" && !st1.data.studentHash, "POST /api/students → 201")
+  ok((await call("POST", "/api/students", { body: { campusId: north.data.id, studentId: "S10001" } })).status === 409, "duplicate Student ID on the same campus → 409")
+  const batch = await call("POST", "/api/students/import", { body: { campusId: north.data.id, rows: [
+    { studentId: "S10001", name: "Alex Example" },
+    { studentId: "S10002" },
+    { student_id: "S10003", name: "Casey Example" },
+  ] } })
+  ok(batch.status === 200 && batch.data.summary.created === 2 && batch.data.summary.unchanged === 1, "SIS import is idempotent and returns per-row results", JSON.stringify(batch.data?.summary))
+  const csvImport = await fetch(`${BASE}/api/students/import?campusId=${north.data.id}`, {
+    method: "POST",
+    headers: { "content-type": "text/csv", "x-metacampus-admin-token": TOKEN },
+    body: "student_id,name\nS10004,Dana Example\n",
+  })
+  const csvJson = await csvImport.json()
+  ok(csvImport.status === 200 && csvJson.data.summary.created === 1, "CSV import creates a row")
+  const acct = algosdk.generateAccount()
+  const hash = "mcwallethash0001aa"
+  const link = await call("POST", `/api/students/${st1.data.id}/link`, { body: { studentHash: hash, walletAddress: String(acct.addr) } })
+  ok(link.status === 200 && link.data.walletAddress === String(acct.addr) && link.data.studentHash === hash, "POST /api/students/:id/link stores hash and wallet")
+  ok((await call("POST", `/api/students/${st1.data.id}/link`, { body: { studentHash: hash, walletAddress: "not-an-address" } })).status === 400, "invalid Algorand address → 400")
+  ok((await call("DELETE", `/api/students/${st1.data.id}`)).status === 405, "DELETE /api/students/:id → 405")
+  ok((await call("GET", `/api/students/${st1.data.id}`)).status === 200, "student still there after DELETE attempt")
+  const treasury = await call("GET", `/api/treasury?campusId=${north.data.id}`)
+  ok(treasury.status === 200 && treasury.data.balances.treasuryConfigured === false && treasury.data.balances.mcToken === "not configured", "treasury page shows not configured when address and ASA id are unset")
+  ok(treasury.data.seedQueue.some((s) => s.id === st1.data.id), "linked student appears on the seed queue")
+  ok((await call("POST", "/api/treasury/seeds", { body: { campusId: north.data.id, studentId: st1.data.id } })).status === 409, "queue seed without a treasury address → 409")
+  ok(!JSON.stringify(treasury.data).includes("192.168."), "treasury payload has no LAN IPs")
+  ok(treasury.data.seedNote === "mcseed/1", "treasury seed note is mcseed/1")
+
+  const ADVISOR = sign({ sub: "advisor@example.edu", email: "advisor@example.edu", isSuperAdmin: false, role: "university_admin" })
+  const UNSCOPED = sign({ sub: "unscoped@example.edu", email: "unscoped@example.edu", isSuperAdmin: false, role: "university_admin" })
+  ok((await call("GET", `/api/admin/campuses/${south.data.id}`, { token: ADVISOR })).status === 403, "university admin GET other campus → 403")
+  ok((await call("PATCH", `/api/admin/campuses/${south.data.id}`, { token: ADVISOR, body: { location: "Nope" } })).status === 403, "university admin PATCH other campus → 403")
+  ok((await call("POST", "/api/admin/campuses", { token: ADVISOR, body: { name: "West Campus", code: "WST" } })).status === 403, "university admin create campus → 403")
+  ok((await call("POST", "/api/students", { token: ADVISOR, body: { campusId: south.data.id, studentId: "S90001" } })).status === 403, "university admin POST student on other campus → 403")
+  const scopedCreate = await call("POST", "/api/students", { token: ADVISOR, body: { campusId: north.data.id, studentId: "S80001" } })
+  ok(scopedCreate.status === 201, "university admin can create a student on their campus", `${scopedCreate.status}`)
+  ok((await call("POST", "/api/students", { token: UNSCOPED, body: { campusId: north.data.id, studentId: "S70001" } })).status === 403, "unscoped university admin write → 403")
+  const advisorList = await call("GET", "/api/admin/campuses", { token: ADVISOR })
+  ok(advisorList.status === 200 && advisorList.data.every((c) => c.code === "NTH"), "university admin campus list is scoped to NTH")
+
   run1Counts = {
     campuses: (await call("GET", "/api/admin/campuses")).data.length,
     departments: (await call("GET", "/api/admin/departments")).data.length,
@@ -278,8 +331,8 @@ try {
 
 // Migration result on the copy
 const after = snapshot(dbCopy)
-ok(["campuses", "departments", "courses"].every((t) => after.tables.includes(t)), "copy gained campuses, departments, courses tables")
-ok(after.version === 2, "PRAGMA user_version is 2 after migration", `${after.version}`)
+ok(["campuses", "departments", "courses", "students", "treasury_seeds"].every((t) => after.tables.includes(t)), "copy gained catalog, students and treasury_seeds tables")
+ok(after.version === 3, "PRAGMA user_version is 3 after migration", `${after.version}`)
 ok(JSON.stringify(after.transcripts) === JSON.stringify(before.transcripts) && after.transcripts.length >= 1, `existing transcripts row(s) unchanged (${after.transcripts.length})`)
 ok(JSON.stringify(after.signups) === JSON.stringify(before.signups) && after.signups.length >= 1, `existing university_signups row(s) unchanged (${after.signups.length})`)
 {
@@ -304,7 +357,7 @@ try {
   await stopServer(server)
 }
 const again = snapshot(dbCopy)
-ok(again.version === 2 && JSON.stringify(again.transcripts) === JSON.stringify(before.transcripts) && JSON.stringify(again.signups) === JSON.stringify(before.signups), "old rows still intact after second start")
+ok(again.version === 3 && JSON.stringify(again.transcripts) === JSON.stringify(before.transcripts) && JSON.stringify(again.signups) === JSON.stringify(before.signups), "old rows still intact after second start")
 
 // ---------------------------------------------------------------------------
 // Run 3: catalog writes stay open when DEMO_READ_ONLY=true
@@ -313,6 +366,8 @@ server = await startServer({ DEMO_READ_ONLY: "true" })
 try {
   const roCampus = await call("POST", "/api/admin/campuses", { body: { name: "Read-Only Campus", code: "ROC" } })
   ok(roCampus.status === 201 && roCampus.data.code === "ROC", "DEMO_READ_ONLY=true still allows POST /api/admin/campuses", `${roCampus.status}`)
+  const roStudent = await call("POST", "/api/students", { body: { campusId: roCampus.data.id, studentId: "SRO001" } })
+  ok(roStudent.status === 201, "DEMO_READ_ONLY=true still allows POST /api/students", `${roStudent.status}`)
   const roArchive = await call("POST", `/api/admin/campuses/${roCampus.data.id}/archive`)
   ok(roArchive.status === 200 && roArchive.data.archivedAt, "DEMO_READ_ONLY=true still allows archive")
   const blockedMint = await call("POST", "/api/blockchain/mint-badge", { body: {} })

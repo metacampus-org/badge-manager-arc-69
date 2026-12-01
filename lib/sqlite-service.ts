@@ -5,6 +5,7 @@ import path from 'path';
 import fs from 'fs';
 import { isValidEduEmail, EDU_EMAIL_ERROR } from './edu-email';
 import { ensureAcademicSchema, AcademicStructureRepo } from './academic-structure';
+import { StudentRecordsRepo } from './student-records';
 
 // Type definitions
 export interface Course {
@@ -202,6 +203,10 @@ export class SQLiteService {
    */
   getAcademicRepo(): AcademicStructureRepo {
     return new AcademicStructureRepo(this.db);
+  }
+
+  getStudentRepo(): StudentRecordsRepo {
+    return new StudentRecordsRepo(this.db);
   }
 
   /**

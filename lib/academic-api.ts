@@ -2,6 +2,8 @@ import { NextRequest, NextResponse } from 'next/server'
 import { requireAdminSession } from '@/lib/server-auth'
 import { AcademicError } from '@/lib/academic-structure'
 import { getCatalogStore, type CatalogStore } from '@/lib/storage'
+import { withCampusScope } from '@/lib/admin-campus-scope'
+import type { AdminSessionPayload } from '@/lib/admin-session-token'
 
 /**
  * Shared wrapper for /api/admin/{campuses,departments,courses} routes.
@@ -11,15 +13,15 @@ import { getCatalogStore, type CatalogStore } from '@/lib/storage'
  */
 export async function academicRoute(
   request: NextRequest,
-  handler: (repo: CatalogStore) => unknown | Promise<unknown>,
+  handler: (repo: CatalogStore, session: AdminSessionPayload) => unknown | Promise<unknown>,
   successStatus = 200
 ): Promise<NextResponse> {
   const auth = await requireAdminSession(request)
   if (!auth.ok) return auth.response
 
   try {
-    const repo = getCatalogStore()
-    const data = await handler(repo)
+    const repo = withCampusScope(getCatalogStore(), auth.session)
+    const data = await handler(repo, auth.session)
     if (successStatus === 204) return new NextResponse(null, { status: 204 })
     return NextResponse.json({ success: true, data }, { status: successStatus })
   } catch (error) {

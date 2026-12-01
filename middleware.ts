@@ -38,7 +38,11 @@ function isPrivilegedAdminApiPath(pathname: string, method: string): boolean {
     pathname.startsWith('/api/curriculum/sync/') ||
     // Campus / department / course management (University Admin), all methods
     pathname === '/api/admin' ||
-    pathname.startsWith('/api/admin/')
+    pathname.startsWith('/api/admin/') ||
+    pathname === '/api/students' ||
+    pathname.startsWith('/api/students/') ||
+    pathname === '/api/treasury' ||
+    pathname.startsWith('/api/treasury/')
   ) {
     return true
   }

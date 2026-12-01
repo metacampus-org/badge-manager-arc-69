@@ -121,7 +121,7 @@ The catalog is a `CatalogStore` (`lib/storage/`). Locally it uses SQLite (`SQLIT
 
 Status codes: `200` read/update/archive, `201` create, `400` bad input or bad id, `401` no valid admin session, `404` unknown id (including a missing parent `campusId`/`departmentId`), `405` `DELETE` (not offered; archive instead), `409` duplicate code/name or an archive rule (for example adding a department to an archived campus). The data isn't scoped per institution yet, because admin sessions don't carry an institution; every approved admin sees the same list.
 
-Tests: `node --import tsx scripts/admin/check-catalog-store.ts` (store, migration, factory, read-only exceptions). After `npm run build`, `OLD_DB=/path/to/old.db node scripts/admin/e2e-academics.mjs`. To make an old-schema database from scratch (as at `eaad502a`, with two fake rows), run `node scripts/fixtures/build-old-db.mjs /tmp/old.db`; never commit a `.db` file. (OLD_DB is optional; the script copies it, never edits it, and checks the migration, the 401 guard, list/add/edit/archive and the 405 on DELETE).
+Tests: `node --import tsx scripts/admin/check-catalog-store.ts` (store, migration, factory, read-only exceptions) and `node --import tsx scripts/admin/check-students.ts` (student records, treasury seed queue, campus scoping). After `npm run build`, `OLD_DB=/path/to/old.db node scripts/admin/e2e-academics.mjs`. To make an old-schema database from scratch (as at `eaad502a`, with two fake rows), run `node scripts/fixtures/build-old-db.mjs /tmp/old.db`; never commit a `.db` file. (OLD_DB is optional; the script copies it, never edits it, and checks the migration, the 401 guard, list/add/edit/archive, student import/link, campus-scoped 403s, and the 405 on DELETE).
 
 ---
 

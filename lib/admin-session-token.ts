@@ -15,6 +15,7 @@ import {
   getAuthSessionSecret,
   hasValidSignature,
 } from '@/lib/admin-session-sign'
+import { campusScopeTokensFor } from '@/lib/admin-campus-scope-config'
 
 export const ADMIN_COOKIE_NAME = 'mc_admin_session'
 export const ADMIN_TOKEN_HEADER = 'x-metacampus-admin-token'
@@ -25,6 +26,11 @@ export interface AdminSessionPayload {
   name?: string
   role: 'super_admin' | 'university_admin'
   isSuperAdmin: boolean
+  /**
+   * Campus tokens (numeric ids or codes) this university admin may access.
+   * null means every campus (super admin). An empty array means no campus.
+   */
+  campusScopes: string[] | null
   provider: 'google'
   iat: number
   exp: number
@@ -163,6 +169,7 @@ export async function verifyAdminTokenString(token: string): Promise<AdminSessio
       name: typeof data.name === 'string' ? data.name : data.email,
       role: data.isSuperAdmin ? 'super_admin' : 'university_admin',
       isSuperAdmin: Boolean(data.isSuperAdmin),
+      campusScopes: campusScopeTokensFor(data.email.trim().toLowerCase(), Boolean(data.isSuperAdmin)),
       provider: 'google',
       iat: typeof data.iat === 'number' ? data.iat : nowSec,
       exp: data.exp,
@@ -181,6 +188,7 @@ export async function verifyAdminTokenString(token: string): Promise<AdminSessio
 
     session.isSuperAdmin = allowCheck.isSuperAdmin
     session.role = allowCheck.isSuperAdmin ? 'super_admin' : 'university_admin'
+    session.campusScopes = campusScopeTokensFor(session.email, session.isSuperAdmin)
 
     return { ok: true, session }
   } catch {

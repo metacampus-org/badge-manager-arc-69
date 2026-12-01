@@ -63,20 +63,28 @@ try {
   ok(store.listCampuses().length === 2, 'listCampuses returns both active campuses')
   ok(store.listCourses(dept.id).length === 2, 'listCourses returns both active courses')
 
-  // Archive course: hidden by default, get still works, unique code held
+  // Archive course: hidden by default, get still works, archived code can be reused
   const archived = store.archiveCourse(c201.id)
   ok(typeof archived.archivedAt === 'string' && archived.archivedAt.length > 0, 'archiveCourse sets archivedAt')
   ok(store.listCourses(dept.id).every((c) => c.id !== c201.id), 'listCourses hides archived by default')
   ok(store.listCourses(dept.id, { includeArchived: true }).some((c) => c.id === c201.id && c.archivedAt), 'includeArchived lists archived course')
   ok(store.getCourse(c201.id).archivedAt !== null, 'getCourse returns archived course')
+  let reused: ReturnType<typeof store.createCourse> | null = null
   try {
-    store.createCourse({ departmentId: dept.id, name: 'Dup', code: 'CS201' })
-    ok(false, 'creating a course with an archived code should throw')
+    reused = store.createCourse({ departmentId: dept.id, name: 'Dup', code: 'CS201' })
+    ok(reused.code === 'CS201' && reused.archivedAt == null, 'archived course code can be reused on a new active course')
   } catch (e) {
-    ok(e instanceof AcademicError && e.status === 409, 'archived course code still unique → 409')
+    ok(false, 'creating a course with an archived code should succeed')
   }
+  try {
+    store.unarchiveCourse(c201.id)
+    ok(false, 'unarchive of a course whose code is now used should throw')
+  } catch (e) {
+    ok(e instanceof AcademicError && e.status === 409, 'unarchive conflicts with the new active code → 409')
+  }
+  if (reused) store.archiveCourse(reused.id)
   const restored = store.unarchiveCourse(c201.id)
-  ok(restored.archivedAt == null && store.listCourses(dept.id).length === 2, 'unarchiveCourse restores it to the default list')
+  ok(restored.archivedAt == null && store.listCourses(dept.id).some((c) => c.id === c201.id), 'unarchiveCourse restores it after the reuse is archived')
   ok(store.archiveCourse(c201.id).archivedAt != null && store.archiveCourse(c201.id).archivedAt != null, 'archiveCourse is idempotent')
   store.unarchiveCourse(c201.id)
 
@@ -130,6 +138,25 @@ try {
   }
   store.unarchiveDepartment(math.id)
 
+  // PATCH on archived records is 409 until unarchived
+  store.archiveCourse(c101.id)
+  try {
+    store.updateCourse(c101.id, { name: 'Renamed' })
+    ok(false, 'updateCourse on an archived course should throw')
+  } catch (e) {
+    ok(e instanceof AcademicError && e.status === 409, 'PATCH archived course → 409')
+  }
+  store.unarchiveCourse(c101.id)
+  ok(store.updateCourse(c101.id, { name: 'Intro to Programming' }).name === 'Intro to Programming', 'PATCH after unarchive succeeds')
+  store.archiveCampus(other.id)
+  try {
+    store.updateCampus(other.id, { location: 'Elsewhere' })
+    ok(false, 'updateCampus on an archived campus should throw')
+  } catch (e) {
+    ok(e instanceof AcademicError && e.status === 409, 'PATCH archived campus → 409')
+  }
+  store.unarchiveCampus(other.id)
+
   db.close()
 
   // ---------------------------------------------------------------------------
@@ -170,7 +197,7 @@ try {
   v1.pragma('user_version = 1')
   ensureAcademicSchema(v1)
   const v1Version = Number(v1.pragma('user_version', { simple: true }))
-  ok(v1Version === 2, 'v1 database migrates to user_version 2', String(v1Version))
+  ok(v1Version === ACADEMIC_SCHEMA_VERSION, 'v1 database migrates to current schema version', String(v1Version))
   const v1Cols = (v1.prepare('PRAGMA table_info(campuses)').all() as Array<{ name: string }>).map((c) => c.name)
   ok(v1Cols.includes('archivedAt'), 'migration adds archivedAt to existing campuses table')
   const legacy = v1.prepare('SELECT * FROM campuses WHERE id = 1').get() as { name: string; archivedAt: string | null }
@@ -178,7 +205,7 @@ try {
   v1.close()
   const v1Again = new Database(v1Path)
   ensureAcademicSchema(v1Again)
-  ok(Number(v1Again.pragma('user_version', { simple: true })) === 2, 'ensureAcademicSchema is idempotent on a v2 database')
+  ok(Number(v1Again.pragma('user_version', { simple: true })) === ACADEMIC_SCHEMA_VERSION, 'ensureAcademicSchema is idempotent on a migrated database')
   v1Again.close()
 
   // ---------------------------------------------------------------------------
@@ -212,6 +239,10 @@ try {
   ok(!isBlockedInReadOnly('/api/storage/save', 'GET'), 'GET routes are never blocked')
   ok(!isBlockedInReadOnly('/api/auth/challenge', 'POST'), 'POST /api/auth/challenge stays open')
   ok(!isBlockedInReadOnly('/api/university-signup', 'POST'), 'POST /api/university-signup stays open')
+  ok(!isBlockedInReadOnly('/api/students', 'POST'), 'POST /api/students is not blocked in read-only')
+  ok(!isBlockedInReadOnly('/api/students/import', 'POST'), 'POST /api/students/import is not blocked in read-only')
+  ok(!isBlockedInReadOnly('/api/students/1/link', 'POST'), 'POST /api/students/1/link is not blocked in read-only')
+  ok(!isBlockedInReadOnly('/api/treasury/seeds', 'POST'), 'POST /api/treasury/seeds is not blocked in read-only')
 } finally {
   rmSync(work, { recursive: true, force: true })
 }

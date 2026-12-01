@@ -3,10 +3,11 @@
  * where the disk is read-only). Off unless DEMO_READ_ONLY=true.
  *
  * When on, middleware answers every write to /api/* with 503 and `readOnly: true`,
- * except the sign-in, verify, and academic-catalog routes below. Campus,
- * department and course writes stay open so the demo can use a writable catalog
- * (local SQLite, or later Neon via DATABASE_URL). On-chain and badge-mint
- * paths stay blocked. Edge-safe: no Node imports, so middleware can use it.
+ * except the sign-in, verify, academic-catalog, student, and treasury-queue
+ * routes below. Campus, department, course, student and treasury-queue writes
+ * stay open so the demo can use a writable catalog (local SQLite, or later
+ * Neon via DATABASE_URL). On-chain and badge-mint paths stay blocked.
+ * Edge-safe: no Node imports, so middleware can use it.
  */
 
 export const DEMO_READ_ONLY_MESSAGE =
@@ -29,6 +30,8 @@ const ALLOWED_WRITE_PREFIXES = [
   '/api/admin/campuses',
   '/api/admin/departments',
   '/api/admin/courses',
+  '/api/students',
+  '/api/treasury',
 ];
 
 // Exact paths allowed to write in read-only mode. The university sign-up

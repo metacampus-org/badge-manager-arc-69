@@ -7,6 +7,7 @@ import type Database from 'better-sqlite3'
  *   0 = original schema (transcripts, university_signups only)
  *   1 = adds campuses, departments, courses
  *   2 = adds archivedAt on campuses, departments and courses
+ *   3 = unique name/code indexes ignore archived rows; students + treasury_seeds
  * Every statement is CREATE ... IF NOT EXISTS or ADD COLUMN if missing, so
  * running this on any database (new, old or already migrated) is safe and
  * never touches existing rows.
@@ -14,15 +15,19 @@ import type Database from 'better-sqlite3'
  * No delete: the store and API offer list, add, edit, archive and unarchive.
  * DELETE on the HTTP API returns 405. Courses are never deleted. Campuses and
  * departments are archived too, because departments and courses reference them.
- * Foreign keys still use ON DELETE RESTRICT, with PRAGMA foreign_keys = ON.
+ * Students are archived, never deleted. Foreign keys still use ON DELETE
+ * RESTRICT, with PRAGMA foreign_keys = ON.
  *
  * Archiving a campus also archives its unarchived departments and their
  * unarchived courses (one transaction). Archiving a department archives its
  * unarchived courses. Unarchive does not cascade: restore the parent first,
- * then the children. Unique name/code indexes still apply to archived rows.
+ * then the children. Unique name/code indexes apply only to active rows
+ * (WHERE archivedAt IS NULL), so an archived name or code can be reused.
+ * PATCH on an archived campus, department or course returns 409 until it is
+ * unarchived.
  */
 
-export const ACADEMIC_SCHEMA_VERSION = 2
+export const ACADEMIC_SCHEMA_VERSION = 3
 
 const ACADEMIC_SCHEMA_SQL = `
   CREATE TABLE IF NOT EXISTS campuses (
@@ -34,9 +39,6 @@ const ACADEMIC_SCHEMA_SQL = `
     updatedAt TEXT NOT NULL,
     archivedAt TEXT
   );
-  CREATE UNIQUE INDEX IF NOT EXISTS ux_campuses_code ON campuses(code COLLATE NOCASE);
-  CREATE UNIQUE INDEX IF NOT EXISTS ux_campuses_name ON campuses(name COLLATE NOCASE);
-
   CREATE TABLE IF NOT EXISTS departments (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     campusId INTEGER NOT NULL REFERENCES campuses(id) ON DELETE RESTRICT,
@@ -47,9 +49,6 @@ const ACADEMIC_SCHEMA_SQL = `
     archivedAt TEXT
   );
   CREATE INDEX IF NOT EXISTS idx_departments_campus ON departments(campusId);
-  CREATE UNIQUE INDEX IF NOT EXISTS ux_departments_campus_code ON departments(campusId, code COLLATE NOCASE);
-  CREATE UNIQUE INDEX IF NOT EXISTS ux_departments_campus_name ON departments(campusId, name COLLATE NOCASE);
-
   CREATE TABLE IF NOT EXISTS courses (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     departmentId INTEGER NOT NULL REFERENCES departments(id) ON DELETE RESTRICT,
@@ -62,7 +61,6 @@ const ACADEMIC_SCHEMA_SQL = `
     archivedAt TEXT
   );
   CREATE INDEX IF NOT EXISTS idx_courses_department ON courses(departmentId);
-  CREATE UNIQUE INDEX IF NOT EXISTS ux_courses_department_code ON courses(departmentId, code COLLATE NOCASE);
 `
 
 function tableHasColumn(db: Database.Database, table: string, column: string): boolean {
@@ -86,6 +84,59 @@ export function ensureAcademicSchema(db: Database.Database): void {
       CREATE INDEX IF NOT EXISTS idx_campuses_archived ON campuses(archivedAt);
       CREATE INDEX IF NOT EXISTS idx_departments_archived ON departments(archivedAt);
       CREATE INDEX IF NOT EXISTS idx_courses_archived ON courses(archivedAt);
+    `)
+    // v3: drop the all-row unique indexes (from v1/v2) and keep only active-row ones.
+    db.exec(`
+      DROP INDEX IF EXISTS ux_campuses_code;
+      DROP INDEX IF EXISTS ux_campuses_name;
+      DROP INDEX IF EXISTS ux_departments_campus_code;
+      DROP INDEX IF EXISTS ux_departments_campus_name;
+      DROP INDEX IF EXISTS ux_courses_department_code;
+      CREATE UNIQUE INDEX IF NOT EXISTS ux_campuses_code_active ON campuses(code COLLATE NOCASE) WHERE archivedAt IS NULL;
+      CREATE UNIQUE INDEX IF NOT EXISTS ux_campuses_name_active ON campuses(name COLLATE NOCASE) WHERE archivedAt IS NULL;
+      CREATE UNIQUE INDEX IF NOT EXISTS ux_departments_campus_code_active ON departments(campusId, code COLLATE NOCASE) WHERE archivedAt IS NULL;
+      CREATE UNIQUE INDEX IF NOT EXISTS ux_departments_campus_name_active ON departments(campusId, name COLLATE NOCASE) WHERE archivedAt IS NULL;
+      CREATE UNIQUE INDEX IF NOT EXISTS ux_courses_department_code_active ON courses(departmentId, code COLLATE NOCASE) WHERE archivedAt IS NULL;
+    `)
+    db.exec(`
+      CREATE TABLE IF NOT EXISTS students (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        campusId INTEGER NOT NULL REFERENCES campuses(id) ON DELETE RESTRICT,
+        studentId TEXT NOT NULL,
+        name TEXT,
+        studentHash TEXT,
+        walletAddress TEXT,
+        linkedAt TEXT,
+        source TEXT NOT NULL,
+        createdAt TEXT NOT NULL,
+        updatedAt TEXT NOT NULL,
+        archivedAt TEXT
+      );
+      CREATE UNIQUE INDEX IF NOT EXISTS ux_students_campus_studentId
+        ON students(campusId, studentId COLLATE NOCASE);
+      CREATE UNIQUE INDEX IF NOT EXISTS ux_students_campus_hash_active
+        ON students(campusId, studentHash) WHERE studentHash IS NOT NULL AND archivedAt IS NULL;
+      CREATE UNIQUE INDEX IF NOT EXISTS ux_students_campus_wallet_active
+        ON students(campusId, walletAddress) WHERE walletAddress IS NOT NULL AND archivedAt IS NULL;
+      CREATE INDEX IF NOT EXISTS idx_students_campus ON students(campusId);
+      CREATE INDEX IF NOT EXISTS idx_students_wallet ON students(walletAddress);
+      CREATE INDEX IF NOT EXISTS idx_students_archived ON students(archivedAt);
+
+      CREATE TABLE IF NOT EXISTS treasury_seeds (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        campusId INTEGER NOT NULL REFERENCES campuses(id) ON DELETE RESTRICT,
+        studentRowId INTEGER NOT NULL REFERENCES students(id) ON DELETE RESTRICT,
+        studentHash TEXT NOT NULL,
+        walletAddress TEXT NOT NULL,
+        amountMicroAlgos INTEGER NOT NULL,
+        note TEXT NOT NULL,
+        queuedAt TEXT NOT NULL,
+        queuedBy TEXT,
+        paymentJson TEXT NOT NULL
+      );
+      CREATE UNIQUE INDEX IF NOT EXISTS ux_treasury_seeds_campus_hash
+        ON treasury_seeds(campusId, studentHash);
+      CREATE INDEX IF NOT EXISTS idx_treasury_seeds_campus ON treasury_seeds(campusId);
     `)
     if (current < ACADEMIC_SCHEMA_VERSION) {
       db.pragma(`user_version = ${ACADEMIC_SCHEMA_VERSION}`)
@@ -285,6 +336,9 @@ export class AcademicStructureRepo {
     const body = asObject(input)
     rejectUnknown(body, ['name', 'code', 'location'])
     const existing = this.getCampus(id)
+    if (existing.archivedAt) {
+      throw new AcademicError(409, 'Cannot edit an archived campus; unarchive it first')
+    }
     const name = reqString(body, 'name', 120, true) ?? existing.name
     const code = reqCode(body, true) ?? existing.code
     const loc = optString(body, 'location', 120)
@@ -325,7 +379,11 @@ export class AcademicStructureRepo {
   unarchiveCampus(id: number): Campus {
     const existing = this.getCampus(id)
     if (!existing.archivedAt) return existing
-    this.db.prepare('UPDATE campuses SET archivedAt = NULL, updatedAt = ? WHERE id = ?').run(now(), id)
+    try {
+      this.db.prepare('UPDATE campuses SET archivedAt = NULL, updatedAt = ? WHERE id = ?').run(now(), id)
+    } catch (e) {
+      translateConstraint(e, 'A campus')
+    }
     return this.getCampus(id)
   }
 
@@ -379,6 +437,9 @@ export class AcademicStructureRepo {
     const body = asObject(input)
     rejectUnknown(body, ['campusId', 'name', 'code'])
     const existing = this.getDepartment(id)
+    if (existing.archivedAt) {
+      throw new AcademicError(409, 'Cannot edit an archived department; unarchive it first')
+    }
     const campusId = body.campusId === undefined ? existing.campusId : parseId(body.campusId, 'campusId')
     if (campusId !== existing.campusId) {
       const campus = this.getCampus(campusId)
@@ -422,7 +483,11 @@ export class AcademicStructureRepo {
     if (campus.archivedAt) {
       throw new AcademicError(409, 'Cannot unarchive a department while its campus is archived')
     }
-    this.db.prepare('UPDATE departments SET archivedAt = NULL, updatedAt = ? WHERE id = ?').run(now(), id)
+    try {
+      this.db.prepare('UPDATE departments SET archivedAt = NULL, updatedAt = ? WHERE id = ?').run(now(), id)
+    } catch (e) {
+      translateConstraint(e, 'A department on this campus')
+    }
     return this.getDepartment(id)
   }
 
@@ -480,6 +545,9 @@ export class AcademicStructureRepo {
     const body = asObject(input)
     rejectUnknown(body, ['departmentId', 'name', 'code', 'credits', 'description'])
     const existing = this.getCourse(id)
+    if (existing.archivedAt) {
+      throw new AcademicError(409, 'Cannot edit an archived course; unarchive it first')
+    }
     const departmentId =
       body.departmentId === undefined ? existing.departmentId : parseId(body.departmentId, 'departmentId')
     if (departmentId !== existing.departmentId) {
@@ -522,7 +590,11 @@ export class AcademicStructureRepo {
     if (department.archivedAt) {
       throw new AcademicError(409, 'Cannot unarchive a course while its department is archived')
     }
-    this.db.prepare('UPDATE courses SET archivedAt = NULL, updatedAt = ? WHERE id = ?').run(now(), id)
+    try {
+      this.db.prepare('UPDATE courses SET archivedAt = NULL, updatedAt = ? WHERE id = ?').run(now(), id)
+    } catch (e) {
+      translateConstraint(e, 'A course in this department')
+    }
     return this.getCourse(id)
   }
 }

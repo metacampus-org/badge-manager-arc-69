@@ -31,6 +31,9 @@ const open = [
   ['POST', '/api/admin/departments'],
   ['POST', '/api/admin/courses'],
   ['POST', '/api/admin/courses/1/archive'],
+  ['POST', '/api/students'],
+  ['POST', '/api/students/import'],
+  ['POST', '/api/treasury/seeds'],
   // Google admin sign-in lives outside /api, so it needs no exemption.
   // GET /auth/logout is the confirm page; POST /auth/logout is the real sign-out.
   ['GET', '/auth/unauthorized'],

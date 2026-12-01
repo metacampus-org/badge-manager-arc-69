@@ -290,11 +290,18 @@ export default function AcademicStructurePage() {
             />
             Show archived
           </label>
-          <Link href="/university-admin/transcript">
+          <div className="flex gap-2">
+          <Link href="/university-admin/students">
             <Button size="lg" variant="outline">
-              <Users className="mr-2 h-5 w-5" /> Manage Students
+              <Users className="mr-2 h-5 w-5" /> Student records
             </Button>
           </Link>
+          <Link href="/university-admin/treasury">
+            <Button size="lg" variant="outline">
+              Campus Treasury
+            </Button>
+          </Link>
+          </div>
           </div>
         </div>
 

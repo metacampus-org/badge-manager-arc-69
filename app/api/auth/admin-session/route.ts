@@ -24,6 +24,7 @@ export async function GET(request: NextRequest) {
     name: result.session.name || result.session.email,
     role: result.session.role,
     isSuperAdmin: result.session.isSuperAdmin,
+    campusScopes: result.session.campusScopes,
     provider: result.session.provider,
   })
 }
