@@ -5,6 +5,9 @@ import { createPostgresStudentStore } from './postgres-student-store'
 import { createSqliteStudentStore } from './sqlite-student-store'
 import type { CatalogStore } from './types'
 import type { StudentStore } from './student-types'
+import type { BadgeIssuanceRepo } from '../badge-issuance'
+import { AcademicError } from '../academic-structure'
+import { POSTGRES_CATALOG_NOT_IMPLEMENTED } from './postgres-catalog-store'
 
 export type { CatalogStore, CatalogListOptions, Campus, Department, AcademicCourse } from './types'
 export { createPostgresCatalogStore, POSTGRES_CATALOG_NOT_IMPLEMENTED } from './postgres-catalog-store'
@@ -77,4 +80,21 @@ export function getStudentStore(dbPath?: string): StudentStore {
 
 export function resetStudentStoreForTests(): void {
   studentStore = null
+}
+
+// Badge issuances (approved badge requests → unsigned ARC-69 mint + delivery)
+export { BadgeIssuanceRepo } from '../badge-issuance'
+let badgeIssuanceStore: BadgeIssuanceRepo | null = null
+
+export function getBadgeIssuanceStore(): BadgeIssuanceRepo {
+  const url = process.env.DATABASE_URL
+  if (typeof url === 'string' && url.trim()) {
+    throw new AcademicError(501, POSTGRES_CATALOG_NOT_IMPLEMENTED)
+  }
+  if (!badgeIssuanceStore) badgeIssuanceStore = getSQLiteService().getBadgeIssuanceRepo()
+  return badgeIssuanceStore
+}
+
+export function resetBadgeIssuanceStoreForTests(): void {
+  badgeIssuanceStore = null
 }

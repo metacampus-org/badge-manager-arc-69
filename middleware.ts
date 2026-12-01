@@ -42,7 +42,9 @@ function isPrivilegedAdminApiPath(pathname: string, method: string): boolean {
     pathname === '/api/students' ||
     pathname.startsWith('/api/students/') ||
     pathname === '/api/treasury' ||
-    pathname.startsWith('/api/treasury/')
+    pathname.startsWith('/api/treasury/') ||
+    pathname === '/api/badge-requests' ||
+    pathname.startsWith('/api/badge-requests/')
   ) {
     return true
   }

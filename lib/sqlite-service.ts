@@ -6,6 +6,7 @@ import fs from 'fs';
 import { isValidEduEmail, EDU_EMAIL_ERROR } from './edu-email';
 import { ensureAcademicSchema, AcademicStructureRepo } from './academic-structure';
 import { StudentRecordsRepo } from './student-records';
+import { BadgeIssuanceRepo } from './badge-issuance';
 
 // Type definitions
 export interface Course {
@@ -207,6 +208,10 @@ export class SQLiteService {
 
   getStudentRepo(): StudentRecordsRepo {
     return new StudentRecordsRepo(this.db);
+  }
+
+  getBadgeIssuanceRepo(): BadgeIssuanceRepo {
+    return new BadgeIssuanceRepo(this.db);
   }
 
   /**

@@ -8,6 +8,7 @@ import type Database from 'better-sqlite3'
  *   1 = adds campuses, departments, courses
  *   2 = adds archivedAt on campuses, departments and courses
  *   3 = unique name/code indexes ignore archived rows; students + treasury_seeds
+ *   4 = badge_issuances (approved badge requests: unsigned ARC-69 mint + delivery)
  * Every statement is CREATE ... IF NOT EXISTS or ADD COLUMN if missing, so
  * running this on any database (new, old or already migrated) is safe and
  * never touches existing rows.
@@ -27,7 +28,7 @@ import type Database from 'better-sqlite3'
  * unarchived.
  */
 
-export const ACADEMIC_SCHEMA_VERSION = 3
+export const ACADEMIC_SCHEMA_VERSION = 4
 
 const ACADEMIC_SCHEMA_SQL = `
   CREATE TABLE IF NOT EXISTS campuses (
@@ -137,6 +138,33 @@ export function ensureAcademicSchema(db: Database.Database): void {
       CREATE UNIQUE INDEX IF NOT EXISTS ux_treasury_seeds_campus_hash
         ON treasury_seeds(campusId, studentHash);
       CREATE INDEX IF NOT EXISTS idx_treasury_seeds_campus ON treasury_seeds(campusId);
+
+      CREATE TABLE IF NOT EXISTS badge_issuances (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        campusId INTEGER NOT NULL REFERENCES campuses(id) ON DELETE RESTRICT,
+        requestHash TEXT NOT NULL,
+        studentRowId INTEGER NOT NULL REFERENCES students(id) ON DELETE RESTRICT,
+        courseId INTEGER NOT NULL REFERENCES courses(id) ON DELETE RESTRICT,
+        walletAddress TEXT NOT NULL,
+        issuerAddress TEXT NOT NULL,
+        term TEXT NOT NULL,
+        hashVerified INTEGER NOT NULL DEFAULT 0,
+        status TEXT NOT NULL CHECK (status IN ('mint_queued', 'delivery_queued')),
+        noteJson TEXT NOT NULL,
+        mintJson TEXT NOT NULL,
+        asaId INTEGER,
+        deliveryJson TEXT,
+        network TEXT NOT NULL,
+        approvedAt TEXT NOT NULL,
+        approvedBy TEXT,
+        mintRecordedAt TEXT,
+        mintRecordedBy TEXT
+      );
+      CREATE UNIQUE INDEX IF NOT EXISTS ux_badge_issuances_campus_request
+        ON badge_issuances(campusId, requestHash);
+      CREATE UNIQUE INDEX IF NOT EXISTS ux_badge_issuances_asa
+        ON badge_issuances(asaId) WHERE asaId IS NOT NULL;
+      CREATE INDEX IF NOT EXISTS idx_badge_issuances_campus ON badge_issuances(campusId);
     `)
     if (current < ACADEMIC_SCHEMA_VERSION) {
       db.pragma(`user_version = ${ACADEMIC_SCHEMA_VERSION}`)

@@ -54,7 +54,7 @@ const dbPath = join(work, 'metacampus.db')
 try {
   const db = new Database(dbPath)
   ensureAcademicSchema(db)
-  ok(Number(db.pragma('user_version', { simple: true })) === ACADEMIC_SCHEMA_VERSION, 'student tables live on schema v3')
+  ok(Number(db.pragma('user_version', { simple: true })) === ACADEMIC_SCHEMA_VERSION, 'student tables live on the current schema')
   const tables = (db.prepare("SELECT name FROM sqlite_master WHERE type='table'").all() as Array<{ name: string }>).map((r) => r.name)
   ok(tables.includes('students') && tables.includes('treasury_seeds'), 'students and treasury_seeds tables exist')
   ok(!('deleteStudent' in new StudentRecordsRepo(db)), 'student store has no delete method')

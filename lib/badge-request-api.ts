@@ -1,0 +1,190 @@
+/**
+ * Badge-request queue and approval for the Badge Manager (web and iOS).
+ *
+ * Requests come from the badge app on chain (create_badge_request, read via
+ * algod + indexer). Approving one stores an off-chain issuance and returns the
+ * unsigned ARC-69 mint; recording the signed mint's ASA id returns the unsigned
+ * delivery group. Nothing is signed or sent here. Deps are injected so the
+ * logic can be tested without a network.
+ */
+import { AcademicError, parseId } from './academic-structure'
+import type { ChainBadgeRequest, ChainQueueResult } from './badge-chain-queue'
+import {
+  type BadgeIssuanceRecord,
+  type BadgeIssuanceRepo,
+  type CourseObject,
+  badgeRequestId,
+  buildArc69Note,
+  buildUnsignedMint,
+  validateRequestHash,
+  validateSlo,
+  validateTerm,
+} from './badge-issuance'
+import type { CatalogStore } from './storage/types'
+import type { StudentRecord, StudentStore } from './storage/student-types'
+
+export interface BadgeRequestDeps {
+  catalog: CatalogStore
+  students: StudentStore
+  issuances: BadgeIssuanceRepo
+  readChain: () => Promise<ChainQueueResult>
+  issuerForCampus: (campus: { id: number; code: string }) => string | null
+  studentIdVerify: boolean
+  network: string
+}
+
+export interface BadgeRequestView {
+  requestHash: string
+  sender: string | null
+  requestedAt: number | null
+  txId: string | null
+  student: Pick<StudentRecord, 'id' | 'studentId' | 'studentHash'> | null
+  issuance: Pick<BadgeIssuanceRecord, 'id' | 'status' | 'asaId' | 'courseId' | 'term' | 'approvedAt'> | null
+}
+
+function studentView(s: StudentRecord | null): BadgeRequestView['student'] {
+  return s ? { id: s.id, studentId: s.studentId, studentHash: s.studentHash } : null
+}
+
+function issuanceView(i: BadgeIssuanceRecord | null): BadgeRequestView['issuance'] {
+  return i ? { id: i.id, status: i.status, asaId: i.asaId, courseId: i.courseId, term: i.term, approvedAt: i.approvedAt } : null
+}
+
+export async function listBadgeRequests(deps: BadgeRequestDeps, campusId: number) {
+  deps.catalog.getCampus(campusId)
+  const chain = await deps.readChain()
+  const issued = deps.issuances.list(campusId)
+  const byHash = new Map(issued.map((i) => [i.requestHash, i]))
+  let hidden = 0
+  const requests: BadgeRequestView[] = []
+  for (const r of chain.requests) {
+    const hash = typeof r.hash === 'string' ? r.hash.toLowerCase() : ''
+    const linked = r.sender ? deps.students.findActiveStudentByWallet(r.sender, campusId) : null
+    if (deps.studentIdVerify && !linked) {
+      hidden++
+      continue
+    }
+    requests.push({
+      requestHash: hash,
+      sender: r.sender ?? null,
+      requestedAt: r.requestedAt ?? null,
+      txId: r.txId ?? null,
+      student: studentView(linked),
+      issuance: issuanceView(byHash.get(hash) ?? null),
+    })
+  }
+  return {
+    appId: chain.appId,
+    notices: chain.notices,
+    studentIdVerify: deps.studentIdVerify,
+    hiddenUnlinked: hidden,
+    requests,
+    issuances: issued,
+  }
+}
+
+function parseCourseObject(raw: unknown): Omit<CourseObject, 'student_hash'> | null {
+  if (raw === undefined || raw === null) return null
+  if (typeof raw !== 'object' || Array.isArray(raw)) throw new AcademicError(400, 'courseObject must be an object')
+  const o = raw as Record<string, unknown>
+  const keys = ['slo', 'curriculum_id', 'institution_id', 'course', 'term'] as const
+  for (const k of keys) {
+    if (typeof o[k] !== 'string') throw new AcademicError(400, `courseObject.${k} must be a string`)
+  }
+  return {
+    slo: o.slo as string,
+    curriculum_id: o.curriculum_id as string,
+    institution_id: o.institution_id as string,
+    course: o.course as string,
+    term: o.term as string,
+  }
+}
+
+/**
+ * Approve one on-chain request. Body: { campusId, requestHash, courseId, term, slo?, courseObject? }.
+ * The requester (the request's on-chain sender) must be linked to an active student on this campus.
+ * If courseObject (mC Wallet's CourseObject without student_hash) is given, the request hash must
+ * match it with the linked student's hash, or the approve is refused.
+ */
+export async function approveBadgeRequest(deps: BadgeRequestDeps, body: unknown, approvedBy: string | null) {
+  if (!body || typeof body !== 'object' || Array.isArray(body)) {
+    throw new AcademicError(400, 'Request body must be a JSON object')
+  }
+  const o = body as Record<string, unknown>
+  const allowed = new Set(['campusId', 'requestHash', 'courseId', 'term', 'slo', 'courseObject'])
+  const unknown = Object.keys(o).filter((k) => !allowed.has(k))
+  if (unknown.length) throw new AcademicError(400, `Unknown field(s): ${unknown.join(', ')}`)
+
+  const campusId = parseId(o.campusId, 'campusId')
+  const requestHash = validateRequestHash(o.requestHash)
+  const courseId = parseId(o.courseId, 'courseId')
+  const term = validateTerm(o.term)
+  const slo = validateSlo(o.slo)
+  const courseObject = parseCourseObject(o.courseObject)
+
+  const campus = deps.catalog.getCampus(campusId)
+  if (campus.archivedAt) throw new AcademicError(409, 'Cannot approve badges on an archived campus')
+  const course = deps.catalog.getCourse(courseId)
+  if (course.campusId !== undefined && course.campusId !== campusId) {
+    throw new AcademicError(409, 'That course does not belong to this campus')
+  }
+  if (deps.issuances.findByRequest(campusId, requestHash)) {
+    throw new AcademicError(409, 'This badge request is already approved on this campus')
+  }
+
+  const chain = await deps.readChain()
+  const onChain: ChainBadgeRequest | undefined = chain.requests.find(
+    (r) => typeof r.hash === 'string' && r.hash.toLowerCase() === requestHash
+  )
+  if (!onChain) {
+    throw new AcademicError(404, 'No badge request with that hash on the badge app', { notices: chain.notices })
+  }
+  if (!onChain.sender) {
+    throw new AcademicError(409, 'The requester wallet is not known yet (indexer). Try again shortly.')
+  }
+  const student = deps.students.findActiveStudentByWallet(onChain.sender, campusId)
+  if (!student || !student.studentHash) {
+    throw new AcademicError(409, 'The requester wallet is not linked to an active student on this campus')
+  }
+
+  let hashVerified = false
+  if (courseObject) {
+    const expected = badgeRequestId({ ...courseObject, student_hash: student.studentHash })
+    if (expected !== requestHash) {
+      throw new AcademicError(409, 'The request hash does not match this course object and the student hash')
+    }
+    hashVerified = true
+  }
+
+  const issuer = deps.issuerForCampus(campus)
+  if (!issuer) {
+    throw new AcademicError(
+      409,
+      'Issuer (Treasury) address is not configured. Set CAMPUS_TREASURY_ADDRESSES or NEXT_PUBLIC_CAMPUS_TREASURY_ADDRESS.'
+    )
+  }
+
+  const { note, json } = buildArc69Note({
+    institutionId: campus.code.toLowerCase(),
+    courseCode: course.code,
+    courseName: course.name,
+    term,
+    requestHash,
+    slo,
+  })
+  const mint = buildUnsignedMint({ issuer, courseCode: course.code, noteJson: json, network: deps.network })
+  return deps.issuances.approve({
+    campusId,
+    requestHash,
+    studentRowId: student.id,
+    courseId,
+    walletAddress: student.walletAddress as string,
+    issuerAddress: issuer,
+    term,
+    hashVerified,
+    note,
+    mint,
+    network: deps.network,
+    approvedBy,
+  })
+}

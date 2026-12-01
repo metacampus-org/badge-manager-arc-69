@@ -5,7 +5,7 @@
  * Starts `next start` itself (run `npm run build` first) against a COPY of an
  * old-schema SQLite database, then checks:
  *   - migration: the copy gains campuses/departments/courses/students and
- *     archivedAt (user_version 3); existing transcripts / university_signups survive
+ *     archivedAt, badge_issuances (user_version 4); existing transcripts / university_signups survive
  *   - the 401 guard on /api/admin/* (no session, bad signature, expired token)
  *   - CRUD + archive/unarchive, filters, includeArchived, and DELETE → 405
  *   - student import/create/link, treasury seed queue, campus-scoped 403s
@@ -300,6 +300,12 @@ try {
   ok(link.status === 200 && link.data.walletAddress === String(acct.addr) && link.data.studentHash === hash, "POST /api/students/:id/link stores hash and wallet")
   ok((await call("POST", `/api/students/${st1.data.id}/link`, { body: { studentHash: hash, walletAddress: "not-an-address" } })).status === 400, "invalid Algorand address → 400")
   ok((await call("DELETE", `/api/students/${st1.data.id}`)).status === 405, "DELETE /api/students/:id → 405")
+  // Badge requests (ARC-69 issuance queue): admin-only, no delete
+  ok((await call("GET", "/api/badge-requests?campusId=1", { token: null })).status === 401, "GET /api/badge-requests without session → 401")
+  ok((await call("POST", "/api/badge-requests/approve", { token: null, body: {} })).status === 401, "POST /api/badge-requests/approve without session → 401")
+  ok((await call("DELETE", "/api/badge-requests")).status === 405, "DELETE /api/badge-requests → 405")
+  ok((await call("DELETE", "/api/badge-requests/1")).status === 405, "DELETE /api/badge-requests/:id → 405")
+  ok((await call("POST", "/api/badge-requests/approve", { body: { campusId: 1, requestHash: "bad" } })).status === 400, "approve with a bad hash → 400")
   ok((await call("GET", `/api/students/${st1.data.id}`)).status === 200, "student still there after DELETE attempt")
   const treasury = await call("GET", `/api/treasury?campusId=${north.data.id}`)
   ok(treasury.status === 200 && treasury.data.balances.treasuryConfigured === false && treasury.data.balances.mcToken === "not configured", "treasury page shows not configured when address and ASA id are unset")
@@ -331,8 +337,8 @@ try {
 
 // Migration result on the copy
 const after = snapshot(dbCopy)
-ok(["campuses", "departments", "courses", "students", "treasury_seeds"].every((t) => after.tables.includes(t)), "copy gained catalog, students and treasury_seeds tables")
-ok(after.version === 3, "PRAGMA user_version is 3 after migration", `${after.version}`)
+ok(["campuses", "departments", "courses", "students", "treasury_seeds", "badge_issuances"].every((t) => after.tables.includes(t)), "copy gained catalog, students, treasury_seeds and badge_issuances tables")
+ok(after.version === 4, "PRAGMA user_version is 4 after migration", `${after.version}`)
 ok(JSON.stringify(after.transcripts) === JSON.stringify(before.transcripts) && after.transcripts.length >= 1, `existing transcripts row(s) unchanged (${after.transcripts.length})`)
 ok(JSON.stringify(after.signups) === JSON.stringify(before.signups) && after.signups.length >= 1, `existing university_signups row(s) unchanged (${after.signups.length})`)
 {
@@ -357,7 +363,7 @@ try {
   await stopServer(server)
 }
 const again = snapshot(dbCopy)
-ok(again.version === 3 && JSON.stringify(again.transcripts) === JSON.stringify(before.transcripts) && JSON.stringify(again.signups) === JSON.stringify(before.signups), "old rows still intact after second start")
+ok(again.version === 4 && JSON.stringify(again.transcripts) === JSON.stringify(before.transcripts) && JSON.stringify(again.signups) === JSON.stringify(before.signups), "old rows still intact after second start")
 
 // ---------------------------------------------------------------------------
 // Run 3: catalog writes stay open when DEMO_READ_ONLY=true
@@ -370,6 +376,8 @@ try {
   ok(roStudent.status === 201, "DEMO_READ_ONLY=true still allows POST /api/students", `${roStudent.status}`)
   const roArchive = await call("POST", `/api/admin/campuses/${roCampus.data.id}/archive`)
   ok(roArchive.status === 200 && roArchive.data.archivedAt, "DEMO_READ_ONLY=true still allows archive")
+  const blockedApprove = await call("POST", "/api/badge-requests/approve", { body: {} })
+  ok(blockedApprove.status === 503 && blockedApprove.json.readOnly === true, "DEMO_READ_ONLY=true blocks POST /api/badge-requests/approve → 503")
   const blockedMint = await call("POST", "/api/blockchain/mint-badge", { body: {} })
   ok(blockedMint.status === 503 && blockedMint.json.readOnly === true, "DEMO_READ_ONLY=true still blocks POST /api/blockchain/mint-badge → 503")
   const blockedSave = await call("POST", "/api/storage/save", { body: {} })
