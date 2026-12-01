@@ -109,18 +109,33 @@ export async function withBlankMintTxns<T extends { mints: UnsignedBlankMint[] }
   }
 }
 
-/** Read-only chain check for a recorded blank mC Token (algod + indexer). Never signs or sends. */
-export async function chainAssetReader(asaId: number, issuer: string): Promise<ChainAssetInfo> {
+export const ASA_NOT_FOUND_MESSAGE = 'ASA not found on chain. Nothing was recorded; check the ASA id and network.'
+
+/**
+ * Read-only chain check for a recorded blank mC Token (algod + indexer). Never signs or sends.
+ *
+ * A REACHABLE algod that answers 404 for the asset is definitive: 409 ASA_NOT_FOUND_MESSAGE,
+ * and the caller stores nothing. A 404 for the issuer's holding means the Treasury does not
+ * hold it (holding 0, which the blank-token checks refuse with 409). Only a genuinely
+ * unreachable node (network error, timeout, 5xx or other non-404 failure) throws a plain
+ * Error, which the caller records as not chain-verified. fetchImpl is injectable for tests.
+ */
+export async function chainAssetReader(asaId: number, issuer: string, fetchImpl: typeof fetch = fetch): Promise<ChainAssetInfo> {
   const { algod, indexer } = chainEndpoints()
-  const get = async (ep: typeof algod, path: string) => {
+  const get = async (ep: typeof algod, path: string, on404?: () => unknown) => {
     const headers: Record<string, string> = { Accept: 'application/json' }
     if (ep.token) headers[ep.tokenHeader] = ep.token
-    const res = await fetch(`${ep.base}${path}`, { headers, signal: AbortSignal.timeout(8000), cache: 'no-store' })
+    const res = await fetchImpl(`${ep.base}${path}`, { headers, signal: AbortSignal.timeout(8000), cache: 'no-store' })
+    if (res.status === 404 && on404) return on404()
     if (!res.ok) throw new Error(`HTTP ${res.status}`)
     return res.json()
   }
-  const asset = (await get(algod, `/v2/assets/${asaId}`)) as { params: Record<string, unknown> }
-  const holding = (await get(algod, `/v2/accounts/${issuer}/assets/${asaId}`)) as { 'asset-holding'?: { amount?: number } }
+  const asset = (await get(algod, `/v2/assets/${asaId}`, () => {
+    throw new AcademicError(409, ASA_NOT_FOUND_MESSAGE)
+  })) as { params: Record<string, unknown> }
+  const holding = (await get(algod, `/v2/accounts/${issuer}/assets/${asaId}`, () => ({ 'asset-holding': { amount: 0 } }))) as {
+    'asset-holding'?: { amount?: number }
+  }
   const txs = (await get(indexer, `/v2/assets/${asaId}/transactions?tx-type=acfg&limit=50`)) as {
     transactions?: Array<{ note?: string }>
   }

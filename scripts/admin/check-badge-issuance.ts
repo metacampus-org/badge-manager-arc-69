@@ -37,7 +37,7 @@ import {
 } from '../../lib/blank-mc-tokens'
 import { MAINNET_BLOCKED_MESSAGE, MAINNET_GENESIS_HASH_B64, isMainnetLike, isMainnetParams } from '../../lib/issuance-network'
 import { getConfiguredNetwork } from '../../lib/algorand-network'
-import { withBlankMintTxns, withUnsignedTxns } from '../../lib/badge-request-server'
+import { ASA_NOT_FOUND_MESSAGE, chainAssetReader, withBlankMintTxns, withUnsignedTxns } from '../../lib/badge-request-server'
 import { approveBadgeRequest, listBadgeRequests, type BadgeRequestDeps } from '../../lib/badge-request-api'
 import type { ChainQueueResult } from '../../lib/badge-chain-queue'
 
@@ -484,6 +484,49 @@ async function main() {
   ok(guardOk.status === 'seal_queued' && guardOk.asaId === 700060 && (await pool.findByAsa(700060))?.status === 'reserved', 'control: TestNet params approve the same request and reserve the token')
   const recOk = await recordBlankMcToken(blankDeps({ readAsset: async () => goodChain }), { campusId: north.id, asaId: 700061 }, null)
   ok(recOk.chainVerified === true && recOk.network === 'testnet', 'control: TestNet params record the same ASA chain-verified')
+
+  // --- Real asset reader (injected fetch): reachable 404 is definitive, unreachable is not ---
+  type FakeMode = 'ok' | 'asset404' | 'holding404' | 'network' | 'timeout' | '503'
+  const fakeFetch = (mode: FakeMode): typeof fetch =>
+    (async (input: string | URL | Request) => {
+      const url = String(input)
+      if (mode === 'network') throw new TypeError('fetch failed')
+      if (mode === 'timeout') throw new DOMException('The operation was aborted due to timeout', 'TimeoutError')
+      if (mode === '503') return new Response('unavailable', { status: 503 })
+      const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } })
+      if (/\/v2\/assets\/\d+\/transactions/.test(url)) return json({ transactions: [] })
+      if (/\/v2\/accounts\/[^/]+\/assets\/\d+$/.test(url)) {
+        return mode === 'holding404' ? json({ message: 'account asset info not found' }, 404) : json({ 'asset-holding': { amount: 1 } })
+      }
+      if (/\/v2\/assets\/\d+$/.test(url)) {
+        if (mode === 'asset404') return json({ message: 'asset does not exist' }, 404)
+        return json({ params: { creator: issuer, total: 1, decimals: 0, 'default-frozen': false, manager: issuer, freeze: issuer, clawback: issuer } })
+      }
+      return json({}, 500)
+    }) as typeof fetch
+  const realReaderDeps = (mode: FakeMode) => blankDeps({ readAsset: (asaId, iss) => chainAssetReader(asaId, iss, fakeFetch(mode)) })
+  {
+    const before = await tokenCount()
+    await rejects(() => recordBlankMcToken(realReaderDeps('asset404'), { campusId: north.id, asaId: 700070 }, null), 409, 'record: reachable algod 404 for the ASA → 409')
+    try {
+      await recordBlankMcToken(realReaderDeps('asset404'), { campusId: north.id, asaId: 700070 }, null)
+    } catch (e) {
+      ok(e instanceof AcademicError && e.message === ASA_NOT_FOUND_MESSAGE && /not found on chain/.test(e.message), 'record: 404 message says the ASA was not found on chain')
+    }
+    ok((await tokenCount()) === before && (await pool.findByAsa(700070)) === null, 'record: reachable 404 stores no blank row')
+    await rejects(() => recordBlankMcToken(realReaderDeps('holding404'), { campusId: north.id, asaId: 700071 }, null), 409, 'record: reachable algod 404 for the Treasury holding → 409 (Treasury does not hold it)')
+    ok((await tokenCount()) === before && (await pool.findByAsa(700071)) === null, 'record: holding 404 stores no blank row')
+  }
+  for (const [mode, asaId, label] of [
+    ['network', 700072, 'network error'],
+    ['timeout', 700073, 'timeout'],
+    ['503', 700074, 'algod 5xx'],
+  ] as Array<[FakeMode, number, string]>) {
+    const rec = await recordBlankMcToken(realReaderDeps(mode), { campusId: north.id, asaId }, null)
+    ok(rec.chainVerified === false && !!rec.notice && (await pool.findByAsa(asaId))?.chainVerified === false, `record: unreachable algod (${label}) still records the token as not chain-verified, with a notice`)
+  }
+  const viaReader = await recordBlankMcToken(realReaderDeps('ok'), { campusId: north.id, asaId: 700075 }, null)
+  ok(viaReader.chainVerified === true && !viaReader.notice && viaReader.network === 'testnet', 'record: TestNet success through the real reader is unchanged (chain-verified)')
   // Injected params fetcher: withUnsignedTxns / withBlankMintTxns must 409 and build nothing.
   const queued = await issuances.get(reapproved.id)
   ok(queued.status === 'seal_queued', 're-approved issuance is still seal_queued for the params-fetcher tests')
