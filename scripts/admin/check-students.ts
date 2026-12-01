@@ -129,6 +129,14 @@ try {
     ok(e instanceof AcademicError && e.status === 400, 'studentHash and walletAddress must be provided together')
   }
 
+  for (const h of ['salt0000S10001pepper', 'xxs10001yyyyyyyyyyyy']) {
+    try {
+      students.linkStudent(s1.id, { studentHash: h, walletAddress: acctA.addr.toString() })
+      ok(false, `hash containing Student ID (${h}) should throw`)
+    } catch (e) {
+      ok(e instanceof AcademicError && e.status === 400, `hash containing the Student ID (${h}) → 400`)
+    }
+  }
   try {
     students.linkStudent(s1.id, { studentHash: 'S10001', walletAddress: acctA.addr.toString() })
     ok(false, 'hash equal to Student ID should throw')

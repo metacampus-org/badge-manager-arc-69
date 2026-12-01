@@ -87,8 +87,8 @@ export function validateStudentHash(raw: unknown, studentId?: string): string {
   if (!HASH_RE.test(v)) {
     throw new AcademicError(400, 'studentHash must be 16–128 characters of letters, numbers or base64')
   }
-  if (studentId && v.toLowerCase() === studentId.toLowerCase()) {
-    throw new AcademicError(400, 'studentHash must not be derived from the Student ID')
+  if (studentId && v.toLowerCase().includes(studentId.toLowerCase())) {
+    throw new AcademicError(400, 'studentHash must not contain or be derived from the Student ID')
   }
   return v
 }
