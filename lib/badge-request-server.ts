@@ -5,6 +5,7 @@ import { chainEndpoints, readChainBadgeRequests } from './badge-chain-reader'
 import type { BadgeRequestDeps } from './badge-request-api'
 import { AcademicError } from './academic-structure'
 import { getConfiguredNetwork } from './algorand-network'
+import { assertNotMainnetParams } from './issuance-network'
 import { isStudentIdVerifyEnabled } from './student-id-verify'
 import { treasuryAddressForCampus } from './treasury'
 import { getBadgeIssuanceStore, getBlankMcTokenStore, getCatalogStore, getStudentStore } from './storage'
@@ -43,7 +44,7 @@ export async function suggestedParams(): Promise<algosdk.SuggestedParams> {
   const res = await fetch(`${algod.base}/v2/transactions/params`, { headers, signal: AbortSignal.timeout(8000) })
   if (!res.ok) throw new Error(`algod params HTTP ${res.status}`)
   const p = (await res.json()) as { 'last-round': number; 'min-fee': number; 'genesis-id': string; 'genesis-hash': string }
-  return {
+  const params: algosdk.SuggestedParams = {
     flatFee: true,
     fee: BigInt(p['min-fee']),
     minFee: BigInt(p['min-fee']),
@@ -52,7 +53,11 @@ export async function suggestedParams(): Promise<algosdk.SuggestedParams> {
     genesisID: p['genesis-id'],
     genesisHash: Buffer.from(p['genesis-hash'], 'base64'),
   }
+  assertNotMainnetParams(params)
+  return params
 }
+
+export type ParamsFetcher = () => Promise<algosdk.SuggestedParams>
 
 const NODE_UNAVAILABLE =
   'Node unavailable: unsigned transactions were not built. The stored plan is unchanged; try again.'
@@ -62,10 +67,11 @@ const NODE_UNAVAILABLE =
  * in order [acfg seal, axfer, afrz]. If algod is unreachable, return the record without them and
  * a generic notice; the raw error goes to the server log only. Refuses on MainNet.
  */
-export async function withUnsignedTxns(record: BadgeIssuanceRecord) {
+export async function withUnsignedTxns(record: BadgeIssuanceRecord, fetchParams: ParamsFetcher = suggestedParams) {
   try {
     if (record.status === 'sealed' || record.status === 'released') return record
-    const params = await suggestedParams()
+    const params = await fetchParams()
+    assertNotMainnetParams(params)
     return { ...record, unsignedTxns: encodeUnsigned(sealTxns(record.seal, params)) }
   } catch (error) {
     if (error instanceof AcademicError) throw error
@@ -75,9 +81,10 @@ export async function withUnsignedTxns(record: BadgeIssuanceRecord) {
 }
 
 /** Unsigned blank mC Token mints as base64 txns (each with a random lease so identical mints stay distinct). */
-export async function withBlankMintTxns<T extends { mints: UnsignedBlankMint[] }>(plan: T) {
+export async function withBlankMintTxns<T extends { mints: UnsignedBlankMint[] }>(plan: T, fetchParams: ParamsFetcher = suggestedParams) {
   try {
-    const params = await suggestedParams()
+    const params = await fetchParams()
+    assertNotMainnetParams(params)
     return { ...plan, unsignedTxns: encodeUnsigned(plan.mints.map((m) => blankMintTxn(m, params))) }
   } catch (error) {
     if (error instanceof AcademicError) throw error
@@ -131,7 +138,7 @@ export async function chainSealGroupReader(txId: string): Promise<SealGroupOnCha
 
   const one = await get(`/v2/transactions/${encodeURIComponent(txId)}`, true)
   if (!one || !one.transaction) {
-    return { confirmed: false, txId, transactions: [] }
+    return { confirmed: false, txId, transactions: [], notFound: true }
   }
   const first = one.transaction as Record<string, unknown>
   const groupId = typeof first.group === 'string' && first.group ? first.group : null
@@ -155,6 +162,8 @@ function parseIndexerSealTxn(t: Record<string, unknown>): SealGroupOnChain['tran
   const xfer = (t['asset-transfer-transaction'] ?? {}) as Record<string, unknown>
   const frz = (t['asset-freeze-transaction'] ?? {}) as Record<string, unknown>
   const assetId = Number(cfg['asset-id'] ?? xfer['asset-id'] ?? frz['asset-id'] ?? t['created-asset-index'] ?? 0) || null
+  const cfgParams = (cfg.params && typeof cfg.params === 'object' ? cfg.params : cfg) as Record<string, unknown>
+  const addr = (v: unknown) => (typeof v === 'string' && v ? v : null)
   return {
     type,
     from: String(t.sender ?? ''),
@@ -164,5 +173,9 @@ function parseIndexerSealTxn(t: Record<string, unknown>): SealGroupOnChain['tran
     amount: xfer.amount !== undefined ? BigInt(String(xfer.amount)) : undefined,
     target: typeof frz.address === 'string' ? frz.address : null,
     frozen: typeof frz['new-freeze-status'] === 'boolean' ? (frz['new-freeze-status'] as boolean) : undefined,
+    manager: addr(cfgParams.manager),
+    freeze: addr(cfgParams.freeze),
+    clawback: addr(cfgParams.clawback),
+    reserve: addr(cfgParams.reserve),
   }
 }

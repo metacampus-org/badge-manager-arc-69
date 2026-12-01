@@ -21,6 +21,7 @@ import {
   encodeUnsigned,
   recordSealedIssuance,
   sealTxns,
+  SEAL_NOT_INDEXED_MESSAGE,
   type SealGroupOnChain,
 } from '../../lib/badge-issuance'
 import {
@@ -33,7 +34,9 @@ import {
   type BlankMcTokenDeps,
   type ChainAssetInfo,
 } from '../../lib/blank-mc-tokens'
-import { MAINNET_BLOCKED_MESSAGE, isMainnetLike } from '../../lib/issuance-network'
+import { MAINNET_BLOCKED_MESSAGE, MAINNET_GENESIS_HASH_B64, isMainnetLike, isMainnetParams } from '../../lib/issuance-network'
+import { getConfiguredNetwork } from '../../lib/algorand-network'
+import { withBlankMintTxns, withUnsignedTxns } from '../../lib/badge-request-server'
 import { approveBadgeRequest, listBadgeRequests, type BadgeRequestDeps } from '../../lib/badge-request-api'
 import type { ChainQueueResult } from '../../lib/badge-chain-queue'
 
@@ -164,6 +167,7 @@ async function main() {
   ok(bt.txID() !== bt2.txID(), 'identical blank mints get distinct ids (random lease)')
   await rejects(() => planBlankMints(blankDeps(), { campusId: north.id, count: MAX_BLANK_MINT_PLAN + 1 }), 400, 'mint plan over the cap → 400')
   await rejects(() => planBlankMints(blankDeps(), { campusId: north.id, count: 0 }), 400, 'mint plan count 0 → 400')
+  await rejects(() => planBlankMints(blankDeps(), { campusId: north.id, count: '3' }), 400, 'mint plan count as the string "3" → 400')
   await rejects(() => planBlankMints(blankDeps(), { campusId: north.id, count: 1, extra: 1 }), 400, 'mint plan unknown field → 400')
   await rejects(() => planBlankMints(blankDeps({ issuerForCampus: () => null }), { campusId: north.id, count: 1 }), 409, 'mint plan without a Treasury address → 409')
 
@@ -174,6 +178,18 @@ async function main() {
   await rejects(() => recordBlankMcToken(blankDeps({ readAsset: async () => ({ ...goodChain, clawback: null }) }), { campusId: north.id, asaId: 700001 }, null), 409, 'record: ASA without issuer clawback → 409')
   await rejects(() => recordBlankMcToken(blankDeps({ readAsset: async () => ({ ...goodChain, treasuryHolding: BigInt(0) }) }), { campusId: north.id, asaId: 700001 }, null), 409, 'record: Treasury does not hold it → 409')
   await rejects(() => recordBlankMcToken(blankDeps({ readAsset: async () => ({ ...goodChain, total: BigInt(5) }) }), { campusId: north.id, asaId: 700001 }, null), 409, 'record: total not 1 → 409')
+  await rejects(() => recordBlankMcToken(blankDeps({ readAsset: async () => ({ ...goodChain, defaultFrozen: true }) }), { campusId: north.id, asaId: 700001 }, null), 409, 'record: defaultFrozen=true → 409')
+  await rejects(() => recordBlankMcToken(blankDeps({ readAsset: async () => ({ ...goodChain, reserve: issuer }) }), { campusId: north.id, asaId: 700001 }, null), 409, 'record: reserve already set → 409')
+  try {
+    await recordBlankMcToken(blankDeps({ readAsset: async () => ({ ...goodChain, defaultFrozen: true }) }), { campusId: north.id, asaId: 700001 }, null)
+  } catch (e) {
+    ok(e instanceof AcademicError && e.status === 409 && /must not be default-frozen/.test(e.message), 'default-frozen refusal message is clear')
+  }
+  try {
+    await recordBlankMcToken(blankDeps({ readAsset: async () => ({ ...goodChain, reserve: issuer }) }), { campusId: north.id, asaId: 700001 }, null)
+  } catch (e) {
+    ok(e instanceof AcademicError && e.status === 409 && /reserve must be empty/.test(e.message), 'set-reserve refusal message is clear')
+  }
   ok(pool.list(north.id).length === 0, 'rejected records store nothing')
   const t1 = await recordBlankMcToken(blankDeps({ readAsset: async () => goodChain }), { campusId: north.id, asaId: 700001 }, 'advisor@example.edu')
   ok(t1.status === 'available' && t1.chainVerified === true && t1.asaId === 700001 && t1.issuerAddress === issuer, 'record: chain-checked blank mC Token joins the pool as available')
@@ -289,7 +305,7 @@ async function main() {
       confirmed: true,
       txId: id,
       transactions: [
-        { type: 'acfg', from: issuance.issuerAddress, assetId: issuance.asaId, note: JSON.stringify(issuance.note) },
+        { type: 'acfg', from: issuance.issuerAddress, assetId: issuance.asaId, note: JSON.stringify(issuance.note), manager: issuance.issuerAddress, freeze: issuance.issuerAddress, clawback: issuance.issuerAddress, reserve: '' },
         { type: 'axfer', from: issuance.issuerAddress, to: issuance.walletAddress, assetId: issuance.asaId, amount: 1 },
         { type: 'afrz', from: issuance.issuerAddress, target: issuance.walletAddress, assetId: issuance.asaId, frozen: true },
       ],
@@ -308,13 +324,16 @@ async function main() {
 
   const mismatches: Array<[string, (g: SealGroupOnChain) => void]> = [
     ['not confirmed', (g) => { g.confirmed = false }],
-    ['missing group (no transactions)', (g) => { g.transactions = [] }],
     ['wrong length', (g) => { g.transactions = g.transactions.slice(0, 2) }],
     ['wrong order', (g) => { g.transactions = [g.transactions[1], g.transactions[0], g.transactions[2]] }],
     ['acfg on the wrong ASA', (g) => { g.transactions[0] = { ...g.transactions[0], assetId: 1 } }],
     ['acfg not from the issuer', (g) => { g.transactions[0] = { ...g.transactions[0], from: wallet } }],
     ['acfg with the wrong note', (g) => { g.transactions[0] = { ...g.transactions[0], note: '{}' } }],
     ['acfg with no note', (g) => { g.transactions[0] = { ...g.transactions[0], note: null } }],
+    ['acfg manager is not the issuer', (g) => { g.transactions[0] = { ...g.transactions[0], manager: wallet } }],
+    ['acfg freeze is not the issuer', (g) => { g.transactions[0] = { ...g.transactions[0], freeze: wallet } }],
+    ['acfg clawback is not the issuer', (g) => { g.transactions[0] = { ...g.transactions[0], clawback: wallet } }],
+    ['acfg reserve is set', (g) => { g.transactions[0] = { ...g.transactions[0], reserve: wallet } }],
     ['axfer amount is not 1', (g) => { g.transactions[1] = { ...g.transactions[1], amount: 2 } }],
     ['axfer not to the student', (g) => { g.transactions[1] = { ...g.transactions[1], to: stranger } }],
     ['afrz not frozen', (g) => { g.transactions[2] = { ...g.transactions[2], frozen: false } }],
@@ -328,6 +347,19 @@ async function main() {
     )
   }
   ok(issuances.get(rec.id).status === 'seal_queued' && pool.findByAsa(700001)!.status === 'reserved', 'mismatched seal checks store nothing')
+  try {
+    await recordSealedIssuance(sealedDeps({ confirmed: false, txId, transactions: [], notFound: true }), rec.id, txId, null)
+    ok(false, 'lagging indexer / txId not found → 409', 'did not throw')
+  } catch (e) {
+    ok(e instanceof AcademicError && e.status === 409 && e.message === SEAL_NOT_INDEXED_MESSAGE, 'lagging indexer / txId not found → 409 "not indexed yet, retry shortly"')
+  }
+  try {
+    await recordSealedIssuance(sealedDeps({ confirmed: false, txId, transactions: [] }), rec.id, txId, null)
+    ok(false, 'empty group is treated as not indexed → 409', 'did not throw')
+  } catch (e) {
+    ok(e instanceof AcademicError && e.status === 409 && e.message === SEAL_NOT_INDEXED_MESSAGE, 'empty group is treated as not indexed yet, not recorded as unverified')
+  }
+  ok(issuances.get(rec.id).status === 'seal_queued' && pool.findByAsa(700001)!.status === 'reserved', 'a not-yet-indexed txId is not recorded')
 
   const sealed = await recordSealedIssuance(sealedDeps(matchingGroup(rec)), rec.id, txId, 'advisor@example.edu')
   ok(sealed.status === 'sealed' && sealed.sealTxId === txId && sealed.sealedAt !== null && sealed.sealChainVerified === true, 'a matching confirmed group marks the metaBADGE sealed and chain-verified')
@@ -341,6 +373,15 @@ async function main() {
   const unverified = await recordSealedIssuance(sealedDeps(new Error('offline')), rec2.id, rec2Tx, null)
   ok(unverified.status === 'sealed' && unverified.sealChainVerified === false && !!unverified.notice, 'unreachable node records the seal as not chain-verified, with a notice')
   ok(pool.findByAsa(700002)!.status === 'sealed', 'the unreachable-node seal still marks the pool token sealed')
+  // A later mismatch returns 409 and is logged; the unverified seal stays sealed, unchanged.
+  try {
+    await recordSealedIssuance(sealedDeps(matchingGroup(rec2, rec2Tx, (g) => { g.transactions[0] = { ...g.transactions[0], note: '{}' } })), rec2.id, rec2Tx, null)
+    ok(false, 'later mismatch on an unverified seal → 409', 'did not throw')
+  } catch (e) {
+    ok(e instanceof AcademicError && e.status === 409 && /does not match/.test(e.message), 'later mismatch on an unverified seal → 409')
+  }
+  const afterMismatch = issuances.get(rec2.id)
+  ok(afterMismatch.status === 'sealed' && afterMismatch.sealChainVerified === false && afterMismatch.sealTxId === rec2Tx, 'a later mismatch leaves the unverified seal unchanged')
   // A later check with a matching group upgrades the flag.
   const upgraded = await recordSealedIssuance(sealedDeps(matchingGroup(rec2, rec2Tx)), rec2.id, rec2Tx, null)
   ok(upgraded.sealChainVerified === true && upgraded.sealTxId === rec2Tx, 'a later matching check upgrades sealChainVerified')
@@ -367,6 +408,53 @@ async function main() {
   await rejects(() => sealTxns({ ...g, network: 'mainnet' }, params), 409, 'seal txn builder refuses MainNet')
   await rejects(() => issuances.approve({ ...noteArgs, requestHash: 'b'.repeat(48), network: 'mainnet' }), 409, 'seal group builder in approve refuses MainNet')
   ok(pool.list(north.id).every((t) => t.network === 'testnet'), 'nothing was recorded for MainNet')
+
+  const mainnetParams: algosdk.SuggestedParams = { ...params, genesisID: 'mainnet-v1.0' }
+  const mainnetHashParams: algosdk.SuggestedParams = {
+    ...params,
+    genesisID: 'testnet-v1.0',
+    genesisHash: Buffer.from(MAINNET_GENESIS_HASH_B64, 'base64'),
+  }
+  ok(isMainnetParams(mainnetParams) && isMainnetParams({ genesisID: 'MainNet-v1.0', genesisHash: params.genesisHash }) && isMainnetParams(mainnetHashParams) && !isMainnetParams(params), 'params guard catches genesis-id starting with mainnet and the MainNet genesis hash')
+  await rejects(() => sealTxns(g, mainnetParams), 409, 'sealTxns refuses MainNet genesis-id even when the configured name is testnet')
+  await rejects(() => sealTxns(g, mainnetHashParams), 409, 'sealTxns refuses the MainNet genesis hash even when genesis-id says testnet')
+  await rejects(() => blankMintTxn(bm, mainnetParams), 409, 'blankMintTxn refuses MainNet genesis-id even when the configured name is testnet')
+  // Injected params fetcher: withUnsignedTxns / withBlankMintTxns must 409 and build nothing.
+  const queued = issuances.get(reapproved.id)
+  ok(queued.status === 'seal_queued', 're-approved issuance is still seal_queued for the params-fetcher tests')
+  await rejects(() => withUnsignedTxns(queued, async () => mainnetParams), 409, 'withUnsignedTxns refuses MainNet genesis-id from an injected fetcher')
+  await rejects(() => withUnsignedTxns(queued, async () => mainnetHashParams), 409, 'withUnsignedTxns refuses the MainNet genesis hash from an injected fetcher')
+  await rejects(() => withBlankMintTxns(plan, async () => mainnetParams), 409, 'withBlankMintTxns refuses MainNet genesis-id from an injected fetcher')
+  try {
+    await withUnsignedTxns(queued, async () => mainnetParams)
+    ok(false, 'withUnsignedTxns MainNet does not return unsigned txns', 'did not throw')
+  } catch (e) {
+    ok(e instanceof AcademicError && e.status === 409 && e.message === MAINNET_BLOCKED_MESSAGE, 'withUnsignedTxns MainNet refusal builds no transactions and uses the standard message')
+  }
+  const built = await withUnsignedTxns(queued, async () => params)
+  ok('unsignedTxns' in built && Array.isArray(built.unsignedTxns) && built.unsignedTxns.length === 3, 'withUnsignedTxns builds three unsigned txns on TestNet params')
+
+  const envKeys = ['ALGORAND_NETWORK', 'NEXT_PUBLIC_NETWORK', 'NEXT_PUBLIC_ALGORAND_NETWORK'] as const
+  const savedEnv: Record<string, string | undefined> = {}
+  for (const k of envKeys) savedEnv[k] = process.env[k]
+  const setEnv = (vals: Record<string, string | undefined>) => {
+    for (const k of envKeys) {
+      if (vals[k] === undefined) delete process.env[k]
+      else process.env[k] = vals[k] as string
+    }
+  }
+  try {
+    setEnv({ ALGORAND_NETWORK: 'testnet', NEXT_PUBLIC_NETWORK: 'mainnet', NEXT_PUBLIC_ALGORAND_NETWORK: 'mainnet' })
+    ok(getConfiguredNetwork() === 'testnet', 'ALGORAND_NETWORK (server) is read before NEXT_PUBLIC_ names')
+    setEnv({ NEXT_PUBLIC_NETWORK: 'localnet', NEXT_PUBLIC_ALGORAND_NETWORK: 'testnet' })
+    ok(getConfiguredNetwork() === 'localnet', 'NEXT_PUBLIC_NETWORK is read before NEXT_PUBLIC_ALGORAND_NETWORK')
+    setEnv({ NEXT_PUBLIC_ALGORAND_NETWORK: 'testnet' })
+    ok(getConfiguredNetwork() === 'testnet', 'NEXT_PUBLIC_ALGORAND_NETWORK is used when it is the only name set')
+    setEnv({ ALGORAND_NETWORK: 'mainnet' })
+    ok(getConfiguredNetwork() === 'mainnet' && isMainnetLike(getConfiguredNetwork()), 'ALGORAND_NETWORK=mainnet is read and treated as MainNet (no MainNet config path)')
+  } finally {
+    setEnv(savedEnv)
+  }
 }
 
 main()

@@ -187,9 +187,9 @@ async function unit({ q, r }) {
   const noId = await r.readChainBadgeRequests(undefined, { endpoints: ep, fetchImpl: mock([]) })
   ok(noId.requests.length === 0 && /NEXT_PUBLIC_BADGE_APP_ID/.test(noId.notices[0] ?? ""), "reader: app id unset -> no requests + notice, no fetch")
   const algodDown = await r.readChainBadgeRequests(APP, { endpoints: ep, fetchImpl: mock([["http://algod.test", () => { throw new Error("ECONNREFUSED") }]]) })
-  ok(algodDown.requests.length === 0 && /algod: ECONNREFUSED/.test(algodDown.notices[0] ?? ""), "reader: algod down -> notice, no throw")
+  ok(algodDown.requests.length === 0 && /could not be loaded/.test(algodDown.notices[0] ?? "") && !/ECONNREFUSED/.test(algodDown.notices.join(" ")), "reader: algod down -> generic notice, no throw, no raw error")
   const algod500 = await r.readChainBadgeRequests(APP, { endpoints: ep, fetchImpl: mock([["http://algod.test", () => json({}, 500)]]) })
-  ok(algod500.requests.length === 0 && /HTTP 500/.test(algod500.notices[0] ?? ""), "reader: algod HTTP 500 -> notice")
+  ok(algod500.requests.length === 0 && /could not be loaded/.test(algod500.notices[0] ?? "") && !/HTTP 500/.test(algod500.notices.join(" ")), "reader: algod HTTP 500 -> generic notice, no raw error")
   const idxDown = await r.readChainBadgeRequests(APP, {
     endpoints: ep,
     fetchImpl: mock([
@@ -197,7 +197,7 @@ async function unit({ q, r }) {
       ["http://idx.test", () => json({}, 503)],
     ]),
   })
-  ok(idxDown.requests.length === 3 && idxDown.requests.every((x) => !x.sender) && /indexer: HTTP 503/.test(idxDown.notices.join(" ")), "reader: indexer down -> requests without sender + notice")
+  ok(idxDown.requests.length === 3 && idxDown.requests.every((x) => !x.sender) && /unavailable/.test(idxDown.notices.join(" ")) && !/HTTP 503/.test(idxDown.notices.join(" ")), "reader: indexer down -> requests without sender + generic notice, no raw error")
   let pages = 0
   const happy = await r.readChainBadgeRequests(APP, {
     endpoints: ep,

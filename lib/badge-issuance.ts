@@ -41,7 +41,7 @@ import algosdk from 'algosdk'
 import { createHash } from 'node:crypto'
 import type Database from 'better-sqlite3'
 import { AcademicError, parseId } from './academic-structure'
-import { assertNotMainnet } from './issuance-network'
+import { assertNotMainnet, assertNotMainnetParams } from './issuance-network'
 
 export const BADGE_NOTE_SCHEMA = 'metabadge/1' as const
 /** ARC-69 notes must fit in the 1 KB note field. */
@@ -49,6 +49,7 @@ export const MAX_BADGE_NOTE_BYTES = 1024
 export const REQUEST_HASH_RE = /^[0-9a-f]{48}$/
 const TERM_RE = /^[A-Za-z0-9][A-Za-z0-9 ._:-]{0,31}$/
 const TX_ID_RE = /^[A-Z2-7]{52}$/
+export const SEAL_NOT_INDEXED_MESSAGE = 'The seal transaction is not indexed yet, retry shortly'
 
 export type IssuanceStatus = 'seal_queued' | 'sealed' | 'released'
 
@@ -274,6 +275,7 @@ export function buildUnsignedSealGroup(opts: {
 /** Real algosdk transactions for the seal group (unsigned, one group id). For wallets and simulation. */
 export function sealTxns(group: UnsignedSealGroup, params: algosdk.SuggestedParams): algosdk.Transaction[] {
   assertNotMainnet(group.network)
+  assertNotMainnetParams(params)
   const [seal, send, freeze] = group.steps
   if (seal?.type !== 'acfg' || send?.type !== 'axfer' || freeze?.type !== 'afrz') {
     throw new AcademicError(500, 'Seal group is out of order')
@@ -323,12 +325,18 @@ export interface SealTxnOnChain {
   amount?: number | bigint
   target?: string | null
   frozen?: boolean
+  manager?: string | null
+  freeze?: string | null
+  clawback?: string | null
+  reserve?: string | null
 }
 
 export interface SealGroupOnChain {
   confirmed: boolean
   txId: string
   transactions: SealTxnOnChain[]
+  /** True when the indexer returned 404 / no transaction (may still be lagging). */
+  notFound?: boolean
 }
 
 /** Returns the reasons a recorded txId is not the expected seal group (empty list = OK). */
@@ -347,6 +355,10 @@ export function sealGroupProblems(
   if (acfg.from !== expected.issuer) problems.push('[0] acfg is not from the issuer')
   if (Number(acfg.assetId) !== expected.assetId) problems.push('[0] acfg is not on the reserved ASA')
   if (acfg.note !== expected.noteJson) problems.push('[0] acfg note does not match the stored ARC-69 note')
+  if (acfg.manager !== expected.issuer) problems.push('[0] acfg manager is not the issuer')
+  if (acfg.freeze !== expected.issuer) problems.push('[0] acfg freeze is not the issuer')
+  if (acfg.clawback !== expected.issuer) problems.push('[0] acfg clawback is not the issuer')
+  if (acfg.reserve) problems.push('[0] acfg reserve is not empty')
   if (axfer.type !== 'axfer') problems.push('[1] must be an axfer')
   if (axfer.from !== expected.issuer) problems.push('[1] axfer is not from the issuer')
   if (Number(axfer.assetId) !== expected.assetId) problems.push('[1] axfer is not of the reserved ASA')
@@ -392,6 +404,11 @@ export async function recordSealedIssuance(
   if (deps.readSealTx) {
     try {
       const info = await deps.readSealTx(txId)
+      // A lagging indexer (txId not found yet) is 409, never recorded as unverified:
+      // treating "not found" as unverified would let unknown txIds through.
+      if (info.notFound || info.transactions.length === 0) {
+        throw new AcademicError(409, SEAL_NOT_INDEXED_MESSAGE)
+      }
       const problems = sealGroupProblems(info, {
         txId,
         issuer: existing.issuerAddress,
@@ -400,10 +417,13 @@ export async function recordSealedIssuance(
         noteJson: JSON.stringify(existing.note),
       })
       if (problems.length) {
-        throw new AcademicError(
-          409,
-          `Transaction ${txId} is not the confirmed seal group for this issuance: ${problems.join('; ')}`
-        )
+        const message = `Transaction ${txId} is not the confirmed seal group for this issuance: ${problems.join('; ')}`
+        if (existing.status === 'sealed') {
+          // An unverified seal stays sealed. Log the later mismatch; do not change state.
+          console.error('[badge-requests] later seal check does not match a recorded unverified seal; state left unchanged:', message)
+          throw new AcademicError(409, message)
+        }
+        throw new AcademicError(409, message)
       }
       chainVerified = true
     } catch (e) {

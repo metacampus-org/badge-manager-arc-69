@@ -17,7 +17,7 @@ import algosdk from 'algosdk'
 import { randomBytes } from 'node:crypto'
 import type Database from 'better-sqlite3'
 import { AcademicError, parseId } from './academic-structure'
-import { assertNotMainnet } from './issuance-network'
+import { assertNotMainnet, assertNotMainnetParams } from './issuance-network'
 
 /** TestNet names for blank mC Tokens (unit mCT, asset name "mC Token"). The final names get confirmed with George before MainNet. */
 export const BLANK_MC_TOKEN_UNIT_NAME = 'mCT' as const
@@ -84,6 +84,9 @@ export function buildUnsignedBlankMint(opts: { issuer: string; network: string }
 /** Real algosdk create transaction (unsigned). No note. A random lease keeps identical mints distinct. */
 export function blankMintTxn(mint: UnsignedBlankMint, params: algosdk.SuggestedParams): algosdk.Transaction {
   assertNotMainnet(mint.network)
+  assertNotMainnetParams(params)
+  if (mint.defaultFrozen) throw new AcademicError(409, 'A blank mC Token must not be default-frozen')
+  if (mint.reserve) throw new AcademicError(409, 'A blank mC Token reserve must be empty')
   return algosdk.makeAssetCreateTxnWithSuggestedParamsFromObject({
     sender: mint.from,
     total: 1,
@@ -123,6 +126,8 @@ export function blankMcTokenProblems(info: ChainAssetInfo, issuer: string): stri
   if (info.manager !== issuer) problems.push('manager is not the issuer')
   if (info.freeze !== issuer) problems.push('freeze is not the issuer')
   if (info.clawback !== issuer) problems.push('clawback is not the issuer')
+  if (info.defaultFrozen) problems.push('must not be default-frozen')
+  if (info.reserve) problems.push('reserve must be empty')
   if (BigInt(info.treasuryHolding) !== BigInt(1)) problems.push('the Treasury does not hold it')
   if (info.hasNote) problems.push('it already carries a note (not blank)')
   return problems
@@ -164,8 +169,11 @@ export function planBlankMints(deps: BlankMcTokenDeps, body: unknown) {
   if (extra.length) throw new AcademicError(400, `Unknown field(s): ${extra.join(', ')}`)
   assertNotMainnet(deps.network)
   const campusId = parseId(o.campusId, 'campusId')
-  const count = parseId(o.count, 'count')
-  if (count > MAX_BLANK_MINT_PLAN) throw new AcademicError(400, `count must be 1–${MAX_BLANK_MINT_PLAN}`)
+  // count must be a JSON integer (the string "3" is refused).
+  if (typeof o.count !== 'number' || !Number.isSafeInteger(o.count) || o.count <= 0 || o.count > MAX_BLANK_MINT_PLAN) {
+    throw new AcademicError(400, `count must be a JSON integer from 1 to ${MAX_BLANK_MINT_PLAN}`)
+  }
+  const count = o.count
   const issuer = issuerOrThrow(deps, campusId)
   const mints = Array.from({ length: count }, () => buildUnsignedBlankMint({ issuer, network: deps.network }))
   return {

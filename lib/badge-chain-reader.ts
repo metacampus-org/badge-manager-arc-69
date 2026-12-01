@@ -97,10 +97,11 @@ export async function readChainBadgeRequests(
     const app = await getJson(algod, `/v2/applications/${appId}`, fetchImpl)
     globalState = app?.params?.["global-state"] ?? []
   } catch (error) {
+    console.error('[badge-requests] algod read failed:', describe(error), error)
     return {
       appId,
       requests: [],
-      notices: [`On-chain badge requests could not be loaded (algod: ${describe(error)}). Showing local requests only.`],
+      notices: ['On-chain badge requests could not be loaded. Showing local requests only.'],
     }
   }
 
@@ -117,7 +118,8 @@ export async function readChainBadgeRequests(
       if (!next || list.length < INDEXER_PAGE_LIMIT) break
     }
   } catch (error) {
-    notices.push(`Sender and round for on-chain requests are unavailable (indexer: ${describe(error)}).`)
+    console.error('[badge-requests] indexer read failed:', describe(error), error)
+    notices.push('Sender and round for on-chain requests are unavailable. Try again shortly.')
   }
 
   const requests = buildChainRequests(globalState, txns, appId)

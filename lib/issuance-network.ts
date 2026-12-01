@@ -27,3 +27,30 @@ export function isMainnetLike(network: string | null | undefined): boolean {
 export function assertNotMainnet(network: string | null | undefined): void {
   if (isMainnetLike(network)) throw new AcademicError(409, MAINNET_BLOCKED_MESSAGE)
 }
+
+/**
+ * Official Algorand MainNet genesis hash (base64). Used only to refuse MainNet
+ * suggested params; this is not a MainNet config path and is never used to connect.
+ */
+export const MAINNET_GENESIS_HASH_B64 = 'wGHE2Pwdvd7S12BL5FaOP20EGYesN73ktiC1qzkkit8='
+
+function genesisHashB64(hash: Uint8Array | Buffer | string | null | undefined): string | null {
+  if (!hash) return null
+  if (typeof hash === 'string') {
+    const t = hash.trim()
+    return t || null
+  }
+  return Buffer.from(hash).toString('base64')
+}
+
+/** True when algod suggested params are MainNet, even if the configured name says testnet. */
+export function isMainnetParams(params: { genesisID?: string; genesisHash?: Uint8Array | Buffer | string }): boolean {
+  const id = (params.genesisID || '').trim().toLowerCase()
+  if (id.startsWith('mainnet')) return true
+  const hash = genesisHashB64(params.genesisHash)
+  return !!hash && hash === MAINNET_GENESIS_HASH_B64
+}
+
+export function assertNotMainnetParams(params: { genesisID?: string; genesisHash?: Uint8Array | Buffer | string }): void {
+  if (isMainnetParams(params)) throw new AcademicError(409, MAINNET_BLOCKED_MESSAGE)
+}

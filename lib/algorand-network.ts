@@ -5,15 +5,19 @@
  * (https://testnet-api.4160.nodely.dev:443). That remains the default when no
  * network env is set, so existing TestNet deployments keep working.
  *
- * Override with:
+ * Override with (names only; there is no MainNet config path):
+ *   ALGORAND_NETWORK=localnet|testnet          (server-side, read first)
  *   NEXT_PUBLIC_NETWORK=localnet|testnet
+ *   NEXT_PUBLIC_ALGORAND_NETWORK               (alias of NEXT_PUBLIC_NETWORK)
  *   NEXT_PUBLIC_ALGOD_SERVER / NEXT_PUBLIC_ALGOD_PORT / NEXT_PUBLIC_ALGOD_TOKEN
  *   NEXT_PUBLIC_INDEXER_SERVER / NEXT_PUBLIC_INDEXER_PORT / NEXT_PUBLIC_INDEXER_TOKEN
  *
  * NEXT_PUBLIC_ALGOD_URL and NEXT_PUBLIC_INDEXER_URL are accepted as aliases of
  * the SERVER variables (lib/algorand-client.ts used the URL names).
  *
- * NEXT_PUBLIC_ALGORAND_NETWORK is accepted as an alias of NEXT_PUBLIC_NETWORK.
+ * A MainNet-like name is refused by the issuance builders (see issuance-network.ts).
+ * Suggested params whose genesis-id starts with "mainnet", or whose genesis hash is
+ * MainNet's, are also refused. This file does not add MainNet endpoints.
  */
 
 export type AlgorandNetworkName = "localnet" | "testnet" | "mainnet" | string
@@ -46,6 +50,7 @@ export const LEGACY_CLIENT_INDEXER_SERVER = "http://localhost:8980"
 
 export function getConfiguredNetwork(): AlgorandNetworkName {
   const raw =
+    process.env.ALGORAND_NETWORK ||
     process.env.NEXT_PUBLIC_NETWORK ||
     process.env.NEXT_PUBLIC_ALGORAND_NETWORK ||
     ""
