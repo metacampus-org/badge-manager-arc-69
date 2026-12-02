@@ -10,25 +10,42 @@
 //       NEXT_PUBLIC_INDEXER_* or public TestNet) and checks every expected hash
 //       (full hash or prefix) comes back pending with a valid sender address.
 //
-//   ... --live --app <id> --simulate [--sender <address>]
-//       Dry run only: builds approve_badge_request for each chain-only pending
-//       request and runs it through algod simulate with allow-empty-signatures.
-//       Nothing is signed or sent. Default senders: the app creator (the only
-//       sender the contract accepts) and the request's own sender (should be
-//       rejected), plus the two-txn group the Badge Manager builds today.
+//   node scripts/badges/check-chain-queue.mjs --simulate
+//       Unit checks plus the seal group offline: builds the unsigned group the Badge Manager
+//       queues on approve ([0] acfg seal with the ARC-69 note, [1] axfer 1 to the student,
+//       [2] afrz frozen) from lib/badge-issuance.ts with fake addresses, and checks order,
+//       group id, roles, note and the MainNet refusal. No network. Nothing is signed or sent.
+//
+//   ... --live --app <id> --simulate --asa <blankMcTokenAsaId> --student <address> [--sender <issuer>]
+//       Dry run only: builds that same seal group for a real blank mC Token on TestNet and runs
+//       it through algod simulate with allow-empty-signatures. The issuer defaults to the
+//       asset's manager (the Treasury). Nothing is signed or sent. The student must already be
+//       opted in to the ASA, or simulate reports the axfer as failing.
 //
 // Example (TestNet; no app id is committed, take it from your .env.local):
 //   node scripts/badges/check-chain-queue.mjs --live --app "$NEXT_PUBLIC_BADGE_APP_ID" \
-//     --expect <hash-or-prefix>,<hash-or-prefix> --simulate
+//     --expect <hash-or-prefix>,<hash-or-prefix> --simulate --asa <blank-mC-Token-asa> --student <address>
 import { mkdtempSync, readFileSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { dirname, join } from "node:path"
-import { fileURLToPath } from "node:url"
+import { fileURLToPath, pathToFileURL } from "node:url"
+import { spawnSync } from "node:child_process"
 import ts from "typescript"
 import algosdk from "algosdk"
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..", "..")
 const argv = process.argv.slice(2)
+
+// --simulate imports lib/badge-issuance.ts, so it needs the tsx loader. Re-run this script once
+// under `node --import tsx` (same arguments) when the loader is not active yet.
+if (argv.includes("--simulate") && process.env.MC_CHAIN_QUEUE_TSX !== "1") {
+  const res = spawnSync(process.execPath, ["--import", "tsx", fileURLToPath(import.meta.url), ...argv], {
+    stdio: "inherit",
+    cwd: ROOT,
+    env: { ...process.env, MC_CHAIN_QUEUE_TSX: "1" },
+  })
+  process.exit(res.status ?? 1)
+}
 const flag = (name) => argv.includes(name)
 const opt = (name) => {
   const i = argv.indexOf(name)
@@ -54,7 +71,9 @@ async function loadLibs() {
   }
   const q = await import(join(dir, "badge-chain-queue.mjs"))
   const r = await import(join(dir, "badge-chain-reader.mjs"))
-  return { q, r }
+  // --simulate uses the real seal group builder, lib/badge-issuance.ts (loaded through tsx; see below).
+  const b = flag("--simulate") ? await import(pathToFileURL(join(ROOT, "lib", "badge-issuance.ts")).href) : null
+  return { q, r, b }
 }
 
 const enc = new TextEncoder()
@@ -188,6 +207,7 @@ async function unit({ q, r }) {
   ok(noId.requests.length === 0 && /NEXT_PUBLIC_BADGE_APP_ID/.test(noId.notices[0] ?? ""), "reader: app id unset -> no requests + notice, no fetch")
   const algodDown = await r.readChainBadgeRequests(APP, { endpoints: ep, fetchImpl: mock([["http://algod.test", () => { throw new Error("ECONNREFUSED") }]]) })
   ok(algodDown.requests.length === 0 && /could not be loaded/.test(algodDown.notices[0] ?? "") && !/ECONNREFUSED/.test(algodDown.notices.join(" ")), "reader: algod down -> generic notice, no throw, no raw error")
+  ok(algodDown.notices[0] === r.CHAIN_UNAVAILABLE_NOTICE && !/local requests/i.test(algodDown.notices.join(" ")) && /no requests are listed/.test(algodDown.notices[0]), "reader: algod-down notice is accurate (no requests listed; does not claim local requests are shown)")
   const algod500 = await r.readChainBadgeRequests(APP, { endpoints: ep, fetchImpl: mock([["http://algod.test", () => json({}, 500)]]) })
   ok(algod500.requests.length === 0 && /could not be loaded/.test(algod500.notices[0] ?? "") && !/HTTP 500/.test(algod500.notices.join(" ")), "reader: algod HTTP 500 -> generic notice, no raw error")
   const idxDown = await r.readChainBadgeRequests(APP, {
@@ -209,7 +229,7 @@ async function unit({ q, r }) {
   ok(happy.requests.length === 3 && happy.requests.every((x) => x.sender) && happy.notices.length === 0 && pages === 1, "reader: happy path, one indexer page, no notices")
 }
 
-async function live({ q, r }) {
+async function live({ q, r, b }) {
   const appId = Number.parseInt(opt("--app") || process.env.NEXT_PUBLIC_BADGE_APP_ID || "", 10)
   if (!Number.isFinite(appId) || appId <= 0) {
     ok(false, "live: pass --app <badgeAppId> or set NEXT_PUBLIC_BADGE_APP_ID")
@@ -234,87 +254,115 @@ async function live({ q, r }) {
       ok(!!hit[0].onChainSender && algosdk.isValidAddress(hit[0].onChainSender), `live: ${want.slice(0, 12)}… has a valid sender address`, hit[0].onChainSender ?? "")
     }
   }
-  if (flag("--simulate")) await simulate({ q, r }, appId, queue)
+  if (flag("--simulate")) await simulateLive({ q, r, b }, queue)
 }
 
-// algosdk returns state-delta keys/bytes as base64 strings or Uint8Array depending on version.
-const asText = (v) => (typeof v === "string" ? Buffer.from(v, "base64") : Buffer.from(v)).toString("latin1")
+// TestNet genesis (public, not a secret) and MainNet's, for the offline group checks.
+const TESTNET_PARAMS = {
+  flatFee: true,
+  fee: 1000n,
+  minFee: 1000n,
+  firstValid: 1000n,
+  lastValid: 2000n,
+  genesisID: "testnet-v1.0",
+  genesisHash: Buffer.from("SGO1GKSzyE7IEPItTxCByw9x8FmnrCDexi9/cOUJOiI=", "base64"),
+}
 
-function summarizeSim(res) {
-  const g = res.txnGroups[0]
-  const out = { failed: !!g.failureMessage, failedAt: g.failedAt ?? null, failureMessage: g.failureMessage ?? null, txns: [] }
-  for (const t of g.txnResults ?? []) {
-    const delta = t.txnResult?.globalStateDelta ?? []
-    out.txns.push({
-      globalStateDelta: delta.map((d) => ({
-        key: asText(d.key),
-        action: d.value.action,
-        value: d.value.bytes?.length ? asText(d.value.bytes) : d.value.uint !== undefined ? Number(d.value.uint) : undefined,
-      })),
-    })
+function sampleSeal(b, { issuer, student, assetId, requestHash }) {
+  const { json } = b.buildArc69Note({
+    institutionId: "demo",
+    courseCode: "CS101",
+    courseName: "Intro to Programming",
+    term: "Fall 2026",
+    requestHash,
+    studentHash: "e".repeat(64),
+    sessionAsa: 880001,
+    slo: ["Write programs"],
+  })
+  return { json, group: b.buildUnsignedSealGroup({ issuer, student, assetId, noteJson: json, network: "testnet" }) }
+}
+
+/** Offline: the seal group from lib/badge-issuance.ts, exactly as approve queues it. No network. */
+function simulateOffline({ b }) {
+  const issuer = fakeAddr(21)
+  const student = fakeAddr(22)
+  const assetId = 700001
+  const { json, group } = sampleSeal(b, { issuer, student, assetId, requestHash: "a".repeat(48) })
+  ok(group.atomic === true && group.signed === false && group.network === "testnet", "simulate: seal group is one unsigned atomic TestNet group")
+  ok(group.steps.map((x) => x.type).join(",") === "acfg,axfer,afrz", "simulate: steps in order acfg (seal), axfer, afrz", group.steps.map((x) => x.type).join(","))
+  const txns = b.sealTxns(group, TESTNET_PARAMS)
+  ok(txns.length === 3, "simulate: three algosdk transactions")
+  const gid = txns[0].group ? Buffer.from(txns[0].group).toString("base64") : ""
+  ok(!!gid && txns.every((t) => t.group && Buffer.from(t.group).toString("base64") === gid), "simulate: one group id across all three")
+  ok(txns.map((t) => t.type).join(",") === "acfg,axfer,afrz", "simulate: algosdk types acfg, axfer, afrz", txns.map((t) => t.type).join(","))
+  ok(txns.every((t) => t.sender.toString() === issuer), "simulate: every transaction is sent by the issuer (Treasury)")
+  const [cfg, xfer, frz] = txns
+  const p = cfg.assetConfig
+  ok(Number(p.assetIndex) === assetId && p.manager?.toString() === issuer && p.freeze?.toString() === issuer && p.clawback?.toString() === issuer, "simulate: [0] acfg reconfigures the reserved blank mC Token, manager/freeze/clawback restated = Treasury (TestNet interim)")
+  ok(!p.reserve || p.reserve.toString() === algosdk.ALGORAND_ZERO_ADDRESS_STRING, "simulate: [0] acfg leaves reserve empty")
+  const note = new TextDecoder().decode(cfg.note)
+  const parsed = JSON.parse(note)
+  ok(note === json && parsed.standard === "arc69" && parsed.properties.session_asa === 880001 && Array.isArray(parsed.properties.slo), "simulate: [0] acfg note is the ARC-69 seal note (session_asa, SLOs)")
+  ok(!note.includes("class" + "_asa"), "simulate: seal note uses session_asa, not the old name")
+  ok(Number(xfer.assetTransfer.assetIndex) === assetId && Number(xfer.assetTransfer.amount) === 1 && xfer.assetTransfer.receiver.toString() === student, "simulate: [1] axfer moves 1 unit to the student")
+  ok(Number(frz.assetFreeze.assetIndex) === assetId && frz.assetFreeze.freezeAccount.toString() === student && frz.assetFreeze.frozen === true, "simulate: [2] afrz freezes the student holding")
+  ok(txns.every((t) => !t.type.startsWith("appl")), "simulate: no app call (the old approve_badge_request + create_meta_badge group is gone)")
+  const encoded = b.encodeUnsigned(txns)
+  const decoded = encoded.map((e) => algosdk.decodeUnsignedTransaction(Buffer.from(e, "base64")))
+  ok(decoded.length === 3 && decoded.every((t, i) => t.txID() === txns[i].txID()), "simulate: base64 unsigned txns decode back to the same transactions (no signatures)")
+  let mainnetRefused = false
+  try {
+    b.sealTxns(group, { ...TESTNET_PARAMS, genesisID: "mainnet-v1.0", genesisHash: Buffer.from("wGHE2Pwdvd7S12BL5FaOP20EGYesN73ktiC1qzkkit8=", "base64") })
+  } catch (e) {
+    mainnetRefused = e?.status === 409
   }
-  return out
+  ok(mainnetRefused, "simulate: MainNet params are refused (409); MainNet is not targeted this release")
+  let mainnetGroup = false
+  try {
+    b.buildUnsignedSealGroup({ issuer, student, assetId, noteJson: json, network: "mainnet" })
+  } catch (e) {
+    mainnetGroup = e?.status === 409
+  }
+  ok(mainnetGroup, "simulate: a MainNet seal group cannot be built (409)")
 }
 
-async function simulate({ q, r }, appId, queue) {
-  const eps = r.chainEndpoints()
-  const algod = new algosdk.Algodv2(eps.algod.token, eps.algod.base, "")
-  const app = await algod.getApplicationByID(appId).do()
-  const creator = app.params.creator.toString()
-  const pending = queue.filter((e) => e.source === "chain" && e.status === "pending")
-  ok(pending.length > 0, "simulate: at least one chain-only pending request")
+/** Live dry run: the same seal group for a real blank mC Token, through algod simulate. Never signs or sends. */
+async function simulateLive({ r, b }, queue) {
+  const asaId = Number.parseInt(opt("--asa") || "", 10)
+  const student = opt("--student")
+  if (!Number.isFinite(asaId) || asaId <= 0 || !student || !algosdk.isValidAddress(student)) {
+    ok(false, "simulate: pass --asa <blank mC Token ASA id> and --student <opted-in address>")
+    return
+  }
+  const ep = r.chainEndpoints()
+  const algod = new algosdk.Algodv2(ep.algod.token, ep.algod.base, "")
+  const asset = await algod.getAssetByID(asaId).do()
+  const issuer = opt("--sender") || asset.params.manager?.toString()
+  ok(!!issuer && algosdk.isValidAddress(issuer), "simulate: issuer (asset manager = Treasury) known", issuer ?? "")
+  if (!issuer) return
   const sp = await algod.getTransactionParams().do()
-  const run = async (label, txns) => {
-    if (txns.length > 1) algosdk.assignGroupID(txns)
-    const req = new algosdk.modelsv2.SimulateRequest({
-      txnGroups: [new algosdk.modelsv2.SimulateRequestTransactionGroup({ txns: txns.map((txn) => new algosdk.SignedTransaction({ txn })) })],
-      allowEmptySignatures: true,
-    })
-    const res = await algod.simulateTransactions(req).do()
-    const s = summarizeSim(res)
-    console.log(`SIM   ${label}\n      ${JSON.stringify(s)}`)
-    return s
-  }
-  const approveTxn = (sender, hash) =>
-    algosdk.makeApplicationCallTxnFromObject({
-      sender,
-      appIndex: appId,
-      onComplete: algosdk.OnApplicationComplete.NoOpOC,
-      appArgs: q.approveBadgeRequestArgs(hash),
-      suggestedParams: sp,
-    })
-  const senders = opt("--sender") ? [["--sender", opt("--sender")]] : [["app creator", creator]]
-  for (const e of pending) {
-    for (const [who, sender] of senders) {
-      const s = await run(`approve_badge_request ${e.onChainHash} sender=${who} ${sender}`, [approveTxn(sender, e.onChainHash)])
-      if (who === "app creator") {
-        const keys = s.txns[0]?.globalStateDelta.map((d) => d.key) ?? []
-        ok(!s.failed && keys.includes("approved" + e.onChainHash) && keys.includes("approved_at" + e.onChainHash), `simulate: creator approve would write approved<hash> + approved_at<hash>`, s.failureMessage ?? "")
-      }
-    }
-    if (e.onChainSender && !opt("--sender")) {
-      const s = await run(`approve_badge_request ${e.onChainHash} sender=request sender ${e.onChainSender}`, [approveTxn(e.onChainSender, e.onChainHash)])
-      ok(s.failed, "simulate: non-creator sender is rejected by the contract (Sender == CreatorAddress)", s.failureMessage ?? "")
-    }
-  }
-  // The group the Badge Manager builds today: approve + create_meta_badge with JSON badge data.
-  const e = pending[0]
-  if (e) {
-    const badgeData = { badgeHash: "x".repeat(32), studentHash: e.onChainSender, courseName: e.courseName, issueDate: new Date().toISOString(), approvedBy: creator, timestamp: Date.now() }
-    const meta = algosdk.makeApplicationCallTxnFromObject({
-      sender: creator,
-      appIndex: appId,
-      onComplete: algosdk.OnApplicationComplete.NoOpOC,
-      appArgs: [enc.encode("create_meta_badge"), enc.encode(JSON.stringify(badgeData))],
-      suggestedParams: sp,
-    })
-    const s = await run(`Badge Manager group: approve + create_meta_badge(JSON ${JSON.stringify(badgeData).length} bytes), sender=app creator`, [approveTxn(creator, e.onChainHash), meta])
-    console.log(`INFO  Badge Manager group ${s.failed ? `fails at txn ${JSON.stringify(s.failedAt)}: ${s.failureMessage}` : "passes"}`)
-  }
+  const pending = queue.find((e) => e.status === "pending")
+  const requestHash = pending?.onChainHash && /^[0-9a-f]{16,128}$/.test(pending.onChainHash) ? pending.onChainHash : "a".repeat(48)
+  const { group } = sampleSeal(b, { issuer, student, assetId: asaId, requestHash })
+  // Round-trip through the base64 the API returns, so simulate gets exactly what a wallet would
+  // (and this script's algosdk instance, not the tsx-loaded one).
+  const txns = b.encodeUnsigned(b.sealTxns(group, sp)).map((e) => algosdk.decodeUnsignedTransaction(Buffer.from(e, "base64")))
+  const req = new algosdk.modelsv2.SimulateRequest({
+    txnGroups: [new algosdk.modelsv2.SimulateRequestTransactionGroup({ txns: txns.map((txn) => new algosdk.SignedTransaction({ txn })) })],
+    allowEmptySignatures: true,
+  })
+  const res = await algod.simulateTransactions(req).do()
+  const g = res.txnGroups[0]
+  const failed = !!g.failureMessage
+  console.log(`SIM   seal group [acfg, axfer, afrz] asa=${asaId} issuer=${issuer} student=${student}\n      ${failed ? `fails at ${JSON.stringify(g.failedAt ?? null)}: ${g.failureMessage}` : "passes"}`)
+  ok(!failed, "simulate: the seal group would pass on chain (dry run, unsigned)", g.failureMessage ?? "")
 }
 
 const libs = await loadLibs()
 if (flag("--live")) await live(libs)
-else await unit(libs)
+else {
+  await unit(libs)
+  if (flag("--simulate")) simulateOffline(libs)
+}
 console.log(failures === 0 ? "\nALL PASS" : `\n${failures} FAILED`)
 process.exit(failures === 0 ? 0 : 1)

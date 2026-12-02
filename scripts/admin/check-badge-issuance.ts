@@ -16,6 +16,7 @@ import { StudentRecordsRepo } from '../../lib/student-records'
 import {
   BadgeIssuanceRepo,
   MAX_BADGE_NOTE_BYTES,
+  alreadyApprovedMessage,
   badgeRequestId,
   buildArc69Note,
   canonicalJson,
@@ -54,6 +55,15 @@ async function rejects(p: () => Promise<unknown> | unknown, status: number, labe
     ok(false, label, 'did not throw')
   } catch (e) {
     ok(e instanceof AcademicError && e.status === status, label, e instanceof AcademicError ? `${e.status} ${e.message}` : String(e))
+  }
+}
+
+async function rejectsWith(p: () => Promise<unknown> | unknown, status: number, test: (e: AcademicError) => boolean, label: string) {
+  try {
+    await p()
+    ok(false, label, 'did not throw')
+  } catch (e) {
+    ok(e instanceof AcademicError && e.status === status && test(e), label, e instanceof AcademicError ? `${e.status} ${e.message}` : String(e))
   }
 }
 
@@ -237,6 +247,18 @@ async function main() {
   ok(!JSON.stringify(rec.note).includes('S10001') && !JSON.stringify(rec.note).includes('class' + '_asa'), 'seal note has no Student ID and uses session_asa, not the old name')
   ok(Buffer.byteLength(JSON.stringify(rec.note), 'utf8') <= MAX_BADGE_NOTE_BYTES, 'seal note fits 1024 bytes')
   await rejects(() => approveBadgeRequest(deps(), body, null), 409, 'second approval of the same request → 409')
+  await rejectsWith(
+    () => approveBadgeRequest(deps(), body, null),
+    409,
+    (e) => e.message === alreadyApprovedMessage('seal_queued') && /^Already approved: /.test(e.message) && e.details?.status === 'seal_queued' && e.details?.issuanceId === rec.id,
+    'duplicate approve of a seal_queued request: plain "Already approved" 409 naming the waiting seal, with issuanceId and status'
+  )
+  await rejectsWith(
+    () => issuances.approve({ campusId: rec.campusId, requestHash: rec.requestHash, studentRowId: rec.studentRowId, courseId: rec.courseId, sessionAsa: rec.sessionAsa, walletAddress: rec.walletAddress, issuerAddress: rec.issuerAddress, term: rec.term, hashVerified: false, note: rec.note, noteJson: JSON.stringify(rec.note), network: 'testnet' }),
+    409,
+    (e) => e.message === alreadyApprovedMessage('seal_queued'),
+    'repo.approve on an active request (no API pre-check) returns the same plain 409'
+  )
   ok(poolSummary(await pool.list(north.id)).available === 1, 'a refused double approval does not reserve a second token')
 
   const g = rec.seal
@@ -372,6 +394,12 @@ async function main() {
   ok((await recordSealedIssuance(sealedDeps(matchingGroup(rec)), rec.id, txId, null)).status === 'sealed', 'recording the same transaction id again is idempotent')
   await rejects(() => recordSealedIssuance(sealedDeps(matchingGroup(rec, 'B'.repeat(52))), rec.id, 'B'.repeat(52), null), 409, 'changing a recorded transaction id → 409')
   await rejects(() => issuances.release(rec.id, null), 409, 'releasing a sealed issuance → 409')
+  await rejectsWith(
+    () => approveBadgeRequest(deps(), body, null),
+    409,
+    (e) => e.message === alreadyApprovedMessage('sealed') && /sealed/.test(e.message) && /cannot be approved again/.test(e.message) && e.details?.status === 'sealed',
+    'duplicate approve of a sealed metaBADGE: plain "Already approved and sealed" 409, status sealed'
+  )
 
   // Unreachable node: still recorded, not chain-verified, with a notice.
   const rec2Tx = 'C'.repeat(52)

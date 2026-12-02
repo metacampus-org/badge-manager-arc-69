@@ -2,7 +2,7 @@
  * Postgres (Neon) connection for the stores, used when DATABASE_URL is set.
  *
  * Driver: @neondatabase/serverless `Pool` (node-postgres compatible, over WebSockets).
- * Node 22+ (and Vercel's Node runtime) provide a global WebSocket; on older Node, the
+ * Node 24 (package engines 24.x, and Vercel's Node 24 runtime) provides a global WebSocket; on older Node, the
  * pool cannot connect and the first query fails with a clear error.
  *
  * Nothing connects at import or construction time: the pool opens a connection on the
@@ -32,7 +32,7 @@ export function neonPoolConfig(databaseUrl: string): { connectionString: string;
 /** Open a Neon pool for a connection string. Does not connect until the first query. */
 export function createNeonSqlDb(databaseUrl: string): PgSqlDb {
   if (typeof globalThis.WebSocket === 'undefined') {
-    throw new Error('Postgres (DATABASE_URL) needs Node 22+ (global WebSocket) for @neondatabase/serverless')
+    throw new Error('Postgres (DATABASE_URL) needs Node 24 (package engines 24.x; global WebSocket) for @neondatabase/serverless')
   }
   const pool = new Pool(neonPoolConfig(databaseUrl))
   return createPgSqlDb(pool as unknown as PgPoolLike)

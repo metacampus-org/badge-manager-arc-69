@@ -179,7 +179,12 @@ export class BadgeService {
     }
   }
 
-  // Approve badge request (admin-initiated)
+  /**
+   * @deprecated Old local-storage approve flow (approve_badge_request + create_meta_badge, never sent).
+   * The /university-admin dashboard no longer calls it: approval now goes through
+   * POST /api/badge-requests/approve (reserve a blank mC Token, unsigned seal group), then
+   * /api/badge-requests/:id/sealed or /release. See lib/issuance-client.ts.
+   */
   async approveBadgeRequest(
     requestId: string,
     adminWallet: string,
@@ -406,6 +411,7 @@ export class BadgeService {
     return Array.from(data).map(byte => byte.toString(16).padStart(2, '0')).join('')
   }
 
+  /** @deprecated Old merged local + on-chain queue; the dashboard now uses GET /api/badge-requests?campusId=. */
   // Badge Requests Queue: local storage requests merged with requests read
   // from the badge app on chain (via the admin-only, read-only
   // /api/admin/badge-requests/chain route), deduped by hash.

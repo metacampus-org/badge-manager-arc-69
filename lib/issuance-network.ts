@@ -16,7 +16,7 @@
 import { AcademicError } from './academic-structure'
 
 export const MAINNET_BLOCKED_MESSAGE =
-  'metaBADGE issuance is TestNet only for now. MainNet is blocked until account recovery (lost-wallet reissue) is decided.'
+  'metaBADGE issuance is TestNet only for now. MainNet is blocked and is not targeted this release; account recovery and reissue are pending next release.'
 
 /** True for any network name that is not clearly a test network (fail closed on MainNet-like names). */
 export function isMainnetLike(network: string | null | undefined): boolean {

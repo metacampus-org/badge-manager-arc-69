@@ -41,7 +41,7 @@
 ## 🚀 Quick Start
 
 ### Prerequisites
-- Node.js 18+ and npm/pnpm
+- Node.js 24 (`engines.node` is `24.x`) and npm/pnpm
 - An Algorand TestNet wallet for signing (see [Wallet Integration](#-wallet-integration))
 - Git
 

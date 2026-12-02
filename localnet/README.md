@@ -20,7 +20,7 @@ Do **not** use `public/deploy.html` for this exercise — it is hardcoded to pub
 
 - Docker Engine or Docker Desktop
 - [AlgoKit CLI](https://github.com/algorandfoundation/algokit-cli) 2.x (`pipx install algokit` or the official installer), then `algokit --version`
-- Node.js 18+ (this app uses Next 15)
+- Node.js 24 (`engines.node` is `24.x`; this app uses Next 15)
 - A clone of this repository on `master`
 
 This script uses `algosdk` already listed in `package.json`.

@@ -31,7 +31,7 @@
  * does NOT clear manager, freeze or clawback.
  * TODO(George): lost-wallet reissue = a clawback restricted to moving the badge to the same
  * student's new wallet. Clearing the manager would make clawback permanent and close that
- * decision. MainNet is blocked until account recovery is decided (deferred; no accounts yet).
+ * decision. MainNet is blocked and not targeted this release; account recovery and reissue are pending next release.
  *
  * Terminology: a course is taught as one or more sessions per term. The per-session SLO text
  * ASA is the session ASA (`session_asa` in the note). An approved SLO or curriculum change
@@ -185,6 +185,27 @@ export function validateSessionAsa(raw: unknown): number {
     throw new AcademicError(400, 'sessionAsa must be a positive integer ASA id')
   }
   return raw
+}
+
+/**
+ * The plain 409 for approving a request that already has an active issuance on this campus.
+ * A `sealed` issuance is a metaBADGE and can never be approved again; a `seal_queued` one is
+ * waiting for its seal group to be signed (record the seal, or release the blank mC Token first).
+ * Released issuances do not block a new approval.
+ */
+export function alreadyApprovedMessage(status: IssuanceStatus | null | undefined): string {
+  if (status === 'sealed') {
+    return 'Already approved and sealed: the metaBADGE for this badge request is sealed on this campus, so it cannot be approved again.'
+  }
+  return 'Already approved: this badge request is waiting for its seal group to be signed. Record the seal, or release the blank mC Token before approving again.'
+}
+
+export function alreadyApprovedError(existing: Pick<BadgeIssuanceRecord, 'id' | 'status'> | null): AcademicError {
+  return new AcademicError(
+    409,
+    alreadyApprovedMessage(existing?.status),
+    existing ? { issuanceId: existing.id, status: existing.status } : undefined
+  )
 }
 
 export function validateTxId(raw: unknown): string {
@@ -524,9 +545,8 @@ export class BadgeIssuanceRepo {
     assertNotMainnet(input.network)
     const lockClause = this.db.dialect === 'postgres' ? ' FOR UPDATE SKIP LOCKED' : ''
     const issuanceId = await this.db.transaction(async (): Promise<number> => {
-      if (await this.findByRequest(input.campusId, input.requestHash)) {
-        throw new AcademicError(409, 'This badge request is already approved on this campus')
-      }
+      const active = await this.findByRequest(input.campusId, input.requestHash)
+      if (active) throw alreadyApprovedError(active)
       // Prefer chain-verified blank mC Tokens, then the oldest.
       const token = await this.db.get<{ id: number; asaId: number }>(
         `SELECT id, asaId FROM blank_mc_tokens
@@ -568,9 +588,7 @@ export class BadgeIssuanceRepo {
           ]
         )
       } catch (e) {
-        if (isUniqueViolation(e)) {
-          throw new AcademicError(409, 'This badge request is already approved on this campus')
-        }
+        if (isUniqueViolation(e)) throw alreadyApprovedError(null)
         throw e
       }
       const upd = await this.db.run(

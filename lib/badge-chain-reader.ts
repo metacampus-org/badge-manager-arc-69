@@ -14,6 +14,13 @@ import { buildChainRequests, type ChainQueueResult, type IndexerTxn, type TealKe
 /** Public TestNet indexer, same provider as the default algod in lib/algorand-network.ts. */
 export const TESTNET_INDEXER_SERVER = "https://testnet-idx.4160.nodely.dev"
 
+/**
+ * Shown when algod cannot be read. The queue then has no on-chain requests at all, so the notice
+ * must not promise anything else is listed (the issuance dashboard has no local-only requests).
+ */
+export const CHAIN_UNAVAILABLE_NOTICE =
+  "On-chain badge requests could not be loaded because the Algorand node did not answer, so no requests are listed. Nothing was changed; try again shortly."
+
 const TIMEOUT_MS = 8000
 const INDEXER_PAGE_LIMIT = 1000
 const INDEXER_MAX_PAGES = 10
@@ -101,7 +108,7 @@ export async function readChainBadgeRequests(
     return {
       appId,
       requests: [],
-      notices: ['On-chain badge requests could not be loaded. Showing local requests only.'],
+      notices: [CHAIN_UNAVAILABLE_NOTICE],
     }
   }
 

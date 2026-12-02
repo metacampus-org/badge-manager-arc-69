@@ -14,6 +14,7 @@ import {
   type BadgeIssuanceRecord,
   type BadgeIssuanceRepo,
   type CourseObject,
+  alreadyApprovedError,
   badgeRequestId,
   buildArc69Note,
   validateSessionAsa,
@@ -140,9 +141,8 @@ export async function approveBadgeRequest(deps: BadgeRequestDeps, body: unknown,
   if (course.campusId !== undefined && course.campusId !== campusId) {
     throw new AcademicError(409, 'That course does not belong to this campus')
   }
-  if (await deps.issuances.findByRequest(campusId, requestHash)) {
-    throw new AcademicError(409, 'This badge request is already approved on this campus')
-  }
+  const active = await deps.issuances.findByRequest(campusId, requestHash)
+  if (active) throw alreadyApprovedError(active)
 
   // algod params first: node unavailable → 503, MainNet genesis id/hash → 409. This runs BEFORE the
   // chain read and lookup, so an algod outage is a 503 (not a misleading 404) and nothing is stored.

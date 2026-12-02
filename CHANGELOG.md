@@ -4,6 +4,14 @@ All notable changes to the metaCAMPUS demo repository are listed here.
 
 ## Unreleased
 
+### Badge Manager dashboard on the seal-group issuance APIs
+
+- `/university-admin` now lists on-chain requests per campus from `GET /api/badge-requests?campusId=` and approves with `POST /api/badge-requests/approve`. It shows the unsigned seal group ([0] acfg seal with the ARC-69 note, [1] axfer to the student, [2] afrz), records the signed group's transaction id (`/sealed`), and can release a reserved blank mC Token (`/release`). It no longer calls the old local-storage approve flow. Nothing is signed or sent.
+- `409` (MainNet, no blank mC Token, missing holding, duplicate approve) and `503` (algod down, or the read-only demo) show as clear alerts.
+- A duplicate approve returns a plain `409`: "Already approved" while the seal is pending, or "Already approved and sealed" for a metaBADGE. The response includes `issuanceId` and `status`.
+- DELETE answers say deleting or revoking is "not permitted". The algod-down queue notice no longer says local requests are shown. MainNet's refusal says recovery and reissue are pending next release. `.env.example` has a commented `ALGORAND_NETWORK=testnet` line. The Node text now says Node 24.
+- `check-chain-queue --simulate` checks the seal group (offline by default). With `--live --asa --student`, it runs an algod simulate dry run. Tests: `scripts/admin/check-dashboard-wiring.ts` and `scripts/admin/e2e-badge-dashboard.mjs` (headless Playwright, stubbed issuance API).
+
 ### Neon Postgres adapter
 
 - With `DATABASE_URL` set, the catalog, student, badge-issuance and blank mC Token stores now use Postgres (Neon, `@neondatabase/serverless`) instead of returning 501. SQLite stays the default. The store interfaces are async; SQLite transactions stay atomic. Postgres schema: idempotent DDL plus a `schema_version` table (version 4). Blank mC Token reservation uses `SELECT ... FOR UPDATE SKIP LOCKED`; unique violations (23505) map to the same 409 messages. The same store checks also run on embedded Postgres (PGlite): `node scripts/admin/check-postgres-stores.mjs`.
