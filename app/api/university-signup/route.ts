@@ -252,13 +252,15 @@ export async function POST(request: NextRequest) {
       return NextResponse.json(receivedResponse);
     }
 
-    const universityStore = getUniversityStore()
-
     // Store the pending request (check + insert in one transaction). A unique-index
     // collision or an existing pending row becomes the same 409; the insert has already
     // rolled back, so the notification below is not sent for a loser.
+    // getUniversityStore() is inside the try so a SQLite schema/open failure (for example
+    // duplicate pending rows blocking the unique index) returns the same 500 body as Postgres
+    // ("Failed to create signup request"), not the outer "Internal server error".
     let requestId: number;
     try {
+      const universityStore = getUniversityStore()
       requestId = await universityStore.createSignupRequest({
         walletAddress: null,
         institutionName,

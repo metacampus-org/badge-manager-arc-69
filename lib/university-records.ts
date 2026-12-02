@@ -559,11 +559,24 @@ export const IMPORT_REFUSED_PENDING_EMAIL_DUPLICATES =
   'Refusing to import while pending-email duplicate sets exist (ids only above). No rows were written and the schema was not changed.'
 
 /**
- * CLI report lines for an import result. `dryRun: true` prefixes lines with "DRY RUN: ".
- * A refused real import must call this with `dryRun: false` so the preview is not labelled a dry run.
+ * CLI report lines for an import result.
+ *   - `dryRun: true` prefixes lines with "DRY RUN: " and keeps the usual "inserted" / "skipped" counts.
+ *   - `refused: true` is a real import that did not write: no DRY RUN: prefix, and counts say
+ *     "would insert" / "would skip" instead of "inserted" / "skipped".
+ *   - otherwise (a real import that ran) keeps "inserted" / "skipped" and no prefix.
  */
-export function formatImportReport(r: UniversityImportResult, opts: { dryRun?: boolean } = {}): string[] {
+export function formatImportReport(r: UniversityImportResult, opts: { dryRun?: boolean; refused?: boolean } = {}): string[] {
   const prefix = opts.dryRun ? 'DRY RUN: ' : ''
+  const countsJson = (c: ImportCounts) =>
+    opts.refused
+      ? JSON.stringify({
+          read: c.read,
+          'would insert': c.inserted,
+          'would skip': c.skipped,
+          failed: c.failed,
+          conflicts: c.conflicts,
+        })
+      : JSON.stringify(c)
   const lines: string[] = []
   if (r.wouldCreate) {
     const missing = [
@@ -572,8 +585,8 @@ export function formatImportReport(r: UniversityImportResult, opts: { dryRun?: b
     ].filter(Boolean)
     if (missing.length) lines.push(`${prefix}would-create: ${missing.join(', ')}`)
   }
-  lines.push(`${prefix}sign-ups: ${JSON.stringify(r.signups)}`)
-  lines.push(`${prefix}transcripts: ${JSON.stringify(r.transcripts)}`)
+  lines.push(`${prefix}sign-ups: ${countsJson(r.signups)}`)
+  lines.push(`${prefix}transcripts: ${countsJson(r.transcripts)}`)
   if (r.pendingEmailDuplicates.source.length) {
     lines.push(`${prefix}pending-email duplicate set(s) in the source: ids ${formatPendingEmailDuplicateSets(r.pendingEmailDuplicates.source)}`)
   }

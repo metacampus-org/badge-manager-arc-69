@@ -29,8 +29,9 @@ import {
 
 const require = createRequire(import.meta.url)
 
-function printResult(r: UniversityImportResult, dryRun: boolean) {
-  for (const line of formatImportReport(r, { dryRun })) console.log(line)
+function printResult(r: UniversityImportResult, kind: 'dry-run' | 'refused' | 'real') {
+  const opts = kind === 'dry-run' ? { dryRun: true } : kind === 'refused' ? { refused: true } : {}
+  for (const line of formatImportReport(r, opts)) console.log(line)
 }
 
 function hasProblems(r: UniversityImportResult): boolean {
@@ -70,13 +71,13 @@ async function main() {
     const probe = createPgSqlDbWithoutSchema(pool as never)
     const preview = await importUniversityRecords(probe, source, { dryRun: true })
     if (dryRun) {
-      printResult(preview, true)
+      printResult(preview, 'dry-run')
       if (hasProblems(preview)) process.exitCode = 1
       return
     }
     if (hasProblems(preview) && (preview.pendingEmailDuplicates.source.length || (preview.pendingEmailDuplicates.target && preview.pendingEmailDuplicates.target.length))) {
       // Real import: the preview is not a dry run, so it must not be labelled "DRY RUN: ".
-      printResult(preview, false)
+      printResult(preview, 'refused')
       console.error(IMPORT_REFUSED_PENDING_EMAIL_DUPLICATES)
       process.exitCode = 1
       return
@@ -84,7 +85,7 @@ async function main() {
     const target = createPgSqlDb(pool as never)
     await ensurePostgresSchema(target)
     const r = await importUniversityRecords(target, source)
-    printResult(r, false)
+    printResult(r, 'real')
     if (hasProblems(r)) process.exitCode = 1
   } finally {
     source.close()
