@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server'
-import { getSQLiteService } from '@/lib/sqlite-service'
+import { getUniversityStore } from '@/lib/storage'
 import { algorandClient } from '@/lib/algorand-client'
 import { requireAdminSession } from '@/lib/server-auth'
 
@@ -93,25 +93,34 @@ export async function POST(request: NextRequest) {
       )
     }
 
-    // Get SQLite service instance
-    const sqliteService = getSQLiteService()
+    // Get the university store (SQLite locally, Postgres when DATABASE_URL is set)
+    const universityStore = getUniversityStore()
 
     // Check if transcript exists, create or update accordingly
     let transcript
     try {
-      const existingTranscript = sqliteService.getTranscript(studentAddress)
+      const existingTranscript = await universityStore.getTranscript(studentAddress)
       
       if (existingTranscript) {
         // Add course to existing transcript
-        transcript = sqliteService.addCourse(studentAddress, course)
+        transcript = await universityStore.addCourse(studentAddress, course)
       } else {
-        // Create new transcript with the course
-        transcript = sqliteService.createTranscript({
-          studentAddress,
-          universityAddress,
-          courses: [course],
-          ipfs_cid: undefined
-        })
+        // Create new transcript with the course. If a concurrent request created it first
+        // (unique student address), add the course to that one instead of failing.
+        try {
+          transcript = await universityStore.createTranscript({
+            studentAddress,
+            universityAddress,
+            courses: [course],
+            ipfs_cid: undefined
+          })
+        } catch (createError) {
+          if (createError instanceof Error && createError.message.startsWith('Transcript already exists')) {
+            transcript = await universityStore.addCourse(studentAddress, course)
+          } else {
+            throw createError
+          }
+        }
       }
     } catch (error) {
       console.error('Error updating transcript:', error)

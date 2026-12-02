@@ -4,6 +4,11 @@ All notable changes to the metaCAMPUS demo repository are listed here.
 
 ## Unreleased
 
+### University sign-ups and transcripts on Postgres
+
+- Sign-ups and transcripts now sit behind the async store (`getUniversityStore()`, `lib/university-records.ts`). With `DATABASE_URL` set they use Postgres (Neon); otherwise SQLite as before. Tables `university_signups` and `transcripts` are created under the same advisory lock; Postgres `schema_version` is now 5 (SQLite `user_version` stays 4). API responses are unchanged on both backends; the Resend email behaviour is untouched.
+- `scripts/admin/import-university-records.ts` (`--dry-run`) copies existing SQLite sign-ups and transcripts into Postgres: idempotent, ids kept, one savepoint per row. Checks: `scripts/admin/check-university-records.ts` (SQLite, PGlite, or a local Postgres via `PG_TEST_URL`), also run by `check-postgres-stores.mjs`.
+
 ### Badge Manager dashboard on the seal-group issuance APIs
 
 - `/university-admin` now lists on-chain requests per campus from `GET /api/badge-requests?campusId=` and approves with `POST /api/badge-requests/approve`. It shows the unsigned seal group ([0] acfg seal with the ARC-69 note, [1] axfer to the student, [2] afrz), records the signed group's transaction id (`/sealed`), and can release a reserved blank mC Token (`/release`). It no longer calls the old local-storage approve flow. Nothing is signed or sent.

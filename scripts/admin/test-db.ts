@@ -12,7 +12,9 @@ import type BetterSqlite3 from 'better-sqlite3'
 import { ensureAcademicSchema } from '../../lib/academic-structure'
 import { sqliteSqlDb, singleConnectionPool, type SqlDb, type PgSqlDb } from '../../lib/storage/sql-db'
 import { createPgSqlDb } from '../../lib/storage/postgres'
-import { ensurePostgresSchema, readPostgresSchemaVersion } from '../../lib/storage/postgres-schema'
+import { ensurePostgresSchema, readPostgresSchemaVersion, POSTGRES_SCHEMA_VERSION } from '../../lib/storage/postgres-schema'
+import { ACADEMIC_SCHEMA_VERSION } from '../../lib/academic-structure'
+import { ensureUniversitySqliteSchema } from '../../lib/university-records'
 
 const require = createRequire(import.meta.url)
 
@@ -34,6 +36,9 @@ export interface TestDb {
   close(): Promise<void>
 }
 
+/** Schema version a fresh test DB records: SQLite PRAGMA user_version 4, Postgres schema_version 5 (adds sign-ups and transcripts). */
+export const EXPECTED_SCHEMA_VERSION: number = TEST_BACKEND === 'pglite' ? POSTGRES_SCHEMA_VERSION : ACADEMIC_SCHEMA_VERSION
+
 export function backendLabel(): string {
   return TEST_BACKEND === 'pglite' ? 'Postgres (PGlite, embedded)' : 'SQLite'
 }
@@ -43,6 +48,7 @@ export async function openTestDb(work: string, file = 'metacampus.db'): Promise<
   const Database = require('better-sqlite3') as typeof import('better-sqlite3')
   const raw = new Database(join(work, file))
   ensureAcademicSchema(raw)
+  ensureUniversitySqliteSchema(raw)
   const db = sqliteSqlDb(raw)
   return {
     backend: 'sqlite',

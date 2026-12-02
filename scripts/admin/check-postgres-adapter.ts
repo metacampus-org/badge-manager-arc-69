@@ -27,7 +27,7 @@ import {
 } from '../../lib/storage/sql-db'
 import { Pool } from '@neondatabase/serverless'
 import { createPgSqlDb, NEON_CONNECTION_TIMEOUT_MS, neonPoolConfig } from '../../lib/storage/postgres'
-import { ensurePostgresSchema, readPostgresSchemaVersion, POSTGRES_SCHEMA_STATEMENTS } from '../../lib/storage/postgres-schema'
+import { ensurePostgresSchema, readPostgresSchemaVersion, POSTGRES_SCHEMA_STATEMENTS, POSTGRES_SCHEMA_VERSION } from '../../lib/storage/postgres-schema'
 import {
   createCatalogStore,
   createStudentStore,
@@ -119,15 +119,15 @@ async function main() {
 
     // --- Schema: idempotent, versioned, constraints -------------------------------
     const pg = await openPg()
-    ok((await readPostgresSchemaVersion(pg)) === ACADEMIC_SCHEMA_VERSION && ACADEMIC_SCHEMA_VERSION === 4, 'schema_version table records version 4')
+    ok((await readPostgresSchemaVersion(pg)) === POSTGRES_SCHEMA_VERSION && POSTGRES_SCHEMA_VERSION === 5 && ACADEMIC_SCHEMA_VERSION === 4, 'schema_version table records version 5 (SQLite stays at 4)')
     await ensurePostgresSchema(pg)
     await ensurePostgresSchema(pg)
-    ok((await readPostgresSchemaVersion(pg)) === 4, 'ensurePostgresSchema is idempotent (ran 3 times)')
+    ok((await readPostgresSchemaVersion(pg)) === 5, 'ensurePostgresSchema is idempotent (ran 3 times)')
     const versions = await pg.rawQuery('SELECT CAST(COUNT(*) AS INTEGER) AS n FROM schema_version')
     ok(Number(versions.rows[0].n) === 1, 'schema_version keeps a single row')
     ok(POSTGRES_SCHEMA_STATEMENTS.every((s) => /^\s*CREATE (UNIQUE )?(TABLE|INDEX) IF NOT EXISTS/.test(s)), 'every DDL statement is CREATE ... IF NOT EXISTS')
     const tables = (await pg.rawQuery(`SELECT tablename FROM pg_tables WHERE schemaname = 'public' ORDER BY tablename`)).rows.map((r) => String(r.tablename))
-    ok(['badge_issuances', 'blank_mc_tokens', 'campuses', 'courses', 'departments', 'schema_version', 'students', 'treasury_seeds'].every((t) => tables.includes(t)), 'all store tables exist', tables.join(','))
+    ok(['badge_issuances', 'blank_mc_tokens', 'campuses', 'courses', 'departments', 'schema_version', 'students', 'transcripts', 'treasury_seeds', 'university_signups'].every((t) => tables.includes(t)), 'all store tables exist', tables.join(','))
     const idx = (await pg.rawQuery(`SELECT indexname, indexdef FROM pg_indexes WHERE schemaname = 'public'`)).rows
     const def = (name: string) => String(idx.find((r) => r.indexname === name)?.indexdef ?? '')
     ok(/lower\(code\)/.test(def('ux_campuses_code_active')) && /archivedat IS NULL/i.test(def('ux_campuses_code_active')), 'campus code unique is lower(code) on active rows')

@@ -18,7 +18,7 @@ import { StudentRecordsRepo, parseStudentCsv, validateStudentHash, STUDENT_IMPOR
 import { withCampusScope, campusScopeTokensFor, parseAdminCampusScopes } from '../../lib/admin-campus-scope'
 import { isStudentIdVerifyEnabled, walletLinkedToActiveStudent } from '../../lib/student-id-verify'
 import { createStudentStore, resetPostgresSqlDbForTests } from '../../lib/storage'
-import { backendLabel, openTestDb } from './test-db'
+import { backendLabel, openTestDb, EXPECTED_SCHEMA_VERSION } from './test-db'
 import type { AdminSessionPayload } from '../../lib/admin-session-token'
 
 
@@ -49,7 +49,7 @@ async function main() {
 try {
   console.log(`backend: ${backendLabel()}`)
   const t = await openTestDb(work)
-  ok((await t.schemaVersion()) === ACADEMIC_SCHEMA_VERSION, 'student tables live on the current schema')
+  ok((await t.schemaVersion()) === EXPECTED_SCHEMA_VERSION, 'student tables live on the current schema')
   const tables = await t.tables()
   ok(tables.includes('students') && tables.includes('treasury_seeds'), 'students and treasury_seeds tables exist')
   ok(!('deleteStudent' in new StudentRecordsRepo(t.db)), 'student store has no delete method')

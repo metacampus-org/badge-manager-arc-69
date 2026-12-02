@@ -17,7 +17,7 @@ import {
 } from '../../lib/academic-structure'
 import { isBlockedInReadOnly } from '../../lib/demo-mode'
 import { createCatalogStore, resetPostgresSqlDbForTests } from '../../lib/storage'
-import { backendLabel, openTestDb } from './test-db'
+import { backendLabel, openTestDb, EXPECTED_SCHEMA_VERSION } from './test-db'
 
 const require = createRequire(import.meta.url)
 const Database = require('better-sqlite3') as typeof import('better-sqlite3')
@@ -38,7 +38,7 @@ try {
   console.log(`backend: ${backendLabel()}`)
   const t = await openTestDb(work)
   const version = await t.schemaVersion()
-  ok(version === ACADEMIC_SCHEMA_VERSION, `fresh DB schema version is ${ACADEMIC_SCHEMA_VERSION}`, String(version))
+  ok(version === EXPECTED_SCHEMA_VERSION, `fresh DB schema version is ${EXPECTED_SCHEMA_VERSION}`, String(version))
   const cols = (table: string) => t.columns(table)
   ok((await cols('courses')).includes('archivedAt'), 'courses has archivedAt')
   ok((await cols('campuses')).includes('archivedAt') && (await cols('departments')).includes('archivedAt'), 'campuses and departments have archivedAt')

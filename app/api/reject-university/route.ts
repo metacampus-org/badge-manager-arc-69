@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server'
-import { getSQLiteService } from '@/lib/sqlite-service'
+import { getUniversityStore } from '@/lib/storage'
 import { requireAdminSession } from '@/lib/server-auth'
 
 export async function POST(request: NextRequest) {
@@ -55,13 +55,13 @@ export async function POST(request: NextRequest) {
       )
     }
 
-    // Get SQLite service instance
-    const sqliteService = getSQLiteService()
+    // Get the university store (SQLite locally, Postgres when DATABASE_URL is set)
+    const universityStore = getUniversityStore()
 
     // Get the signup request to verify it exists
     let signupRequest
     try {
-      signupRequest = sqliteService.getSignupRequest(requestIdNum)
+      signupRequest = await universityStore.getSignupRequest(requestIdNum)
       if (!signupRequest) {
         return NextResponse.json(
           { 
@@ -92,9 +92,9 @@ export async function POST(request: NextRequest) {
       )
     }
 
-    // Update signup status to rejected in SQLite with rejection reason
+    // Update signup status to rejected in the database with rejection reason
     try {
-      sqliteService.updateSignupStatus(requestIdNum, 'rejected', reviewedBy, rejectionReason.trim())
+      await universityStore.updateSignupStatus(requestIdNum, 'rejected', reviewedBy, rejectionReason.trim())
     } catch (error) {
       console.error('Error updating signup status:', error)
       return NextResponse.json(

@@ -16,9 +16,15 @@
  *   - PRAGMA user_version is replaced by a one-row schema_version table.
  *
  * Postgres needs no v1→v4 migrations: there has never been an older Postgres schema.
+ *
+ * Version 5 adds the university sign-up and transcript tables (lib/university-records.ts). They
+ * are plain tables with no foreign keys; SQLite keeps ACADEMIC_SCHEMA_VERSION 4 (PRAGMA user_version)
+ * because its sign-up and transcript tables are created outside ensureAcademicSchema.
  */
-import { ACADEMIC_SCHEMA_VERSION } from '../academic-structure'
 import type { PgSqlDb } from './sql-db'
+
+/** schema_version.version on Postgres: 4 = catalog, students, issuances, blank tokens; 5 adds sign-ups and transcripts. */
+export const POSTGRES_SCHEMA_VERSION = 5
 
 /** One statement per entry (PGlite and the extended query protocol run one statement at a time). */
 export const POSTGRES_SCHEMA_STATEMENTS: readonly string[] = [
@@ -145,12 +151,43 @@ export const POSTGRES_SCHEMA_STATEMENTS: readonly string[] = [
     ON badge_issuances (campusId, requestHash) WHERE status != 'released'`,
   `CREATE UNIQUE INDEX IF NOT EXISTS ux_badge_issuances_asa ON badge_issuances (asaId) WHERE status != 'released'`,
   `CREATE INDEX IF NOT EXISTS idx_badge_issuances_campus ON badge_issuances(campusId)`,
+  // University sign-ups and transcripts (same columns as SQLite; courses and verificationDocuments are JSON text).
+  `CREATE TABLE IF NOT EXISTS transcripts (
+    id SERIAL PRIMARY KEY,
+    studentAddress TEXT NOT NULL,
+    universityAddress TEXT NOT NULL,
+    courses TEXT NOT NULL,
+    hash TEXT NOT NULL,
+    ipfs_cid TEXT,
+    createdAt TEXT NOT NULL,
+    updatedAt TEXT NOT NULL
+  )`,
+  `CREATE UNIQUE INDEX IF NOT EXISTS ux_transcripts_student ON transcripts (studentAddress)`,
+  `CREATE TABLE IF NOT EXISTS university_signups (
+    id SERIAL PRIMARY KEY,
+    walletAddress TEXT,
+    institutionName TEXT NOT NULL,
+    contactName TEXT,
+    contactTitle TEXT,
+    contactEmail TEXT NOT NULL,
+    contactPhone TEXT,
+    institutionWebsite TEXT NOT NULL,
+    verificationDocuments TEXT,
+    status TEXT NOT NULL DEFAULT 'pending',
+    submittedAt TEXT NOT NULL,
+    reviewedAt TEXT,
+    reviewedBy TEXT,
+    rejectionReason TEXT
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_signups_wallet ON university_signups(walletAddress)`,
+  `CREATE INDEX IF NOT EXISTS idx_signups_email ON university_signups(lower(contactEmail))`,
+  `CREATE INDEX IF NOT EXISTS idx_signups_status ON university_signups(status)`,
 ]
 
 /** Arbitrary constant key for pg_advisory_xact_lock so concurrent cold starts migrate one at a time. */
 const SCHEMA_LOCK_KEY = 691_604
 
-/** Create the schema if missing and record schema_version = ACADEMIC_SCHEMA_VERSION. Idempotent. */
+/** Create the schema if missing and record schema_version = POSTGRES_SCHEMA_VERSION (never lowers it). Idempotent. */
 export async function ensurePostgresSchema(db: PgSqlDb): Promise<void> {
   await db.transaction(
     async () => {
@@ -160,7 +197,7 @@ export async function ensurePostgresSchema(db: PgSqlDb): Promise<void> {
         `INSERT INTO schema_version (id, version, updatedAt) VALUES (1, ?, ?)
          ON CONFLICT (id) DO UPDATE SET version = EXCLUDED.version, updatedAt = EXCLUDED.updatedAt
          WHERE schema_version.version < EXCLUDED.version`,
-        [ACADEMIC_SCHEMA_VERSION, new Date().toISOString()]
+        [POSTGRES_SCHEMA_VERSION, new Date().toISOString()]
       )
     },
     { skipReady: true }

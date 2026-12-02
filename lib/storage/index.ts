@@ -7,12 +7,13 @@ import type { CatalogStore } from './types'
 import type { StudentStore } from './student-types'
 import { BadgeIssuanceRepo } from '../badge-issuance'
 import { BlankMcTokenRepo } from '../blank-mc-tokens'
+import { UniversityRecordsRepo } from '../university-records'
 import { databaseUrlFromEnv, getPostgresSqlDb } from './postgres'
 
 export type { CatalogStore, CatalogListOptions, Campus, Department, AcademicCourse } from './types'
 export { createPostgresCatalogStore } from './postgres-catalog-store'
 export { createPgSqlDb, createNeonSqlDb, getPostgresSqlDb, resetPostgresSqlDbForTests } from './postgres'
-export { ensurePostgresSchema, readPostgresSchemaVersion, POSTGRES_SCHEMA_STATEMENTS } from './postgres-schema'
+export { ensurePostgresSchema, readPostgresSchemaVersion, POSTGRES_SCHEMA_STATEMENTS, POSTGRES_SCHEMA_VERSION } from './postgres-schema'
 export { singleConnectionPool, sqliteSqlDb, toSqlDb, isUniqueViolation, isForeignKeyViolation } from './sql-db'
 export type { SqlDb, PgPoolLike } from './sql-db'
 export { createSqliteCatalogStore, SqliteCatalogStore } from './sqlite-catalog-store'
@@ -118,4 +119,20 @@ export function getBlankMcTokenStore(): BlankMcTokenRepo {
 
 export function resetBlankMcTokenStoreForTests(): void {
   blankMcTokenStore = null
+}
+
+// University sign-ups and transcripts. Same backend choice: Postgres (shared Neon pool) when DATABASE_URL is set.
+export { UniversityRecordsRepo } from '../university-records'
+let universityStore: UniversityRecordsRepo | null = null
+
+export function getUniversityStore(): UniversityRecordsRepo {
+  if (!universityStore) {
+    const url = databaseUrlFromEnv()
+    universityStore = url ? new UniversityRecordsRepo(getPostgresSqlDb(url)) : getSQLiteService().getUniversityRepo()
+  }
+  return universityStore
+}
+
+export function resetUniversityStoreForTests(): void {
+  universityStore = null
 }

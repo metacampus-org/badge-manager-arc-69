@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server'
-import { getSQLiteService } from '@/lib/sqlite-service'
+import { getUniversityStore } from '@/lib/storage'
 import { requireAdminSession } from '@/lib/server-auth'
 
 /**
@@ -24,11 +24,11 @@ export async function GET(request: NextRequest) {
       )
     }
 
-    const sqliteService = getSQLiteService()
+    const universityStore = getUniversityStore()
 
     let signups
     try {
-      signups = sqliteService.getPendingSignups(statusFilter || undefined)
+      signups = await universityStore.getPendingSignups(statusFilter || undefined)
     } catch (error) {
       console.error('Error fetching signup requests:', error)
       return NextResponse.json(

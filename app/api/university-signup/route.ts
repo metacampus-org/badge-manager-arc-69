@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { getSQLiteService } from '@/lib/sqlite-service';
+import { getUniversityStore } from '@/lib/storage'
 import { isValidEduEmail, EDU_EMAIL_ERROR } from '@/lib/edu-email';
 import { isDemoReadOnly } from '@/lib/demo-mode';
 import { rateLimit, trustedClientIp } from '@/lib/rate-limit';
@@ -252,11 +252,11 @@ export async function POST(request: NextRequest) {
       return NextResponse.json(receivedResponse);
     }
 
-    const sqliteService = getSQLiteService();
+    const universityStore = getUniversityStore()
 
     // Check if there is already a pending request for this .edu email
     try {
-      const existingSignups = sqliteService.getSignupsByEmail(contactEmail);
+      const existingSignups = await universityStore.getSignupsByEmail(contactEmail);
       const pendingSignup = existingSignups.find((signup) => signup.status === 'pending');
 
       if (pendingSignup) {
@@ -280,10 +280,10 @@ export async function POST(request: NextRequest) {
       );
     }
 
-    // Store pending signup request in SQLite
+    // Store pending signup request in the database
     let requestId: number;
     try {
-      requestId = sqliteService.createSignupRequest({
+      requestId = await universityStore.createSignupRequest({
         walletAddress: null,
         institutionName,
         contactName,

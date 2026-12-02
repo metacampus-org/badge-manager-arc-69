@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server'
-import { getSQLiteService } from '@/lib/sqlite-service'
+import { getUniversityStore } from '@/lib/storage'
 import { algorandClient } from '@/lib/algorand-client'
 import { requireAdminSession } from '@/lib/server-auth'
 
@@ -33,13 +33,13 @@ export async function POST(request: NextRequest) {
       )
     }
 
-    // Get SQLite service instance
-    const sqliteService = getSQLiteService()
+    // Get the university store (SQLite locally, Postgres when DATABASE_URL is set)
+    const universityStore = getUniversityStore()
 
     // Get the signup request to verify it exists and get the target wallet
     let signupRequest
     try {
-      signupRequest = sqliteService.getSignupRequest(requestIdNum)
+      signupRequest = await universityStore.getSignupRequest(requestIdNum)
       if (!signupRequest) {
         return NextResponse.json(
           { 
@@ -74,7 +74,7 @@ export async function POST(request: NextRequest) {
     if (!signupRequest.walletAddress) {
       const reviewedBy = auth.email || approverWallet || 'super-admin'
       try {
-        sqliteService.updateSignupStatus(requestIdNum, 'approved', reviewedBy)
+        await universityStore.updateSignupStatus(requestIdNum, 'approved', reviewedBy)
       } catch (error) {
         console.error('Error updating walletless signup status:', error)
         return NextResponse.json(
@@ -218,9 +218,9 @@ export async function POST(request: NextRequest) {
       )
     }
 
-    // Update signup status to approved in SQLite
+    // Update signup status to approved in the database
     try {
-      sqliteService.updateSignupStatus(requestIdNum, 'approved', approverWallet)
+      await universityStore.updateSignupStatus(requestIdNum, 'approved', approverWallet)
     } catch (error) {
       console.error('Error updating signup status:', error)
       return NextResponse.json(

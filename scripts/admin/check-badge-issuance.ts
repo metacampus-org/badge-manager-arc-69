@@ -11,7 +11,7 @@ import { join } from 'node:path'
 import { createRequire } from 'node:module'
 import algosdk from 'algosdk'
 import { AcademicError, AcademicStructureRepo, ACADEMIC_SCHEMA_VERSION } from '../../lib/academic-structure'
-import { backendLabel, openTestDb } from './test-db'
+import { backendLabel, openTestDb, EXPECTED_SCHEMA_VERSION } from './test-db'
 import { StudentRecordsRepo } from '../../lib/student-records'
 import {
   BadgeIssuanceRepo,
@@ -82,7 +82,7 @@ async function main() {
   console.log(`backend: ${backendLabel()}`)
   const t = await openTestDb(work)
   const db = t.db
-  ok((await t.schemaVersion()) === ACADEMIC_SCHEMA_VERSION && ACADEMIC_SCHEMA_VERSION === 4, 'schema is v4')
+  ok((await t.schemaVersion()) === EXPECTED_SCHEMA_VERSION && ACADEMIC_SCHEMA_VERSION === 4, `schema is v${EXPECTED_SCHEMA_VERSION} on this backend (SQLite v4, Postgres v5)`)
   const tables = await t.tables()
   ok(tables.includes('badge_issuances') && tables.includes('blank_mc_tokens'), 'badge_issuances and blank_mc_tokens tables exist')
 

@@ -204,6 +204,9 @@ const CAMEL_COLUMNS = [
   'issuanceId', 'chainVerified', 'recordedAt', 'recordedBy', 'requestHash', 'courseId', 'sessionAsa',
   'hashVerified', 'noteJson', 'sealJson', 'approvedAt', 'approvedBy', 'sealTxId', 'sealedAt', 'sealedBy',
   'sealChainVerified', 'releasedAt', 'releasedBy',
+  'studentAddress', 'universityAddress', 'institutionName', 'contactName', 'contactTitle', 'contactEmail',
+  'contactPhone', 'institutionWebsite', 'verificationDocuments', 'submittedAt', 'reviewedAt', 'reviewedBy',
+  'rejectionReason',
 ]
 const CAMEL_BY_LOWER = new Map(CAMEL_COLUMNS.map((c) => [c.toLowerCase(), c]))
 /** BIGINT columns come back as strings from node-postgres / Neon; the stores use numbers. */
