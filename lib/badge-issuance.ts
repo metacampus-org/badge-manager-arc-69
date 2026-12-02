@@ -200,6 +200,15 @@ export function alreadyApprovedMessage(status: IssuanceStatus | null | undefined
   return 'Already approved: this badge request is waiting for its seal group to be signed. Record the seal, or release the blank mC Token before approving again.'
 }
 
+/** Internal marker: a 409 raised inside the approve transaction that must be re-checked once it has rolled back. */
+type ApproveRaceError = AcademicError & { raceCheck?: true }
+const ALREADY_APPROVED_PLACEHOLDER = 'already approved (race)'
+function raceCheckError(e: AcademicError): ApproveRaceError {
+  const r = e as ApproveRaceError
+  r.raceCheck = true
+  return r
+}
+
 export function alreadyApprovedError(existing: Pick<BadgeIssuanceRecord, 'id' | 'status'> | null): AcademicError {
   return new AcademicError(
     409,
@@ -522,10 +531,14 @@ export class BadgeIssuanceRepo {
    * 409 if the pool has no blank mC Token left.
    *
    * SQLite: the whole transaction holds the database write lock (BEGIN IMMEDIATE). Postgres:
-   * the token row is claimed with SELECT ... FOR UPDATE SKIP LOCKED, so two concurrent
-   * approvals never get the same blank mC Token, and the conditional UPDATE below re-checks
-   * status = 'available'. A concurrent approval of the same request hits the partial unique
-   * index and returns the same 409 as the pre-check.
+   * the transaction first takes pg_advisory_xact_lock keyed on (campus, request hash), so
+   * concurrent approvals of the SAME request run one at a time, and only then re-checks for an
+   * existing issuance. Only after that is a token claimed with SELECT ... FOR UPDATE SKIP LOCKED
+   * (so approvals of different requests never get the same blank mC Token; the conditional
+   * UPDATE below re-checks status = 'available'). A loser therefore never touches the pool.
+   * As a backstop, a unique violation (23505) or a token miss is turned into the "Already
+   * approved" 409 with the winner's issuanceId and status, re-read AFTER the failed Postgres
+   * transaction has rolled back (a statement in an aborted transaction cannot run).
    */
   async approve(input: {
     campusId: number
@@ -543,8 +556,46 @@ export class BadgeIssuanceRepo {
     approvedBy?: string | null
   }): Promise<BadgeIssuanceRecord> {
     assertNotMainnet(input.network)
-    const lockClause = this.db.dialect === 'postgres' ? ' FOR UPDATE SKIP LOCKED' : ''
-    const issuanceId = await this.db.transaction(async (): Promise<number> => {
+    let issuanceId: number
+    try {
+      issuanceId = await this.approveInTransaction(input)
+    } catch (e) {
+      // Backstop: the transaction has rolled back. If the request now has an active issuance (a
+      // concurrent approve won), answer with the plain "Already approved" 409 and its details.
+      if (e instanceof AcademicError && e.status === 409 && (e as ApproveRaceError).raceCheck) {
+        const winner = await this.findByRequest(input.campusId, input.requestHash)
+        if (winner) throw alreadyApprovedError(winner)
+        if (e.message === ALREADY_APPROVED_PLACEHOLDER) {
+          throw new AcademicError(409, alreadyApprovedMessage('seal_queued'))
+        }
+      }
+      throw e
+    }
+    return this.get(issuanceId)
+  }
+
+  private async approveInTransaction(input: {
+    campusId: number
+    requestHash: string
+    studentRowId: number
+    courseId: number
+    sessionAsa: number
+    walletAddress: string
+    issuerAddress: string
+    term: string
+    hashVerified: boolean
+    note: Arc69Note
+    noteJson: string
+    network: string
+    approvedBy?: string | null
+  }): Promise<number> {
+    const postgres = this.db.dialect === 'postgres'
+    const lockClause = postgres ? ' FOR UPDATE SKIP LOCKED' : ''
+    return this.db.transaction(async (): Promise<number> => {
+      if (postgres) {
+        // Serialize per (campus, request) BEFORE claiming a token. Released on commit/rollback.
+        await this.db.get('SELECT pg_advisory_xact_lock(?::int, hashtext(?)) AS locked', [input.campusId, input.requestHash])
+      }
       const active = await this.findByRequest(input.campusId, input.requestHash)
       if (active) throw alreadyApprovedError(active)
       // Prefer chain-verified blank mC Tokens, then the oldest.
@@ -554,7 +605,7 @@ export class BadgeIssuanceRepo {
          ORDER BY chainVerified DESC, id ASC LIMIT 1${lockClause}`,
         [input.campusId, input.issuerAddress]
       )
-      if (!token) throw new AcademicError(409, 'No blank mC Token available; mint more first')
+      if (!token) throw raceCheckError(new AcademicError(409, 'No blank mC Token available; mint more first'))
       const seal = buildUnsignedSealGroup({
         issuer: input.issuerAddress,
         student: input.walletAddress,
@@ -588,17 +639,16 @@ export class BadgeIssuanceRepo {
           ]
         )
       } catch (e) {
-        if (isUniqueViolation(e)) throw alreadyApprovedError(null)
+        if (isUniqueViolation(e)) throw raceCheckError(new AcademicError(409, ALREADY_APPROVED_PLACEHOLDER))
         throw e
       }
       const upd = await this.db.run(
         `UPDATE blank_mc_tokens SET status = 'reserved', issuanceId = ? WHERE id = ? AND status = 'available'`,
         [newId, token.id]
       )
-      if (upd.changes !== 1) throw new AcademicError(409, 'No blank mC Token available; mint more first')
+      if (upd.changes !== 1) throw raceCheckError(new AcademicError(409, 'No blank mC Token available; mint more first'))
       return newId
     })
-    return this.get(issuanceId)
   }
 
   /** Record the transaction id of the human-signed seal group. The reserved blank mC Token becomes a metaBADGE. */

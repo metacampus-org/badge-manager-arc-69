@@ -77,6 +77,8 @@ export const issuanceUrls = {
   release: (id: number) => `/api/badge-requests/${id}/release`,
 } as const
 
+export const GENERIC_ERROR_MESSAGE = "Something went wrong. Try again."
+
 export class IssuanceApiError extends Error {
   constructor(public status: number | null, message: string, public details: Record<string, unknown> = {}) {
     super(message)
@@ -159,7 +161,9 @@ export const TX_ID_PATTERN = /^[A-Z2-7]{52}$/
 /** Title + message for an issuance API error, so 409 and 503 read clearly on the dashboard. */
 export function describeIssuanceError(error: unknown): { status: number | null; title: string; message: string } {
   if (!(error instanceof IssuanceApiError)) {
-    return { status: null, title: "Something went wrong", message: error instanceof Error ? error.message : String(error) }
+    // Never show a raw error message (it may carry URLs or internals); the cause goes to the console only.
+    if (typeof console !== "undefined") console.error("[issuance-client] unexpected error:", error)
+    return { status: null, title: "Something went wrong", message: GENERIC_ERROR_MESSAGE }
   }
   const { status, message, details } = error
   let title: string

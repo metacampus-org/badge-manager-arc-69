@@ -37,5 +37,5 @@ export async function POST(request: NextRequest, { params }: Ctx) {
 }
 
 export async function DELETE(request: NextRequest) {
-  return studentMethodNotAllowed(request, 'Deleting or revoking a metaBADGE is not permitted.', 'POST')
+  return studentMethodNotAllowed(request, 'Deleting is not permitted.', 'POST')
 }

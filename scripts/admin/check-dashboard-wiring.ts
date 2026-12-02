@@ -8,6 +8,7 @@
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import {
+  GENERIC_ERROR_MESSAGE,
   IssuanceApiError,
   STAGE_LABEL,
   approveBody,
@@ -58,6 +59,22 @@ async function main() {
   ok(/metaBADGE/.test(page) && /blank mC Token/.test(page) && /metaBADGES/.test(page), 'dashboard says blank mC Token before the seal and metaBADGE after it (brand spelling metaBADGES)')
   ok(/\[0\] acfg seal with the ARC-69 note, \[1\] axfer to the student, \[2\] afrz/.test(page), 'dashboard explains the seal group order [acfg, axfer, afrz]')
   ok(!/signTransaction|signTxn|sendRawTransaction|\.send\(|peraWallet|deflyWallet|mnemonic/i.test(page), 'dashboard never signs or sends a transaction')
+
+  // --- User-visible wording: plain "Deleting is not permitted.", no revocation words ----------
+  const routeId = readFileSync(join(ROOT, 'app', 'api', 'badge-requests', '[id]', 'route.ts'), 'utf8')
+  const routeSealed = readFileSync(join(ROOT, 'app', 'api', 'badge-requests', '[id]', 'sealed', 'route.ts'), 'utf8')
+  const routeRelease = readFileSync(join(ROOT, 'app', 'api', 'badge-requests', '[id]', 'release', 'route.ts'), 'utf8')
+  const clientSrc = readFileSync(join(ROOT, 'lib', 'issuance-client.ts'), 'utf8')
+  ok(routeId.includes("'Deleting is not permitted.'") && routeSealed.includes("'Deleting is not permitted.'"), 'the [id] and sealed DELETE routes say "Deleting is not permitted."')
+  ok(page.includes('Deleting is not permitted.'), 'the dashboard says "Deleting is not permitted."')
+  const revokeWords = /revok|revocab/i
+  ok(![page, clientSrc, routeId, routeSealed, routeRelease].some((t) => t.split('\n').filter((l) => !/^\s*(\/\/|\*|\/\*)/.test(l)).some((l) => revokeWords.test(l))), 'no revocation words in user-visible text (dashboard, client, badge-request routes)')
+
+  // --- Unexpected errors never show their raw message ------------------------------
+  const rawErr = describeIssuanceError(new Error('connect ECONNREFUSED 192.0.2.10:8080 secret=abc'))
+  ok(rawErr.status === null && rawErr.message === GENERIC_ERROR_MESSAGE && rawErr.message === 'Something went wrong. Try again.' && !/ECONNREFUSED|192\.0\.2\.10|secret/.test(rawErr.title + rawErr.message), 'a non-API Error shows the generic message, never its raw text')
+  const rawStr = describeIssuanceError('boom: postgres://user:pw@host/db')
+  ok(rawStr.message === GENERIC_ERROR_MESSAGE && !/postgres|pw@/.test(rawStr.message), 'a thrown string shows the generic message too')
 
   // --- URLs and request bodies -------------------------------------------------------
   ok(issuanceUrls.list(3) === '/api/badge-requests?campusId=3' && issuanceUrls.approve === '/api/badge-requests/approve', 'list and approve URLs')

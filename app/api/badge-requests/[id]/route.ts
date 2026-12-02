@@ -20,5 +20,5 @@ export async function GET(request: NextRequest, { params }: Ctx) {
 }
 
 export async function DELETE(request: NextRequest) {
-  return studentMethodNotAllowed(request, 'Deleting or revoking a badge is not permitted.', 'GET')
+  return studentMethodNotAllowed(request, 'Deleting is not permitted.', 'GET')
 }

@@ -451,7 +451,7 @@ export default function AdminDashboard() {
               <CardTitle>Badge Requests</CardTitle>
               <CardDescription>
                 On-chain requests from mC Wallet for this campus ({filtered.length} shown). Approve, then sign the seal group in
-                the Treasury wallet and record its transaction id. Badges are never revocable; deleting is not permitted.
+                the Treasury wallet and record its transaction id. Deleting is not permitted.
               </CardDescription>
             </CardHeader>
             <CardContent>
