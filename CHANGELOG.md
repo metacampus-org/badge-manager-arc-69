@@ -11,7 +11,7 @@ All notable changes to the metaCAMPUS demo repository are listed here.
 - A duplicate approve returns a plain `409`: "Already approved" while the seal is pending, or "Already approved and sealed" for a metaBADGE. The response includes `issuanceId` and `status`.
 - Concurrent approves of the same request on Postgres are serialized per request (`pg_advisory_xact_lock` on campus + request hash) before a blank mC Token is claimed, so every loser gets the "Already approved" `409` with the winner's `issuanceId` and `status`, never "No blank mC Token available". A unique violation or token miss is re-read after rollback. Regression: `scripts/admin/check-approve-concurrency.ts` (100 rounds, 5 to 10 concurrent approves; SQLite, PGlite, or a local Postgres via `PG_TEST_URL`).
 - DELETE answers say "Deleting is not permitted." The algod-down queue notice no longer says local requests are shown. MainNet's refusal says recovery and reissue are pending next release. `.env.example` has a commented `ALGORAND_NETWORK=testnet` line. The Node text now says Node 24.
-- `check-chain-queue --simulate` checks the seal group (offline by default). With `--live --asa --student`, it runs an algod simulate dry run. Tests: `scripts/admin/check-dashboard-wiring.ts` and `scripts/admin/e2e-badge-dashboard.mjs` (headless Playwright, stubbed issuance API).
+- `check-chain-queue --simulate` checks the seal group (offline by default). With `--live --asa --student`, it runs an algod simulate dry run. Tests: `scripts/admin/check-dashboard-wiring.ts` and `scripts/admin/e2e-badge-dashboard.mjs` (headless Playwright via `PLAYWRIGHT_CORE`; Playwright is not a repo dependency; stubbed issuance API).
 
 ### Neon Postgres adapter
 
