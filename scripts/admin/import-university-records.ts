@@ -19,30 +19,18 @@ import { Pool } from '@neondatabase/serverless'
 import { defaultSqlitePath } from '../../lib/sqlite-path'
 import { createPgSqlDb, createPgSqlDbWithoutSchema, databaseUrlFromEnv, neonPoolConfig } from '../../lib/storage/postgres'
 import { ensurePostgresSchema } from '../../lib/storage/postgres-schema'
-import { formatPendingEmailDuplicateSets, importUniversityRecords } from '../../lib/university-records'
-import type { UniversityImportResult } from '../../lib/university-records'
+import {
+  formatImportReport,
+  IMPORT_REFUSED_PENDING_EMAIL_DUPLICATES,
+  importUniversityRecords,
+  type UniversityImportResult,
+} from '../../lib/university-records'
+
 
 const require = createRequire(import.meta.url)
 
 function printResult(r: UniversityImportResult, dryRun: boolean) {
-  const prefix = dryRun ? 'DRY RUN: ' : ''
-  if (r.wouldCreate) {
-    const missing = [
-      r.wouldCreate.university_signups ? 'university_signups' : '',
-      r.wouldCreate.transcripts ? 'transcripts' : '',
-    ].filter(Boolean)
-    if (missing.length) console.log(`${prefix}would-create: ${missing.join(', ')}`)
-  }
-  console.log(`${prefix}sign-ups: ${JSON.stringify(r.signups)}`)
-  console.log(`${prefix}transcripts: ${JSON.stringify(r.transcripts)}`)
-  if (r.pendingEmailDuplicates.source.length) {
-    console.log(`${prefix}pending-email duplicate set(s) in the source: ids ${formatPendingEmailDuplicateSets(r.pendingEmailDuplicates.source)}`)
-  }
-  if (r.pendingEmailDuplicates.target && r.pendingEmailDuplicates.target.length) {
-    console.log(`${prefix}pending-email duplicate set(s) in the target: ids ${formatPendingEmailDuplicateSets(r.pendingEmailDuplicates.target)}`)
-  }
-  for (const c of r.conflicts) console.log(`${dryRun ? 'DRY RUN: ' : ''}conflict: ${c}`)
-  for (const f of r.failures) console.log(`failed: ${f}`)
+  for (const line of formatImportReport(r, { dryRun })) console.log(line)
 }
 
 function hasProblems(r: UniversityImportResult): boolean {
@@ -87,8 +75,9 @@ async function main() {
       return
     }
     if (hasProblems(preview) && (preview.pendingEmailDuplicates.source.length || (preview.pendingEmailDuplicates.target && preview.pendingEmailDuplicates.target.length))) {
-      printResult(preview, true)
-      console.error('Refusing to import while pending-email duplicate sets exist (ids only above). No rows were written and the schema was not changed.')
+      // Real import: the preview is not a dry run, so it must not be labelled "DRY RUN: ".
+      printResult(preview, false)
+      console.error(IMPORT_REFUSED_PENDING_EMAIL_DUPLICATES)
       process.exitCode = 1
       return
     }

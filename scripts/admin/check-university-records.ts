@@ -10,10 +10,11 @@
  * Never reads DATABASE_URL. Fake data only (example.edu). No email is sent; nothing is signed.
  */
 import { createHash } from 'node:crypto'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import type Database from 'better-sqlite3'
 import {
   UniversityRecordsRepo,
@@ -21,6 +22,8 @@ import {
   ensureUniversitySqliteSchema,
   importUniversityRecords,
   formatPendingEmailDuplicateSets,
+  formatImportReport,
+  IMPORT_REFUSED_PENDING_EMAIL_DUPLICATES,
 } from '../../lib/university-records'
 import { createPgSqlDbWithoutSchema } from '../../lib/storage/postgres'
 import { sqliteSqlDb, singleConnectionPool } from '../../lib/storage/sql-db'
@@ -282,6 +285,22 @@ async function main() {
   // Real import must refuse to write when those sets exist.
   const refused = await importUniversityRecords(sqliteSqlDb(dupTgtRaw), dupSrc)
   ok(refused.signups.inserted === 0 && refused.pendingEmailDuplicates.source.length === 2 && (dupTgtRaw.prepare('SELECT COUNT(*) AS n FROM university_signups').get() as { n: number }).n === 5, 'import writes nothing when pending-email duplicate sets exist')
+  const refuseLines = formatImportReport(refused, { dryRun: false })
+  const dryLines = formatImportReport(dupDry, { dryRun: true })
+  ok(
+    refuseLines.every((l) => !l.includes('DRY RUN:')) &&
+      refuseLines.some((l) => l === 'pending-email duplicate set(s) in the source: ids 11, 12; 20, 21, 22') &&
+      refuseLines.some((l) => l === 'pending-email duplicate set(s) in the target: ids 3, 4; 7, 8, 9') &&
+      !IMPORT_REFUSED_PENDING_EMAIL_DUPLICATES.includes('DRY RUN:'),
+    'a refused real import report has no DRY RUN: prefix (ids only, no emails)',
+    refuseLines.join('\n')
+  )
+  ok(
+    dryLines.every((l) => l.startsWith('DRY RUN: ')) && dryLines.some((l) => l.includes('pending-email duplicate set(s) in the source')),
+    '--dry-run still prefixes every report line with DRY RUN:'
+  )
+  const cliSrc = readFileSync(join(dirname(fileURLToPath(import.meta.url)), 'import-university-records.ts'), 'utf8')
+  ok(/printResult\(preview, false\)/.test(cliSrc) && !IMPORT_REFUSED_PENDING_EMAIL_DUPLICATES.includes('DRY RUN:'), 'the CLI refuses a real import with printResult(preview, false)')
 
   // ensureUniversitySqliteSchema fails loudly on existing duplicates, deletes nothing, skips no index by deleting rows.
   const beforeIds = (dupTgtRaw.prepare('SELECT id FROM university_signups ORDER BY id').all() as Array<{ id: number }>).map((r) => r.id)

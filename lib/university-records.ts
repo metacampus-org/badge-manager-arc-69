@@ -554,6 +554,37 @@ export function differingImportFields(
 
 const asParam = (v: unknown) => (v === undefined || v === null ? null : typeof v === 'number' || typeof v === 'string' ? v : String(v))
 
+/** Message printed when a real (non-dry-run) import is refused because of pending-email duplicates. */
+export const IMPORT_REFUSED_PENDING_EMAIL_DUPLICATES =
+  'Refusing to import while pending-email duplicate sets exist (ids only above). No rows were written and the schema was not changed.'
+
+/**
+ * CLI report lines for an import result. `dryRun: true` prefixes lines with "DRY RUN: ".
+ * A refused real import must call this with `dryRun: false` so the preview is not labelled a dry run.
+ */
+export function formatImportReport(r: UniversityImportResult, opts: { dryRun?: boolean } = {}): string[] {
+  const prefix = opts.dryRun ? 'DRY RUN: ' : ''
+  const lines: string[] = []
+  if (r.wouldCreate) {
+    const missing = [
+      r.wouldCreate.university_signups ? 'university_signups' : '',
+      r.wouldCreate.transcripts ? 'transcripts' : '',
+    ].filter(Boolean)
+    if (missing.length) lines.push(`${prefix}would-create: ${missing.join(', ')}`)
+  }
+  lines.push(`${prefix}sign-ups: ${JSON.stringify(r.signups)}`)
+  lines.push(`${prefix}transcripts: ${JSON.stringify(r.transcripts)}`)
+  if (r.pendingEmailDuplicates.source.length) {
+    lines.push(`${prefix}pending-email duplicate set(s) in the source: ids ${formatPendingEmailDuplicateSets(r.pendingEmailDuplicates.source)}`)
+  }
+  if (r.pendingEmailDuplicates.target && r.pendingEmailDuplicates.target.length) {
+    lines.push(`${prefix}pending-email duplicate set(s) in the target: ids ${formatPendingEmailDuplicateSets(r.pendingEmailDuplicates.target)}`)
+  }
+  for (const c of r.conflicts) lines.push(`${prefix}conflict: ${c}`)
+  for (const f of r.failures) lines.push(`failed: ${f}`)
+  return lines
+}
+
 /**
  * Copy sign-ups and transcripts from an existing SQLite database into `target`, keeping their ids
  * (request ids appear in emails). Safe to run repeatedly: identical existing rows (same id) are
@@ -565,6 +596,7 @@ const asParam = (v: unknown) => (v === undefined || v === null ? null : typeof v
  * it sets `wouldCreate`. It also reports pending-email duplicate sets in the source and, when the
  * target tables already exist, in the target (row ids only, no emails).
  */
+
 export async function importUniversityRecords(
   target: SqlDb,
   source: Database.Database,
