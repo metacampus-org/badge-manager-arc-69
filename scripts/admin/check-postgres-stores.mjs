@@ -13,6 +13,7 @@ const checks = [
   'scripts/admin/check-students.ts',
   'scripts/admin/check-badge-issuance.ts',
   'scripts/admin/check-university-records.ts',
+  'scripts/admin/check-signup-concurrency.ts',
   'scripts/admin/check-postgres-adapter.ts',
 ]
 

@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { getUniversityStore } from '@/lib/storage'
+import { getUniversityStore, PendingSignupExistsError } from '@/lib/storage'
 import { isValidEduEmail, EDU_EMAIL_ERROR } from '@/lib/edu-email';
 import { isDemoReadOnly } from '@/lib/demo-mode';
 import { rateLimit, trustedClientIp } from '@/lib/rate-limit';
@@ -254,33 +254,9 @@ export async function POST(request: NextRequest) {
 
     const universityStore = getUniversityStore()
 
-    // Check if there is already a pending request for this .edu email
-    try {
-      const existingSignups = await universityStore.getSignupsByEmail(contactEmail);
-      const pendingSignup = existingSignups.find((signup) => signup.status === 'pending');
-
-      if (pendingSignup) {
-        return NextResponse.json(
-          {
-            success: false,
-            error: 'A pending signup request already exists for this .edu email address',
-            existingRequestId: pendingSignup.id,
-          },
-          { status: 409 }
-        );
-      }
-    } catch (error) {
-      console.error('Error checking existing signups:', error);
-      return NextResponse.json(
-        {
-          success: false,
-          error: 'Failed to check existing signup requests',
-        },
-        { status: 500 }
-      );
-    }
-
-    // Store pending signup request in the database
+    // Store the pending request (check + insert in one transaction). A unique-index
+    // collision or an existing pending row becomes the same 409; the insert has already
+    // rolled back, so the notification below is not sent for a loser.
     let requestId: number;
     try {
       requestId = await universityStore.createSignupRequest({
@@ -294,6 +270,16 @@ export async function POST(request: NextRequest) {
         verificationDocuments,
       });
     } catch (error) {
+      if (error instanceof PendingSignupExistsError) {
+        return NextResponse.json(
+          {
+            success: false,
+            error: 'A pending signup request already exists for this .edu email address',
+            existingRequestId: error.existingRequestId,
+          },
+          { status: 409 }
+        );
+      }
       console.error('Error creating signup request:', error);
       return NextResponse.json(
         {

@@ -15,7 +15,15 @@ import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type Database from 'better-sqlite3'
-import { UniversityRecordsRepo, ensureUniversitySqliteSchema, importUniversityRecords } from '../../lib/university-records'
+import {
+  UniversityRecordsRepo,
+  PendingSignupExistsError,
+  ensureUniversitySqliteSchema,
+  importUniversityRecords,
+  formatPendingEmailDuplicateSets,
+} from '../../lib/university-records'
+import { createPgSqlDbWithoutSchema } from '../../lib/storage/postgres'
+import { sqliteSqlDb, singleConnectionPool } from '../../lib/storage/sql-db'
 import { createPgSqlDb } from '../../lib/storage/postgres'
 import { ensurePostgresSchema, readPostgresSchemaVersion, POSTGRES_SCHEMA_VERSION } from '../../lib/storage/postgres-schema'
 import { isUniqueViolation, type SqlDb, type PgSqlDb } from '../../lib/storage/sql-db'
@@ -155,8 +163,21 @@ async function main() {
   const cr = await Promise.allSettled(Array.from({ length: 6 }, () => repo.createTranscript({ studentAddress: 'STUDENT3', universityAddress: 'U', courses: [course(1)] })))
   ok(cr.filter((r) => r.status === 'fulfilled').length === 1 && cr.filter((r): r is PromiseRejectedResult => r.status === 'rejected').every((r) => /^Transcript already exists for student address: STUDENT3$/.test(String(r.reason?.message))), '6 concurrent creates for one student: one wins, the rest get the unique-violation message')
 
+  const firstPending = await repo.createSignupRequest(signup(200, { contactEmail: 'same@example.edu' }))
+  const secondMsg = await throwsMsg(() => repo.createSignupRequest(signup(201, { contactEmail: 'SAME@example.edu' })))
+  ok(secondMsg === 'A pending signup request already exists for this .edu email address', 'second pending sign-up for the same email is refused')
+  try {
+    await repo.createSignupRequest(signup(201, { contactEmail: 'same@example.edu' }))
+    ok(false, 'duplicate pending should throw PendingSignupExistsError')
+  } catch (e) {
+    ok(e instanceof PendingSignupExistsError && e.existingRequestId === firstPending, 'PendingSignupExistsError carries existingRequestId')
+  }
+  await repo.updateSignupStatus(firstPending, 'approved', 'admin@example.edu')
+  const afterApprove = await repo.createSignupRequest(signup(202, { contactEmail: 'same@example.edu' }))
+  ok(afterApprove !== firstPending && (await repo.getSignupRequest(afterApprove))!.status === 'pending', 'after approve, a new pending sign-up for the same email is allowed')
+
   const stats = await repo.getStats()
-  ok(stats.transcripts === 3 && stats.signups === 11 && stats.pendingSignups === 8, 'getStats', JSON.stringify(stats))
+  ok(stats.transcripts === 3 && stats.signups === 13 && stats.pendingSignups === 9, 'getStats', JSON.stringify(stats))
 
   // ---- import from an existing SQLite database -------------------------------------
   const Database = require('better-sqlite3') as typeof import('better-sqlite3')
@@ -180,26 +201,115 @@ async function main() {
 
   const dry = await importUniversityRecords(db, src, { dryRun: true })
   ok(dry.dryRun && dry.signups.read === 3 && dry.transcripts.read === 2 && (await repo.getSignupRequest(5000)) === null, 'import dry run: reports counts, writes nothing', JSON.stringify({ s: dry.signups, t: dry.transcripts }))
+  ok(dry.transcripts.inserted === 1 && dry.transcripts.conflicts === 1 && dry.conflicts.some((c) => /transcripts id 7001: studentAddress already held by id /.test(c) && !/@/.test(c) && !/STUDENT1/.test(c)), 'dry run reports a studentAddress conflict by id, no PII')
   const imp = await importUniversityRecords(db, src)
   ok(imp.signups.inserted === 2 && imp.signups.failed === 1 && imp.signups.skipped === 0, 'import: 2 sign-ups inserted, the bad row reported (savepoint per row), none lost', JSON.stringify(imp.signups))
-  ok(imp.transcripts.inserted === 1 && imp.transcripts.skipped === 1 && imp.transcripts.failed === 0, 'import: 1 transcript inserted, the duplicate student address skipped', JSON.stringify(imp.transcripts))
+  ok(imp.transcripts.inserted === 1 && imp.transcripts.conflicts === 1 && imp.transcripts.failed === 0 && imp.conflicts.some((c) => /transcripts id 7001/.test(c)), 'import: 1 transcript inserted, the existing student address is a conflict (not overwritten)', JSON.stringify({ t: imp.transcripts, c: imp.conflicts }))
   ok(imp.failures.length === 1 && /university_signups id 5002/.test(imp.failures[0]), 'import: the failure names the table and id only')
   const old = (await repo.getSignupRequest(5000))!
   ok(old.institutionName === 'Old University A' && old.status === 'approved' && old.contactName === null && JSON.stringify(old.verificationDocuments) === '["x.pdf"]', 'import keeps ids and fields; missing contact columns become null')
   ok((await repo.getTranscript('OLDSTUDENT'))!.id === 7000 && (await repo.getTranscript('STUDENT1'))!.hash !== 'h-dup', 'import keeps transcript ids and never overwrites an existing student')
   const again = await importUniversityRecords(db, src)
-  ok(again.signups.inserted === 0 && again.signups.skipped === 2 && again.signups.failed === 1 && again.transcripts.inserted === 0 && again.transcripts.skipped === 2, 're-running the import is idempotent (nothing new inserted)', JSON.stringify({ s: again.signups, t: again.transcripts }))
+  ok(again.signups.inserted === 0 && again.signups.skipped === 2 && again.signups.failed === 1 && again.transcripts.inserted === 0 && again.transcripts.skipped === 1 && again.transcripts.conflicts === 1, 're-running the import is idempotent (identical rows skipped, the studentAddress clash stays a conflict)', JSON.stringify({ s: again.signups, t: again.transcripts }))
   const nextId = await repo.createSignupRequest(signup(900))
   ok(nextId > 5001, 'new sign-ups get ids after the imported ones (sequence advanced)', String(nextId))
+
+  // Same-id content conflict: do not overwrite, name the fields, no values.
+  const clashSrc: Database.Database = new Database(join(work, 'clash.db'))
+  clashSrc.exec(`CREATE TABLE university_signups (id INTEGER PRIMARY KEY, walletAddress TEXT, institutionName TEXT, contactEmail TEXT, institutionWebsite TEXT, verificationDocuments TEXT, status TEXT, submittedAt TEXT, reviewedAt TEXT, reviewedBy TEXT, rejectionReason TEXT, contactName TEXT, contactTitle TEXT, contactPhone TEXT);
+    CREATE TABLE transcripts (id INTEGER PRIMARY KEY, studentAddress TEXT, universityAddress TEXT, courses TEXT, hash TEXT, ipfs_cid TEXT, createdAt TEXT, updatedAt TEXT);`)
+  clashSrc.prepare(`INSERT INTO university_signups (id, institutionName, contactEmail, institutionWebsite, status, submittedAt) VALUES (5000, 'Different Name', 'a@old.example.edu', 'https://old.example.edu', 'approved', '2026-01-01T00:00:00.000Z')`).run()
+  const clashDry = await importUniversityRecords(db, clashSrc, { dryRun: true })
+  ok(clashDry.signups.conflicts === 1 && clashDry.conflicts.some((c) => /university_signups id 5000: fields differ \((?:[a-zA-Z]+, )*institutionName/.test(c)) && !/Different Name/.test(clashDry.conflicts.join(' ')) && !/a@old/.test(clashDry.conflicts.join(' ')), 'dry run reports a same-id content conflict by field names, no PII', clashDry.conflicts.join(' | '))
+  const beforeName = (await repo.getSignupRequest(5000))!.institutionName
+  const clashImp = await importUniversityRecords(db, clashSrc)
+  ok(clashImp.signups.conflicts === 1 && (await repo.getSignupRequest(5000))!.institutionName === beforeName, 'real import does not overwrite a conflicting same-id row')
+  clashSrc.close()
+
+  // --dry-run against a target with no tables: would-create, no schema written.
+  const emptyFile = join(work, 'empty-target.db')
+  const emptyRaw: Database.Database = new Database(emptyFile)
+  const emptyDb = sqliteSqlDb(emptyRaw)
+  const would = await importUniversityRecords(emptyDb, src, { dryRun: true })
+  ok(!!(would.wouldCreate?.university_signups && would.wouldCreate?.transcripts && would.signups.inserted === 3 && would.transcripts.inserted === 2), 'dry run on a missing schema reports would-create and would-insert', JSON.stringify(would.wouldCreate))
+  const emptyTables = (emptyRaw.prepare(`SELECT name FROM sqlite_master WHERE type = 'table'`).all() as Array<{ name: string }>).map((r) => r.name)
+  ok(emptyTables.length === 0, 'dry run does not create SQLite tables', emptyTables.join(','))
+  emptyRaw.close()
+
+  if (db.dialect === 'postgres') {
+    const { PGlite } = await import('@electric-sql/pglite')
+    const barePg = new PGlite()
+    const bareDb = createPgSqlDbWithoutSchema(singleConnectionPool(barePg))
+    const wouldPg = await importUniversityRecords(bareDb, src, { dryRun: true })
+    ok(!!(wouldPg.wouldCreate?.university_signups && wouldPg.wouldCreate?.transcripts), 'dry run on an unmigrated Postgres reports would-create')
+    ok((await readPostgresSchemaVersion(bareDb)) === 0, 'dry run does not create schema_version or run migrations on Postgres')
+    const bareTables = (await bareDb.rawQuery(`SELECT tablename FROM pg_tables WHERE schemaname = 'public'`)).rows
+    ok(bareTables.length === 0, 'dry run creates no Postgres tables', bareTables.map((r) => String(r.tablename)).join(','))
+    await bareDb.close()
+  }
+
+  // Pending-email duplicate sets: source and target, ids only, no emails. The target is a
+  // SQLite file without the unique index, so the rows can exist (the v5-style leftover case).
+  const dupWork = mkdtempSync(join(tmpdir(), 'mc-univ-dups-'))
+  const dupSrc: Database.Database = new Database(join(dupWork, 'src.db'))
+  const dupTgtRaw: Database.Database = new Database(join(dupWork, 'tgt.db'))
+  const signupDDL = `CREATE TABLE university_signups (id INTEGER PRIMARY KEY, walletAddress TEXT, institutionName TEXT, contactName TEXT, contactTitle TEXT, contactEmail TEXT, contactPhone TEXT, institutionWebsite TEXT, verificationDocuments TEXT, status TEXT, submittedAt TEXT, reviewedAt TEXT, reviewedBy TEXT, rejectionReason TEXT);
+    CREATE TABLE transcripts (id INTEGER PRIMARY KEY, studentAddress TEXT, universityAddress TEXT, courses TEXT, hash TEXT, ipfs_cid TEXT, createdAt TEXT, updatedAt TEXT);`
+  dupSrc.exec(signupDDL)
+  dupTgtRaw.exec(signupDDL)
+  const put = (dbx: Database.Database, id: number, email: string) =>
+    dbx.prepare(`INSERT INTO university_signups (id, institutionName, contactEmail, institutionWebsite, status, submittedAt) VALUES (?, 'U', ?, 'https://example.edu', 'pending', '2026-01-01T00:00:00.000Z')`).run(id, email)
+  put(dupSrc, 11, 'one@example.edu')
+  put(dupSrc, 12, 'ONE@example.edu')
+  put(dupSrc, 20, 'two@example.edu')
+  put(dupSrc, 21, 'two@example.edu')
+  put(dupSrc, 22, 'two@example.edu')
+  put(dupTgtRaw, 3, 'tgt@example.edu')
+  put(dupTgtRaw, 4, 'TGT@example.edu')
+  put(dupTgtRaw, 7, 'other@example.edu')
+  put(dupTgtRaw, 8, 'other@example.edu')
+  put(dupTgtRaw, 9, 'other@example.edu')
+  const dupDry = await importUniversityRecords(sqliteSqlDb(dupTgtRaw), dupSrc, { dryRun: true })
+  ok(
+    JSON.stringify(dupDry.pendingEmailDuplicates.source) === JSON.stringify([[11, 12], [20, 21, 22]]) &&
+      JSON.stringify(dupDry.pendingEmailDuplicates.target) === JSON.stringify([[3, 4], [7, 8, 9]]),
+    'dry run reports pending-email duplicate sets from source and target as grouped ids',
+    JSON.stringify(dupDry.pendingEmailDuplicates)
+  )
+  const dupText = `${formatPendingEmailDuplicateSets(dupDry.pendingEmailDuplicates.source)} ${formatPendingEmailDuplicateSets(dupDry.pendingEmailDuplicates.target ?? [])} ${JSON.stringify(dupDry)}`
+  ok(!/@/.test(dupText) && !/example\.edu/.test(dupText), 'duplicate-set reporting never includes emails')
+  ok((dupTgtRaw.prepare('SELECT COUNT(*) AS n FROM university_signups').get() as { n: number }).n === 5, 'dry run does not alter target duplicate rows')
+  // Real import must refuse to write when those sets exist.
+  const refused = await importUniversityRecords(sqliteSqlDb(dupTgtRaw), dupSrc)
+  ok(refused.signups.inserted === 0 && refused.pendingEmailDuplicates.source.length === 2 && (dupTgtRaw.prepare('SELECT COUNT(*) AS n FROM university_signups').get() as { n: number }).n === 5, 'import writes nothing when pending-email duplicate sets exist')
+
+  // ensureUniversitySqliteSchema fails loudly on existing duplicates, deletes nothing, skips no index by deleting rows.
+  const beforeIds = (dupTgtRaw.prepare('SELECT id FROM university_signups ORDER BY id').all() as Array<{ id: number }>).map((r) => r.id)
+  const msg = await throwsMsg(async () => {
+    ensureUniversitySqliteSchema(dupTgtRaw)
+  })
+  const afterIds = (dupTgtRaw.prepare('SELECT id FROM university_signups ORDER BY id').all() as Array<{ id: number }>).map((r) => r.id)
+  ok(
+    !!msg && /2 duplicate set/.test(msg) && /ids 3, 4; 7, 8, 9/.test(msg) && !/@/.test(msg) && !/example\.edu/.test(msg),
+    'ensureUniversitySqliteSchema throws with grouped row ids and no emails',
+    String(msg)
+  )
+  ok(JSON.stringify(afterIds) === JSON.stringify(beforeIds), 'the failed unique-index migration does not delete or alter rows')
+  const idxRow = dupTgtRaw.prepare(`SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'ux_signups_pending_email'`).get()
+  ok(!idxRow, 'the unique index is not created when duplicates exist')
+
+  dupSrc.close()
+  dupTgtRaw.close()
+  rmSync(dupWork, { recursive: true, force: true })
   src.close()
   rmSync(work, { recursive: true, force: true })
 
   // ---- Postgres-only ----------------------------------------------------------------
   if (db.dialect === 'postgres') {
     const pg = db as PgSqlDb
-    ok((await readPostgresSchemaVersion(pg)) === POSTGRES_SCHEMA_VERSION && POSTGRES_SCHEMA_VERSION === 5, 'schema_version is 5')
+    ok((await readPostgresSchemaVersion(pg)) === POSTGRES_SCHEMA_VERSION && POSTGRES_SCHEMA_VERSION === 6, 'schema_version is 6')
     await ensurePostgresSchema(pg)
-    ok((await readPostgresSchemaVersion(pg)) === 5, 'ensurePostgresSchema stays idempotent with the new tables')
+    ok((await readPostgresSchemaVersion(pg)) === 6, 'ensurePostgresSchema stays idempotent with the new tables')
     let code = ''
     try {
       await pg.run(`INSERT INTO transcripts (studentAddress, universityAddress, courses, hash, createdAt, updatedAt) VALUES ('STUDENT1', 'U', '[]', 'h', 'n', 'n')`)
@@ -209,6 +319,40 @@ async function main() {
     }
     const tables = (await pg.rawQuery(`SELECT tablename FROM pg_tables WHERE schemaname = 'public'`)).rows.map((r) => String(r.tablename))
     ok(tables.includes('transcripts') && tables.includes('university_signups'), 'transcripts and university_signups tables exist')
+    const idxDef = String((await pg.rawQuery(`SELECT indexdef FROM pg_indexes WHERE indexname = 'ux_signups_pending_email'`)).rows[0]?.indexdef ?? '')
+    ok(/lower\(contactemail\)/i.test(idxDef) && /status = 'pending'/.test(idxDef), 'ux_signups_pending_email is a partial unique index on lower(contactEmail)')
+
+    // v5 leftover: index missing, duplicate pending rows already in the table. Migration must fail loud and change nothing.
+    await pg.rawQuery('DROP INDEX IF EXISTS ux_signups_pending_email')
+    await pg.rawQuery(`UPDATE schema_version SET version = 5, updatedAt = ? WHERE id = 1`, [new Date().toISOString()])
+    await pg.run(
+      `INSERT INTO university_signups (id, institutionName, contactEmail, institutionWebsite, status, submittedAt) VALUES
+        (9001, 'U', 'dup-a@example.edu', 'https://example.edu', 'pending', 'n'),
+        (9002, 'U', 'DUP-A@example.edu', 'https://example.edu', 'pending', 'n'),
+        (9010, 'U', 'dup-b@example.edu', 'https://example.edu', 'pending', 'n'),
+        (9011, 'U', 'dup-b@example.edu', 'https://example.edu', 'pending', 'n'),
+        (9012, 'U', 'dup-b@example.edu', 'https://example.edu', 'pending', 'n')`
+    )
+    const beforeCount = Number((await pg.get<{ n: number }>(`SELECT CAST(COUNT(*) AS INTEGER) AS n FROM university_signups WHERE id >= 9001`))?.n)
+    let migrateMsg = ''
+    try {
+      await ensurePostgresSchema(pg)
+    } catch (e) {
+      migrateMsg = e instanceof Error ? e.message : String(e)
+    }
+    ok(
+      /2 duplicate set/.test(migrateMsg) && /ids 9001, 9002; 9010, 9011, 9012/.test(migrateMsg) && !/@/.test(migrateMsg) && !/dup-a/i.test(migrateMsg) && !/dup-b/i.test(migrateMsg),
+      'ensurePostgresSchema throws with grouped row ids and no emails when pending duplicates already exist',
+      migrateMsg
+    )
+    ok((await readPostgresSchemaVersion(pg)) === 5, 'a failed unique-index migration leaves schema_version unchanged')
+    ok(!(await pg.rawQuery(`SELECT indexname FROM pg_indexes WHERE indexname = 'ux_signups_pending_email'`)).rows[0], 'the unique index is not created when duplicates exist')
+    const afterRows = (await pg.all<{ id: number }>(`SELECT id FROM university_signups WHERE id >= 9001 ORDER BY id`)).map((r) => r.id)
+    ok(beforeCount === 5 && JSON.stringify(afterRows) === '[9001,9002,9010,9011,9012]', 'the failed migration deletes or alters no pending rows')
+    await pg.run(`DELETE FROM university_signups WHERE id >= 9001`)
+    await ensurePostgresSchema(pg)
+    ok((await readPostgresSchemaVersion(pg)) === 6, 'after the duplicates are gone, ensurePostgresSchema reaches version 6')
+    ok(!!(await pg.rawQuery(`SELECT indexname FROM pg_indexes WHERE indexname = 'ux_signups_pending_email'`)).rows[0], 'the unique index is created once duplicates are gone')
   }
 
   await close()

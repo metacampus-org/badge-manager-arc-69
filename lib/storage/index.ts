@@ -12,7 +12,7 @@ import { databaseUrlFromEnv, getPostgresSqlDb } from './postgres'
 
 export type { CatalogStore, CatalogListOptions, Campus, Department, AcademicCourse } from './types'
 export { createPostgresCatalogStore } from './postgres-catalog-store'
-export { createPgSqlDb, createNeonSqlDb, getPostgresSqlDb, resetPostgresSqlDbForTests } from './postgres'
+export { createPgSqlDb, createPgSqlDbWithoutSchema, createNeonSqlDb, getPostgresSqlDb, resetPostgresSqlDbForTests } from './postgres'
 export { ensurePostgresSchema, readPostgresSchemaVersion, POSTGRES_SCHEMA_STATEMENTS, POSTGRES_SCHEMA_VERSION } from './postgres-schema'
 export { singleConnectionPool, sqliteSqlDb, toSqlDb, isUniqueViolation, isForeignKeyViolation } from './sql-db'
 export type { SqlDb, PgPoolLike } from './sql-db'
@@ -122,7 +122,7 @@ export function resetBlankMcTokenStoreForTests(): void {
 }
 
 // University sign-ups and transcripts. Same backend choice: Postgres (shared Neon pool) when DATABASE_URL is set.
-export { UniversityRecordsRepo } from '../university-records'
+export { UniversityRecordsRepo, PendingSignupExistsError } from '../university-records'
 let universityStore: UniversityRecordsRepo | null = null
 
 export function getUniversityStore(): UniversityRecordsRepo {

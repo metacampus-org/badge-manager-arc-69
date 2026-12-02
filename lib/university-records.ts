@@ -13,7 +13,7 @@
 import crypto from 'crypto'
 import type Database from 'better-sqlite3'
 import { isValidEduEmail, EDU_EMAIL_ERROR } from './edu-email'
-import { isUniqueViolation, toSqlDb, type SqlDb } from './storage/sql-db'
+import { isUniqueViolation, toSqlDb, type SqlDb, type PgSqlDb } from './storage/sql-db'
 
 export interface Course {
   name: string
@@ -59,6 +59,95 @@ function signupFromRow(row: SignupRow): UniversitySignupRecord {
 function transcriptFromRow(row: TranscriptRow): TranscriptRecord {
   return { ...row, courses: JSON.parse(row.courses) }
 }
+
+
+/** Thrown when a second pending sign-up for the same email is refused. Message matches the API 409. */
+export class PendingSignupExistsError extends Error {
+  readonly existingRequestId: number
+  constructor(existingRequestId: number) {
+    super('A pending signup request already exists for this .edu email address')
+    this.name = 'PendingSignupExistsError'
+    this.existingRequestId = existingRequestId
+  }
+}
+
+/** Group pending sign-up ids that share a lowercased email. Never returns or logs the emails. */
+export function groupPendingEmailDuplicateIds(rows: Array<{ id?: number; contactEmail?: string | null }>): number[][] {
+  const byEmail = new Map<string, number[]>()
+  for (const row of rows) {
+    if (row.id == null || !row.contactEmail) continue
+    const key = String(row.contactEmail).trim().toLowerCase()
+    const ids = byEmail.get(key)
+    if (ids) ids.push(Number(row.id))
+    else byEmail.set(key, [Number(row.id)])
+  }
+  return [...byEmail.values()]
+    .map((ids) => [...new Set(ids)].sort((a, b) => a - b))
+    .filter((ids) => ids.length > 1)
+    .sort((a, b) => a[0] - b[0])
+}
+
+/** "ids 11, 12; 20, 21, 22" — ids only, no emails. */
+export function formatPendingEmailDuplicateSets(sets: number[][]): string {
+  return sets.map((ids) => ids.join(', ')).join('; ')
+}
+
+export function pendingEmailDuplicatesError(sets: number[][]): Error {
+  const n = sets.length
+  return new Error(
+    `Cannot add a unique index on pending sign-up emails: ${n} duplicate set${n === 1 ? '' : 's'} (ids ${formatPendingEmailDuplicateSets(sets)}). Resolve the duplicates first. No rows were changed.`
+  )
+}
+
+async function universitySignupsTableExists(db: SqlDb): Promise<boolean> {
+  if (db.dialect === 'postgres' && 'rawQuery' in db) {
+    const r = await (db as PgSqlDb).rawQuery(`SELECT to_regclass('university_signups') IS NOT NULL AS present`)
+    return Boolean(r.rows[0]?.present)
+  }
+  const r = await db.get<{ n: number }>(
+    `SELECT COUNT(*) AS n FROM sqlite_master WHERE type = 'table' AND name = 'university_signups'`
+  )
+  return Number(r?.n) > 0
+}
+
+async function transcriptsTableExists(db: SqlDb): Promise<boolean> {
+  if (db.dialect === 'postgres' && 'rawQuery' in db) {
+    const r = await (db as PgSqlDb).rawQuery(`SELECT to_regclass('transcripts') IS NOT NULL AS present`)
+    return Boolean(r.rows[0]?.present)
+  }
+  const r = await db.get<{ n: number }>(
+    `SELECT COUNT(*) AS n FROM sqlite_master WHERE type = 'table' AND name = 'transcripts'`
+  )
+  return Number(r?.n) > 0
+}
+
+/** Pending-email duplicate sets on an already-migrated store. Empty when the table is missing. */
+export async function findPendingEmailDuplicateSets(db: SqlDb): Promise<number[][]> {
+  if (!(await universitySignupsTableExists(db))) return []
+  const rows = await db.all<{ id: number; contactEmail: string }>(
+    `SELECT id, contactEmail FROM university_signups WHERE status = 'pending'`
+  )
+  return groupPendingEmailDuplicateIds(rows)
+}
+
+/** Same grouping from a raw SQLite file (source of an import, or ensureUniversitySqliteSchema). */
+export function findPendingEmailDuplicateSetsFromSqlite(source: Database.Database): number[][] {
+  const present = source.prepare(`SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'university_signups'`).get() as { name?: string } | undefined
+  if (!present) return []
+  const rows = source.prepare(`SELECT id, contactEmail FROM university_signups WHERE status = 'pending'`).all() as Array<{ id: number; contactEmail: string }>
+  return groupPendingEmailDuplicateIds(rows)
+}
+
+/**
+ * Before creating ux_signups_pending_email: throw if duplicate pending rows already exist.
+ * Names the conflicting ids grouped by set, never the emails, and does not delete or alter rows.
+ */
+export async function assertNoPendingEmailDuplicates(db: SqlDb): Promise<void> {
+  const sets = await findPendingEmailDuplicateSets(db)
+  if (sets.length) throw pendingEmailDuplicatesError(sets)
+}
+
+const UX_SIGNUPS_PENDING_EMAIL = `CREATE UNIQUE INDEX IF NOT EXISTS ux_signups_pending_email ON university_signups (lower(contactEmail)) WHERE status = 'pending'`
 
 // ---------------------------------------------------------------------------
 // SQLite schema (moved here from SQLiteService so tests and the importer share it)
@@ -162,6 +251,10 @@ export function ensureUniversitySqliteSchema(db: Database.Database): void {
   db.exec('CREATE INDEX IF NOT EXISTS idx_signups_wallet ON university_signups(walletAddress)')
   db.exec('CREATE INDEX IF NOT EXISTS idx_signups_email ON university_signups(contactEmail)')
   db.exec('CREATE INDEX IF NOT EXISTS idx_signups_status ON university_signups(status)')
+
+  const pendingDups = findPendingEmailDuplicateSetsFromSqlite(db)
+  if (pendingDups.length) throw pendingEmailDuplicatesError(pendingDups)
+  db.exec(UX_SIGNUPS_PENDING_EMAIL)
 }
 
 // ---------------------------------------------------------------------------
@@ -283,27 +376,53 @@ export class UniversityRecordsRepo {
 
   // ---- University sign-ups ---------------------------------------------------
 
-  /** Store a pending sign-up and return its id. */
+  /**
+   * Store a pending sign-up and return its id. A second pending request for the same email
+   * (case-insensitive) throws PendingSignupExistsError. Check and insert run in one transaction;
+   * on Postgres an advisory xact lock on the email is taken first, and a unique-index 23505 is
+   * re-read after rollback and mapped to the same error.
+   */
   async createSignupRequest(data: Omit<UniversitySignupRecord, 'id' | 'status' | 'submittedAt'>): Promise<number> {
     this.validateSignupRecord(data)
+    const email = data.contactEmail.trim().toLowerCase()
     const now = new Date().toISOString()
-    return this.db.insert(
-      `INSERT INTO university_signups
-        (walletAddress, institutionName, contactName, contactTitle, contactEmail, contactPhone,
-         institutionWebsite, verificationDocuments, status, submittedAt)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)`,
-      [
-        data.walletAddress || null,
-        data.institutionName,
-        data.contactName || null,
-        data.contactTitle || null,
-        data.contactEmail,
-        data.contactPhone || null,
-        data.institutionWebsite,
-        data.verificationDocuments ? JSON.stringify(data.verificationDocuments) : null,
-        now,
-      ]
-    )
+    const params = [
+      data.walletAddress || null,
+      data.institutionName,
+      data.contactName || null,
+      data.contactTitle || null,
+      email,
+      data.contactPhone || null,
+      data.institutionWebsite,
+      data.verificationDocuments ? JSON.stringify(data.verificationDocuments) : null,
+      now,
+    ]
+    try {
+      return await this.db.transaction(async () => {
+        if (this.db.dialect === 'postgres') {
+          await this.db.get('SELECT pg_advisory_xact_lock(691605, hashtext(lower(?))) AS locked', [email])
+        }
+        const existing = await this.db.get<{ id: number }>(
+          `SELECT id FROM university_signups WHERE lower(contactEmail) = lower(?) AND status = 'pending' ORDER BY id ASC`,
+          [email]
+        )
+        if (existing) throw new PendingSignupExistsError(Number(existing.id))
+        return this.db.insert(
+          `INSERT INTO university_signups
+            (walletAddress, institutionName, contactName, contactTitle, contactEmail, contactPhone,
+             institutionWebsite, verificationDocuments, status, submittedAt)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)`,
+          params
+        )
+      })
+    } catch (error) {
+      if (error instanceof PendingSignupExistsError) throw error
+      if (isUniqueViolation(error)) {
+        const pending = (await this.getSignupsByEmail(email)).find((s) => s.status === 'pending')
+        if (pending?.id != null) throw new PendingSignupExistsError(Number(pending.id))
+      }
+      throw error
+    }
   }
 
   async getSignupRequest(id: number): Promise<UniversitySignupRecord | null> {
@@ -377,12 +496,19 @@ export interface ImportCounts {
   inserted: number
   skipped: number
   failed: number
+  conflicts: number
 }
 export interface UniversityImportResult {
   signups: ImportCounts
   transcripts: ImportCounts
   dryRun: boolean
+  /** Tables that do not exist on the target. Set only by --dry-run (which never creates them). */
+  wouldCreate?: { university_signups: boolean; transcripts: boolean }
   failures: string[]
+  /** Same-id rows whose contents differ (field names only, no values). */
+  conflicts: string[]
+  /** Duplicate pending-email sets (row ids only, never emails) in the source and, if readable, the target. */
+  pendingEmailDuplicates: { source: number[][]; target: number[][] | null }
 }
 
 const SIGNUP_COLS = [
@@ -398,12 +524,46 @@ function selectExisting(source: Database.Database, table: string, cols: readonly
   return source.prepare(`SELECT ${list} FROM ${table} ORDER BY id`).all() as Record<string, unknown>[]
 }
 
+function emptyCounts(read: number): ImportCounts {
+  return { read, inserted: 0, skipped: 0, failed: 0, conflicts: 0 }
+}
+
+function normalizeImportValue(col: string, v: unknown): string | null {
+  if (v === undefined || v === null || v === '') return null
+  if (col === 'verificationDocuments' || col === 'courses') {
+    if (typeof v === 'string') {
+      try {
+        return JSON.stringify(JSON.parse(v))
+      } catch {
+        return v
+      }
+    }
+    return JSON.stringify(v)
+  }
+  return String(v)
+}
+
+/** Field names whose stored values differ. Never includes the values (they may be PII). */
+export function differingImportFields(
+  source: Record<string, unknown>,
+  target: Record<string, unknown>,
+  cols: readonly string[]
+): string[] {
+  return cols.filter((c) => c !== 'id' && normalizeImportValue(c, source[c]) !== normalizeImportValue(c, target[c]))
+}
+
+const asParam = (v: unknown) => (v === undefined || v === null ? null : typeof v === 'number' || typeof v === 'string' ? v : String(v))
+
 /**
  * Copy sign-ups and transcripts from an existing SQLite database into `target`, keeping their ids
- * (request ids appear in emails). Safe to run repeatedly: rows that already exist (same id or same
- * student address) are skipped with ON CONFLICT DO NOTHING, and each row runs in its own savepoint,
- * so one bad row is reported and the rest still import. The source is only read. On Postgres the
- * id sequences are moved past the highest imported id. `dryRun` reports counts and writes nothing.
+ * (request ids appear in emails). Safe to run repeatedly: identical existing rows (same id) are
+ * skipped; a same-id row whose contents differ is a conflict (field names only, never overwritten).
+ * Each write runs in its own savepoint, so one bad row is reported and the rest still import.
+ * The source is only read. On Postgres the id sequences are moved past the highest imported id.
+ *
+ * `dryRun` reports counts and writes nothing, including no schema setup. If the tables are missing
+ * it sets `wouldCreate`. It also reports pending-email duplicate sets in the source and, when the
+ * target tables already exist, in the target (row ids only, no emails).
  */
 export async function importUniversityRecords(
   target: SqlDb,
@@ -413,21 +573,118 @@ export async function importUniversityRecords(
   const signupRows = selectExisting(source, 'university_signups', SIGNUP_COLS)
   const transcriptRows = selectExisting(source, 'transcripts', TRANSCRIPT_COLS)
   const result: UniversityImportResult = {
-    signups: { read: signupRows.length, inserted: 0, skipped: 0, failed: 0 },
-    transcripts: { read: transcriptRows.length, inserted: 0, skipped: 0, failed: 0 },
+    signups: emptyCounts(signupRows.length),
+    transcripts: emptyCounts(transcriptRows.length),
     dryRun: !!opts.dryRun,
     failures: [],
+    conflicts: [],
+    pendingEmailDuplicates: {
+      source: groupPendingEmailDuplicateIds(signupRows.filter((r) => String(r.status ?? '') === 'pending')),
+      target: null,
+    },
   }
-  const param = (v: unknown) => (v === undefined || v === null ? null : typeof v === 'number' || typeof v === 'string' ? v : String(v))
 
-  const copy = async (table: 'university_signups' | 'transcripts', cols: readonly string[], rows: Record<string, unknown>[], counts: ImportCounts) => {
-    const sql = `INSERT INTO ${table} (${cols.join(', ')}) VALUES (${cols.map(() => '?').join(', ')}) ON CONFLICT DO NOTHING`
+  const signupsExist = await universitySignupsTableExists(target)
+  const transcriptsExist = await transcriptsTableExists(target)
+
+  if (signupsExist) {
+    result.pendingEmailDuplicates.target = await findPendingEmailDuplicateSets(target)
+  }
+
+  if (opts.dryRun) {
+    if (!signupsExist || !transcriptsExist) {
+      result.wouldCreate = { university_signups: !signupsExist, transcripts: !transcriptsExist }
+    }
+    const classify = async (
+      table: 'university_signups' | 'transcripts',
+      cols: readonly string[],
+      rows: Record<string, unknown>[],
+      counts: ImportCounts,
+      exists: boolean,
+      extraConflict?: (row: Record<string, unknown>) => Promise<string | null>
+    ) => {
+      if (!exists) {
+        counts.inserted = rows.length
+        return
+      }
+      for (const row of rows) {
+        const hit = await target.get<Record<string, unknown>>(`SELECT * FROM ${table} WHERE id = ?`, [Number(row.id)])
+        if (!hit) {
+          const extra = extraConflict ? await extraConflict(row) : null
+          if (extra) {
+            counts.conflicts++
+            result.conflicts.push(extra)
+          } else {
+            counts.inserted++
+          }
+          continue
+        }
+        const diffs = differingImportFields(row, hit, cols)
+        if (diffs.length) {
+          counts.conflicts++
+          result.conflicts.push(`${table} id ${String(row.id)}: fields differ (${diffs.join(', ')})`)
+        } else {
+          counts.skipped++
+        }
+      }
+    }
+    await classify('university_signups', SIGNUP_COLS, signupRows, result.signups, signupsExist, async (row) => {
+      if (String(row.status ?? '') !== 'pending') return null
+      const pend = await target.get<{ id: number }>(
+        `SELECT id FROM university_signups WHERE lower(contactEmail) = lower(?) AND status = 'pending' AND id != ?`,
+        [String(row.contactEmail ?? ''), Number(row.id)]
+      )
+      return pend ? `university_signups id ${String(row.id)}: pending email already held by id ${pend.id}` : null
+    })
+    await classify('transcripts', TRANSCRIPT_COLS, transcriptRows, result.transcripts, transcriptsExist, async (row) => {
+      const hit = await target.get<{ id: number }>(
+        `SELECT id FROM transcripts WHERE studentAddress = ? AND id != ?`,
+        [String(row.studentAddress ?? ''), Number(row.id)]
+      )
+      return hit ? `transcripts id ${String(row.id)}: studentAddress already held by id ${hit.id}` : null
+    })
+    return result
+  }
+
+  // Refuse to write when the unique pending-email index could not be created, or the source
+  // already has duplicate pending rows that would violate it. Nothing is inserted.
+  if (result.pendingEmailDuplicates.source.length || (result.pendingEmailDuplicates.target && result.pendingEmailDuplicates.target.length)) {
+    return result
+  }
+  if (!signupsExist || !transcriptsExist) {
+    throw new Error('Target is missing university_signups or transcripts; create the schema before importing')
+  }
+
+  const copy = async (
+    table: 'university_signups' | 'transcripts',
+    cols: readonly string[],
+    rows: Record<string, unknown>[],
+    counts: ImportCounts,
+    extraConflict?: (row: Record<string, unknown>) => Promise<string | null>
+  ) => {
+    const sql = `INSERT INTO ${table} (${cols.join(', ')}) VALUES (${cols.map(() => '?').join(', ')})`
     for (const row of rows) {
       try {
         await target.savepoint(async () => {
-          const r = await target.run(sql, cols.map((c) => param(row[c])))
-          if (r.changes === 1) counts.inserted++
-          else counts.skipped++
+          const existing = await target.get<Record<string, unknown>>(`SELECT * FROM ${table} WHERE id = ?`, [Number(row.id)])
+          if (existing) {
+            const diffs = differingImportFields(row, existing, cols)
+            if (diffs.length) {
+              counts.conflicts++
+              result.conflicts.push(`${table} id ${String(row.id)}: fields differ (${diffs.join(', ')})`)
+            } else {
+              counts.skipped++
+            }
+            return
+          }
+          const extra = extraConflict ? await extraConflict(row) : null
+          if (extra) {
+            counts.conflicts++
+            result.conflicts.push(extra)
+            return
+          }
+          await target.run(sql, cols.map((c) => asParam(row[c])))
+          counts.inserted++
         })
       } catch (e) {
         counts.failed++
@@ -436,24 +693,19 @@ export async function importUniversityRecords(
     }
   }
 
-  if (opts.dryRun) {
-    // Count what an import would add, without writing: rows whose id or student address is already there are skipped.
-    for (const row of signupRows) {
-      const hit = await target.get('SELECT id FROM university_signups WHERE id = ?', [Number(row.id)])
-      if (hit) result.signups.skipped++
-      else result.signups.inserted++
-    }
-    for (const row of transcriptRows) {
-      const hit = await target.get('SELECT id FROM transcripts WHERE id = ? OR studentAddress = ?', [Number(row.id), String(row.studentAddress)])
-      if (hit) result.transcripts.skipped++
-      else result.transcripts.inserted++
-    }
-    return result
-  }
-
   await target.transaction(async () => {
-    await copy('university_signups', SIGNUP_COLS, signupRows, result.signups)
-    await copy('transcripts', TRANSCRIPT_COLS, transcriptRows, result.transcripts)
+    await copy('university_signups', SIGNUP_COLS, signupRows, result.signups, async (row) => {
+      if (String(row.status ?? '') !== 'pending') return null
+      const pend = await target.get<{ id: number }>(
+        `SELECT id FROM university_signups WHERE lower(contactEmail) = lower(?) AND status = 'pending'`,
+        [String(row.contactEmail ?? '')]
+      )
+      return pend ? `university_signups id ${String(row.id)}: pending email already held by id ${pend.id}` : null
+    })
+    await copy('transcripts', TRANSCRIPT_COLS, transcriptRows, result.transcripts, async (row) => {
+      const hit = await target.get<{ id: number }>(`SELECT id FROM transcripts WHERE studentAddress = ?`, [String(row.studentAddress ?? '')])
+      return hit ? `transcripts id ${String(row.id)}: studentAddress already held by id ${hit.id}` : null
+    })
     if (target.dialect === 'postgres') {
       for (const table of ['university_signups', 'transcripts']) {
         await target.get(

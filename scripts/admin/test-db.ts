@@ -36,7 +36,7 @@ export interface TestDb {
   close(): Promise<void>
 }
 
-/** Schema version a fresh test DB records: SQLite PRAGMA user_version 4, Postgres schema_version 5 (adds sign-ups and transcripts). */
+/** Schema version a fresh test DB records: SQLite PRAGMA user_version 4, Postgres schema_version 6 (sign-ups, transcripts, pending-email unique index). */
 export const EXPECTED_SCHEMA_VERSION: number = TEST_BACKEND === 'pglite' ? POSTGRES_SCHEMA_VERSION : ACADEMIC_SCHEMA_VERSION
 
 export function backendLabel(): string {

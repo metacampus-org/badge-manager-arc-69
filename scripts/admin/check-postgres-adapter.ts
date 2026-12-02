@@ -119,10 +119,10 @@ async function main() {
 
     // --- Schema: idempotent, versioned, constraints -------------------------------
     const pg = await openPg()
-    ok((await readPostgresSchemaVersion(pg)) === POSTGRES_SCHEMA_VERSION && POSTGRES_SCHEMA_VERSION === 5 && ACADEMIC_SCHEMA_VERSION === 4, 'schema_version table records version 5 (SQLite stays at 4)')
+    ok((await readPostgresSchemaVersion(pg)) === POSTGRES_SCHEMA_VERSION && POSTGRES_SCHEMA_VERSION === 6 && ACADEMIC_SCHEMA_VERSION === 4, 'schema_version table records version 6 (SQLite stays at 4)')
     await ensurePostgresSchema(pg)
     await ensurePostgresSchema(pg)
-    ok((await readPostgresSchemaVersion(pg)) === 5, 'ensurePostgresSchema is idempotent (ran 3 times)')
+    ok((await readPostgresSchemaVersion(pg)) === 6, 'ensurePostgresSchema is idempotent (ran 3 times)')
     const versions = await pg.rawQuery('SELECT CAST(COUNT(*) AS INTEGER) AS n FROM schema_version')
     ok(Number(versions.rows[0].n) === 1, 'schema_version keeps a single row')
     ok(POSTGRES_SCHEMA_STATEMENTS.every((s) => /^\s*CREATE (UNIQUE )?(TABLE|INDEX) IF NOT EXISTS/.test(s)), 'every DDL statement is CREATE ... IF NOT EXISTS')
@@ -132,6 +132,7 @@ async function main() {
     const def = (name: string) => String(idx.find((r) => r.indexname === name)?.indexdef ?? '')
     ok(/lower\(code\)/.test(def('ux_campuses_code_active')) && /archivedat IS NULL/i.test(def('ux_campuses_code_active')), 'campus code unique is lower(code) on active rows')
     ok(/status <> 'released'/.test(def('ux_badge_issuances_campus_request')) && /status <> 'released'/.test(def('ux_badge_issuances_asa')), 'issuance uniques are partial (status != released)')
+    ok(/lower\(contactemail\)/i.test(def('ux_signups_pending_email')) && /status = 'pending'/.test(def('ux_signups_pending_email')), 'pending sign-up email unique is lower(contactEmail) WHERE status = pending')
     const cols = (await pg.rawQuery(`SELECT table_name, column_name, data_type FROM information_schema.columns WHERE table_schema = 'public'`)).rows
     const typeOf = (t: string, c: string) => String(cols.find((r) => r.table_name === t && r.column_name === c)?.data_type ?? '')
     ok(typeOf('blank_mc_tokens', 'asaid') === 'bigint' && typeOf('badge_issuances', 'sessionasa') === 'bigint' && typeOf('treasury_seeds', 'amountmicroalgos') === 'bigint', 'asaId, sessionAsa and amountMicroAlgos are BIGINT')

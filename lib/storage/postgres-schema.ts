@@ -20,11 +20,16 @@
  * Version 5 adds the university sign-up and transcript tables (lib/university-records.ts). They
  * are plain tables with no foreign keys; SQLite keeps ACADEMIC_SCHEMA_VERSION 4 (PRAGMA user_version)
  * because its sign-up and transcript tables are created outside ensureAcademicSchema.
+ *
+ * Version 6 adds a partial unique index on lower(contactEmail) WHERE status = 'pending', so two
+ * concurrent sign-ups for the same email cannot both land as pending. If a v5 database already
+ * has duplicate pending rows, ensurePostgresSchema throws (row ids, no emails) and changes nothing.
  */
 import type { PgSqlDb } from './sql-db'
+import { assertNoPendingEmailDuplicates } from '../university-records'
 
-/** schema_version.version on Postgres: 4 = catalog, students, issuances, blank tokens; 5 adds sign-ups and transcripts. */
-export const POSTGRES_SCHEMA_VERSION = 5
+/** schema_version.version on Postgres: 4 = catalog, students, issuances, blank tokens; 5 adds sign-ups and transcripts; 6 adds the pending-email unique index. */
+export const POSTGRES_SCHEMA_VERSION = 6
 
 /** One statement per entry (PGlite and the extended query protocol run one statement at a time). */
 export const POSTGRES_SCHEMA_STATEMENTS: readonly string[] = [
@@ -182,6 +187,9 @@ export const POSTGRES_SCHEMA_STATEMENTS: readonly string[] = [
   `CREATE INDEX IF NOT EXISTS idx_signups_wallet ON university_signups(walletAddress)`,
   `CREATE INDEX IF NOT EXISTS idx_signups_email ON university_signups(lower(contactEmail))`,
   `CREATE INDEX IF NOT EXISTS idx_signups_status ON university_signups(status)`,
+  // Primary guarantee: at most one pending row per email (case-insensitive). Created only after a
+  // duplicate check; existing duplicate pending rows cause a loud failure and no schema change.
+  `CREATE UNIQUE INDEX IF NOT EXISTS ux_signups_pending_email ON university_signups (lower(contactEmail)) WHERE status = 'pending'`,
 ]
 
 /** Arbitrary constant key for pg_advisory_xact_lock so concurrent cold starts migrate one at a time. */
@@ -192,7 +200,10 @@ export async function ensurePostgresSchema(db: PgSqlDb): Promise<void> {
   await db.transaction(
     async () => {
       await db.rawQuery('SELECT pg_advisory_xact_lock(?)', [SCHEMA_LOCK_KEY])
-      for (const sql of POSTGRES_SCHEMA_STATEMENTS) await db.rawQuery(sql)
+      for (const sql of POSTGRES_SCHEMA_STATEMENTS) {
+        if (sql.includes('ux_signups_pending_email')) await assertNoPendingEmailDuplicates(db)
+        await db.rawQuery(sql)
+      }
       await db.rawQuery(
         `INSERT INTO schema_version (id, version, updatedAt) VALUES (1, ?, ?)
          ON CONFLICT (id) DO UPDATE SET version = EXCLUDED.version, updatedAt = EXCLUDED.updatedAt

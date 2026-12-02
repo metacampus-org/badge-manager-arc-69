@@ -18,6 +18,11 @@ export function createPgSqlDb(pool: PgPoolLike): PgSqlDb {
   return new PgSqlDb(pool, ensurePostgresSchema)
 }
 
+/** Same pool wrapper, but never runs ensurePostgresSchema. Used by importer --dry-run so a missing schema is reported as would-create, not created. */
+export function createPgSqlDbWithoutSchema(pool: PgPoolLike): PgSqlDb {
+  return new PgSqlDb(pool)
+}
+
 /**
  * Fail fast when the Postgres host does not answer: the connect attempt gives up after
  * this many ms and the route returns its existing generic 500 (no request hangs).
