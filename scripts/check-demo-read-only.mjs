@@ -17,8 +17,12 @@ const blocked = [
   ['PUT', '/api/curriculum/courses/1'],
   ['DELETE', '/api/curriculum/courses/1'],
   ['POST', '/api/admin/badge-requests/chain'],
+  ['POST', '/api/badge-requests'],
+  ['POST', '/api/badge-requests/verify'],
+  ['POST', '/api/student/badge-requests'],
 ];
 const open = [
+  ['GET', '/api/student/badge-requests'],
   ['GET', '/api/storage/load'],
   ['POST', '/api/auth/mc-wallet/session'],
   ['POST', '/api/auth/challenge'],

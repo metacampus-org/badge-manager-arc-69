@@ -46,3 +46,7 @@ The first queued group is a plain transfer and the second is a clawback transfer
 ## What clawback is used for
 
 Only as the Treasury's transfer mechanism for a student's later metaBADGEs. The app has no screen, route or wording for moving a sealed metaBADGE away from a student. metaBADGEs are not taken back, a sealed metaBADGE cannot be released, and deleting is not permitted. Account recovery is pending next release. Issuance is TestNet only; MainNet is not supported in this release.
+
+## Requests recorded before this change
+
+Badges approved before requests moved off chain have an issuance row but no `badge_requests` row, so one of them that is released after this change cannot be approved again. Handling those is pending next release.

@@ -1,0 +1,91 @@
+/**
+ * Browser client for the student portal's off-chain badge requests
+ * (GET/POST /api/student/badge-requests). Never signs or sends a transaction.
+ */
+
+export type StudentRequestStage =
+  | "pending_verification"
+  | "awaiting_approval"
+  | "seal_queued"
+  | "sealed"
+  | "released"
+
+export interface StudentRequestRow {
+  id: number
+  requestHash: string
+  campusId: number
+  campusName: string | null
+  requestedAt: string
+  filedBy: "student" | "campus"
+  stage: StudentRequestStage
+}
+
+export interface StudentCampusOption {
+  campusId: number
+  campusName: string
+  studentRowId: number
+  studentId: string
+}
+
+export interface StudentRequestsView {
+  walletAddress: string
+  linked: boolean
+  campuses: StudentCampusOption[]
+  mcTokenAsaId: number
+  optedIn: boolean | null
+  requests: StudentRequestRow[]
+}
+
+export const STUDENT_STAGE_LABEL: Record<StudentRequestStage, string> = {
+  pending_verification: "Request filed: pending campus verification",
+  awaiting_approval: "Verified by your campus: awaiting approval",
+  seal_queued: "Approved: waiting for the Treasury to sign the seal",
+  sealed: "Sealed metaBADGE",
+  released: "Seal group released: your campus can approve this request again",
+}
+
+export function optInHint(asaId: number): string {
+  return `Your wallet has not opted in to mC Token (ASA ${asaId}). Opt in to ASA ${asaId} in your wallet so your campus can send your metaBADGE.`
+}
+
+/** A new request can be filed when the wallet is linked and none of its requests is still open. */
+export function canFileStudentRequest(view: StudentRequestsView | null): boolean {
+  if (!view || !view.linked) return false
+  return !view.requests.some((r) => r.stage !== "sealed")
+}
+
+type FetchLike = (url: string, init?: RequestInit) => Promise<Response>
+
+async function call<T>(url: string, init: RequestInit, fetchImpl: FetchLike): Promise<T> {
+  let res: Response
+  try {
+    res = await fetchImpl(url, { cache: "no-store", ...init, headers: { "Content-Type": "application/json", ...(init.headers || {}) } })
+  } catch {
+    throw new Error("The server could not be reached. Check your connection and try again.")
+  }
+  const json = (await res.json().catch(() => ({}))) as { success?: boolean; error?: string; data?: T }
+  if (!res.ok || json.success === false) {
+    throw new Error(typeof json.error === "string" && json.error ? json.error : `Request failed (HTTP ${res.status})`)
+  }
+  return json.data as T
+}
+
+export function loadStudentBadgeRequests(walletAddress: string, fetchImpl: FetchLike = fetch): Promise<StudentRequestsView> {
+  return call<StudentRequestsView>(
+    `/api/student/badge-requests?walletAddress=${encodeURIComponent(walletAddress)}`,
+    { method: "GET" },
+    fetchImpl
+  )
+}
+
+export function fileStudentBadgeRequest(
+  walletAddress: string,
+  campusId?: number,
+  fetchImpl: FetchLike = fetch
+): Promise<StudentRequestRow> {
+  return call<StudentRequestRow>(
+    "/api/student/badge-requests",
+    { method: "POST", body: JSON.stringify(campusId ? { walletAddress, campusId } : { walletAddress }) },
+    fetchImpl
+  )
+}

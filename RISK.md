@@ -117,3 +117,8 @@ for i in $(seq 1 25); do curl -s -o /dev/null -w "%{http_code} " http://localhos
 ## Contact
 
 See `SECURITY.md` for vulnerability reporting.
+
+## metaBADGE: Treasury clawback role
+
+- On chain, the campus Treasury keeps the clawback role of mC Token (ASA 773957514), for future account recovery (pending next release). Because of that role, the Treasury could technically move mC Token units out of a student holding.
+- Only the app and campus policy prevent that. The app has no code path that moves a sealed metaBADGE out of a student holding: clawback-authority transfers are built only to send a later metaBADGE **to** the student, from the Treasury's own holding (see `docs/second-badge-transfer.md`). The app never signs or holds keys.

@@ -14,6 +14,14 @@ import { useWallet } from '@/contexts/wallet-context'
 import { badgeService } from '@/lib/badge-service'
 import { transcriptService, type TranscriptVerificationResult } from "@/lib/transcript-service"
 import { getConfiguredNetwork } from "@/lib/algorand-network"
+import {
+  STUDENT_STAGE_LABEL,
+  canFileStudentRequest,
+  loadStudentBadgeRequests,
+  fileStudentBadgeRequest,
+  optInHint,
+  type StudentRequestsView,
+} from "@/lib/student-request-client"
 
 export default function StudentPortalPage() {
   const [studentHash, setStudentHash] = useState("")
@@ -21,9 +29,11 @@ export default function StudentPortalPage() {
   const [transcriptData, setTranscriptData] = useState<TranscriptVerificationResult | null>(null)
   const [studentProfile, setStudentProfile] = useState<any>(null)
   const [profileChecked, setProfileChecked] = useState(false)
-  const [courseName, setCourseName] = useState("")
-  const [badgeStudentHash, setBadgeStudentHash] = useState("")
   const [isRequestingBadge, setIsRequestingBadge] = useState(false)
+  const [myRequests, setMyRequests] = useState<StudentRequestsView | null>(null)
+  const [myRequestsError, setMyRequestsError] = useState("")
+  const [requestCampusId, setRequestCampusId] = useState("")
+  const [justFiled, setJustFiled] = useState(false)
   
   // Hash lookup states
   const [firstName, setFirstName] = useState("")
@@ -56,11 +66,12 @@ export default function StudentPortalPage() {
   useEffect(() => {
     if (isConnected && accountAddress) {
       loadStudentProfile()
-      setBadgeStudentHash(accountAddress) // Auto-populate badge request with wallet address
+      void loadMyRequests(accountAddress)
     } else {
       setStudentProfile(null)
       setProfileChecked(false)
-      setBadgeStudentHash("")
+      setMyRequests(null)
+      setJustFiled(false)
     }
   }, [isConnected, accountAddress])
 
@@ -158,7 +169,6 @@ export default function StudentPortalPage() {
       if (hash) {
         setFoundHash(hash)
         setStudentHash(hash) // Auto-populate the transcript lookup field
-        setBadgeStudentHash(hash) // Auto-populate the badge request field
         toast({
           title: "Student Hash Found!",
           description: "Your student hash has been found and auto-filled in the transcript and badge request forms below",
@@ -224,6 +234,15 @@ export default function StudentPortalPage() {
     }
   }
 
+  const loadMyRequests = async (wallet: string) => {
+    try {
+      setMyRequests(await loadStudentBadgeRequests(wallet))
+      setMyRequestsError("")
+    } catch (error) {
+      setMyRequestsError(error instanceof Error ? error.message : "Could not load your badge requests.")
+    }
+  }
+
   const handleRequestBadge = async () => {
     if (!isConnected || !accountAddress) {
       toast({
@@ -234,52 +253,20 @@ export default function StudentPortalPage() {
       return
     }
 
-    if (!courseName.trim()) {
-      toast({
-        title: "Course Name Required",
-        description: "Please enter a course name for your badge request.",
-        variant: "destructive"
-      })
-      return
-    }
-
-    if (!badgeStudentHash.trim()) {
-      toast({
-        title: "Student Hash Required",
-        description: "Please enter your student hash for the badge request.",
-        variant: "destructive"
-      })
-      return
-    }
-
     setIsRequestingBadge(true)
     try {
-      const badgeRequest = {
-        courseName: courseName.trim(),
-        walletAddress: accountAddress,
-        studentHash: badgeStudentHash.trim(),
-        additionalInfo: `Badge request for ${courseName.trim()} - Student Hash: ${badgeStudentHash.trim()}`,
-        requestDate: new Date().toISOString(),
-        status: 'pending'
-      }
-
-      await badgeService.createBadgeRequest(badgeRequest)
-      
+      const campusId = requestCampusId ? Number(requestCampusId) : undefined
+      await fileStudentBadgeRequest(accountAddress, campusId)
+      setJustFiled(true)
       toast({
-        title: "Badge Request Submitted",
-        description: `Your badge request for ${courseName.trim()} has been submitted successfully.`,
+        title: "Request filed",
+        description: "Your badge request was filed. It is pending campus verification of your identity and wallet.",
       })
-
-      setCourseName("")
-      setBadgeStudentHash(accountAddress || "") // Reset to wallet address
-      // Reload student profile to show new request
-      await loadStudentProfile()
-
+      await loadMyRequests(accountAddress)
     } catch (error) {
-      console.error("Error creating badge request:", error)
       toast({
         title: "Request Failed",
-        description: "Failed to submit your badge request. Please try again.",
+        description: error instanceof Error ? error.message : "Failed to submit your badge request. Please try again.",
         variant: "destructive"
       })
     } finally {
@@ -465,45 +452,53 @@ export default function StudentPortalPage() {
           </CardContent>
         </Card>
 
-        {/* Badge Requests Section */}
-        {isConnected && studentProfile && studentProfile.badgeRequests && studentProfile.badgeRequests.length > 0 && (
-          <Card className="border-border mb-8">
+        {/* Badge Requests Section (off-chain requests in the app database) */}
+        {isConnected && (
+          <Card className="border-border mb-8" data-testid="my-badge-requests">
             <CardHeader>
               <CardTitle className="flex items-center space-x-2">
                 <Award className="h-5 w-5" />
                 <span>My Badge Requests</span>
               </CardTitle>
               <CardDescription>
-                Track the status of your badge requests
+                Badge requests filed for your connected wallet, with their status at your campus
               </CardDescription>
             </CardHeader>
-            <CardContent>
-              <div className="space-y-4">
-                {studentProfile.badgeRequests.map((request: any) => (
-                  <div key={request.id} className="border rounded-lg p-4">
-                    <div className="flex items-start justify-between">
+            <CardContent className="space-y-4">
+              {myRequestsError && <p className="text-sm text-destructive" data-testid="my-requests-error">{myRequestsError}</p>}
+              {myRequests && myRequests.optedIn === false && (
+                <div className="bg-amber-50 border border-amber-200 rounded-lg p-4 text-sm text-amber-800" data-testid="opt-in-hint">
+                  {optInHint(myRequests.mcTokenAsaId)}
+                </div>
+              )}
+              {myRequests && !myRequests.linked && (
+                <p className="text-sm text-muted-foreground" data-testid="not-linked">
+                  This wallet is not linked to a student on any campus yet. Ask your campus to link your wallet.
+                </p>
+              )}
+              {myRequests && myRequests.linked && myRequests.requests.length === 0 && (
+                <p className="text-sm text-muted-foreground">No badge requests yet.</p>
+              )}
+              {myRequests && myRequests.requests.length > 0 && (
+                <div className="space-y-4">
+                  {myRequests.requests.map((request) => (
+                    <div key={request.id} className="border rounded-lg p-4" data-testid="my-badge-request" data-stage={request.stage}>
                       <div className="space-y-2">
-                        <div className="flex items-center space-x-2">
-                          <h4 className="font-semibold">{request.courseName}</h4>
-                          <Badge variant={request.status === 'pending' ? 'secondary' : request.status === 'approved' ? 'default' : 'destructive'}>
-                            {request.status}
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="font-mono text-xs break-all">{request.requestHash}</span>
+                          <Badge variant={request.stage === "sealed" ? "default" : "secondary"} data-testid="my-request-stage">
+                            {STUDENT_STAGE_LABEL[request.stage]}
                           </Badge>
                         </div>
                         <div className="text-sm text-muted-foreground space-y-1">
-                          <div>Course: {request.courseName}</div>
-                          <div>Request Date: {new Date(request.requestDate).toLocaleDateString()}</div>
-                          {request.blockchainHash && (
-                            <div className="flex items-center space-x-2 text-green-600">
-                              <CheckCircle className="h-3 w-3" />
-                              <span className="font-mono text-xs">Badge Hash: {request.blockchainHash.substring(0, 16)}...</span>
-                            </div>
-                          )}
+                          {request.campusName && <div>Campus: {request.campusName}</div>}
+                          <div>Filed: {new Date(request.requestedAt).toLocaleDateString()}</div>
                         </div>
                       </div>
                     </div>
-                  </div>
-                ))}
-              </div>
+                  ))}
+                </div>
+              )}
             </CardContent>
           </Card>
         )}
@@ -665,7 +660,7 @@ export default function StudentPortalPage() {
                 <span>Blockchain Verification</span>
               </CardTitle>
               <CardDescription>
-                View your badges on the Algorand blockchain
+                Read-only view of badges recorded for your wallet earlier
               </CardDescription>
             </CardHeader>
             <CardContent>
@@ -719,32 +714,34 @@ export default function StudentPortalPage() {
                 <span>Request New Badge</span>
               </CardTitle>
               <CardDescription>
-                Submit a request for a course completion badge
+                File a badge request for your connected wallet
               </CardDescription>
             </CardHeader>
             <CardContent className="space-y-6">
-              <div className="space-y-2">
-                <Label htmlFor="courseName">Course Name *</Label>
-                <Input
-                  id="courseName"
-                  placeholder="Enter the course name (e.g., Calculus II, Computer Science 101)"
-                  value={courseName}
-                  onChange={(e) => setCourseName(e.target.value)}
-                />
-              </div>
-
-              <div className="space-y-2">
-                <Label htmlFor="badgeStudentHash">Student Hash *</Label>
-                <Input
-                  id="badgeStudentHash"
-                  placeholder="WYD2NEUBGOYNUA3PGB6U3FXU2ETUDV57SWAIWBBISGI4JJWVO2SWKFKSNA"
-                  value={badgeStudentHash}
-                  onChange={(e) => setBadgeStudentHash(e.target.value)}
-                />
-                <p className="text-xs text-muted-foreground">
-                  This should be your unique student identifier used for academic records
-                </p>
-              </div>
+              {myRequests && myRequests.campuses.length > 1 && (
+                <div className="space-y-2">
+                  <Label htmlFor="requestCampus">Campus *</Label>
+                  <select
+                    id="requestCampus"
+                    aria-label="Campus"
+                    className="w-full rounded-md border border-input bg-background px-3 py-2 text-sm"
+                    value={requestCampusId}
+                    onChange={(e) => setRequestCampusId(e.target.value)}
+                  >
+                    <option value="">Select your campus</option>
+                    {myRequests.campuses.map((c) => (
+                      <option key={c.campusId} value={c.campusId}>
+                        {c.campusName}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              )}
+              {justFiled && (
+                <div className="bg-green-50 border border-green-200 rounded-lg p-4 text-sm text-green-800" data-testid="request-filed">
+                  Request filed. Pending campus verification of your identity and wallet.
+                </div>
+              )}
 
               <div className="bg-blue-50 border border-blue-200 rounded-lg p-4">
                 <div className="flex items-start space-x-2">
@@ -752,8 +749,9 @@ export default function StudentPortalPage() {
                   <div>
                     <h4 className="font-medium text-blue-800 mb-1">Badge Request Process</h4>
                     <p className="text-sm text-blue-700">
-                      Your badge request will be submitted to the university for verification. 
-                      Once approved, your badge will be minted on the blockchain and appear in your profile.
+                      Your badge request is recorded for your campus, which verifies your identity and wallet
+                      before approving it. After approval, the campus Treasury sends 1 mC Token (ASA 773957514) to your
+                      wallet and seals it; that sealed unit is your metaBADGE. Your wallet must be opted in to mC Token.
                     </p>
                   </div>
                 </div>
@@ -761,7 +759,11 @@ export default function StudentPortalPage() {
 
               <Button 
                 onClick={handleRequestBadge}
-                disabled={isRequestingBadge || !courseName.trim() || !badgeStudentHash.trim()}
+                disabled={
+                  isRequestingBadge ||
+                  !canFileStudentRequest(myRequests) ||
+                  (!!myRequests && myRequests.campuses.length > 1 && !requestCampusId)
+                }
                 className="w-full"
               >
                 {isRequestingBadge ? (

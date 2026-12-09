@@ -132,6 +132,7 @@ const TREASURY = addr(31)
 const ALEX = addr(32)
 const JORDAN = addr(33)
 const RILEY = addr(34)
+const STRANGER_UNLINKED = addr(36)
 const SAM = addr(35)
 const H_ALEX = "a1".repeat(24)
 const H_JORDAN = "b2".repeat(24)
@@ -209,6 +210,29 @@ try {
   ok(seen.includes("POST /api/badge-requests") && seen.includes("POST /api/badge-requests/verify"), "real API: the form POSTs /api/badge-requests and /api/badge-requests/verify")
   const realList = await api("GET", `/api/badge-requests?campusId=${CID}`)
   ok(realList.status === 200 && realList.data.requests.length === 1 && realList.data.requests[0].walletVerifiedAt && realList.data.requests[0].verifiedBy === "admin@example.edu" && realList.data.mcTokenAsaId === MC, "real API: the request is stored off-chain with walletVerifiedAt and verifiedBy")
+
+  // --- 1b. Student portal (real API, no sign-in): the student files an off-chain request ---
+  const linkedJ = await api("POST", "/api/students", { campusId: CID, studentId: "DEMO-0002", studentHash: "f".repeat(64), walletAddress: JORDAN })
+  ok(linkedJ.status === 201, "seed: linked student DEMO-0002", String(linkedJ.status))
+  const pub = async (method, url, body) => {
+    const r = await fetch(`${BASE}${url}`, { method, headers: body ? { "content-type": "application/json" } : {}, body: body ? JSON.stringify(body) : undefined })
+    const json = await r.json().catch(() => ({}))
+    return { status: r.status, data: json.data, json }
+  }
+  const filed = await pub("POST", "/api/student/badge-requests", { walletAddress: JORDAN })
+  ok(filed.status === 201 && filed.data.stage === "pending_verification" && filed.data.filedBy === "student", "student portal: POST /api/student/badge-requests files a request (pending campus verification)", String(filed.status))
+  const adminAfter = await api("GET", `/api/badge-requests?campusId=${CID}`)
+  const adminRow = adminAfter.data.requests.find((r) => r.requestHash === filed.data.requestHash)
+  ok(!!adminRow && adminRow.walletAddress === JORDAN && adminRow.walletVerifiedAt === null && adminRow.student?.studentId === "DEMO-0002", "student portal: the student-filed request is in the admin queue, unverified")
+  const mine = await pub("GET", `/api/student/badge-requests?walletAddress=${JORDAN}`)
+  ok(mine.status === 200 && mine.data.linked && mine.data.requests.some((r) => r.requestHash === filed.data.requestHash && r.stage === "pending_verification") && mine.data.mcTokenAsaId === MC, "student portal: GET lists the student's request as pending campus verification")
+  const again = await pub("POST", "/api/student/badge-requests", { walletAddress: JORDAN })
+  ok(again.status === 409 && /already have a badge request/.test(again.json.error), "student portal: a second request while one is open → 409")
+  const unlinked = await pub("POST", "/api/student/badge-requests", { walletAddress: STRANGER_UNLINKED })
+  ok(unlinked.status === 404, "student portal: a wallet not linked to a student → 404", String(unlinked.status))
+  const verifiedJ = await api("POST", "/api/badge-requests/verify", { campusId: CID, requestHash: filed.data.requestHash })
+  const mineV = await pub("GET", `/api/student/badge-requests?walletAddress=${JORDAN}`)
+  ok(verifiedJ.status === 200 && mineV.data.requests.find((r) => r.requestHash === filed.data.requestHash)?.stage === "awaiting_approval", "student portal: after the campus verifies, the student sees awaiting approval")
 
   // --- 2. Stubbed issuance API (stateful) ----------------------------------------------
   const state = {

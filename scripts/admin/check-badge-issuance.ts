@@ -32,6 +32,14 @@ import {
   type SealGroupOnChain,
 } from '../../lib/badge-issuance'
 import { BadgeRequestRepo } from '../../lib/badge-requests'
+import {
+  STUDENT_NOT_LINKED_MESSAGE,
+  STUDENT_PICK_CAMPUS_MESSAGE,
+  STUDENT_REQUEST_OPEN_MESSAGE,
+  fileStudentBadgeRequest,
+  getStudentBadgeRequests,
+  type StudentBadgeRequestDeps,
+} from '../../lib/student-badge-request-api'
 import { MAINNET_BLOCKED_MESSAGE, MAINNET_GENESIS_HASH_B64, isMainnetLike, isMainnetParams } from '../../lib/issuance-network'
 import { getConfiguredNetwork } from '../../lib/algorand-network'
 import { ASA_NOT_FOUND_MESSAGE, chainHoldingsReader, parseIndexerSealTxn, withUnsignedTxns } from '../../lib/badge-request-server'
@@ -509,6 +517,48 @@ async function main() {
     ensureAcademicSchema(old)
     ok(Number(old.pragma('user_version', { simple: true })) === 5, 'SQLite migration is idempotent')
     old.close()
+  }
+
+  // --- Student portal: off-chain requests filed by the student -----------------------------
+  {
+    const sdeps = (over: Partial<StudentBadgeRequestDeps> = {}): StudentBadgeRequestDeps => ({
+      catalog, students, requests, issuances, network: 'testnet', readOptIn: async () => false, ...over,
+    })
+    const walletS = algosdk.generateAccount().addr.toString()
+    const sS = await students.createStudent({ campusId: south.id, studentId: 'DEMO-0005' })
+    await students.linkStudent(sS.id, { studentHash: '0x' + '12'.repeat(32), walletAddress: walletS })
+
+    const before = await getStudentBadgeRequests(sdeps(), walletS)
+    ok(before.linked && before.campuses.length === 1 && before.campuses[0].campusId === south.id && before.requests.length === 0 && before.optedIn === false && before.mcTokenAsaId === MC_TOKEN_ASA_ID, 'student portal: linked wallet, no requests yet, not opted in to mC Token')
+    const unlinked = await getStudentBadgeRequests(sdeps(), algosdk.generateAccount().addr.toString())
+    ok(!unlinked.linked && unlinked.campuses.length === 0, 'student portal: a wallet not linked to a student is reported as not linked')
+    ok((await getStudentBadgeRequests(sdeps({ readOptIn: async () => { throw new Error('algod down') } }), walletS)).optedIn === null, 'student portal: opt-in unknown (null) when algod cannot be read')
+    await rejects(() => getStudentBadgeRequests(sdeps(), 'not-an-address'), 400, 'student portal: bad wallet → 400')
+
+    await rejects(() => fileStudentBadgeRequest(sdeps({ network: 'mainnet' }), { walletAddress: walletS }), 409, 'student portal: filing on MainNet → 409', MAINNET_BLOCKED_MESSAGE)
+    const unlinkedWallet = algosdk.generateAccount().addr.toString()
+    await rejects(() => fileStudentBadgeRequest(sdeps(), { walletAddress: unlinkedWallet }), 404, 'student portal: wallet not linked to a student → 404', STUDENT_NOT_LINKED_MESSAGE)
+    await rejects(() => fileStudentBadgeRequest(sdeps(), { walletAddress: walletS, walletVerified: true }), 400, 'student portal: cannot send walletVerified → 400')
+
+    const filed = await fileStudentBadgeRequest(sdeps(), { walletAddress: walletS })
+    const stored = await requests.get(filed.id)
+    ok(filed.stage === 'pending_verification' && filed.filedBy === 'student' && stored.walletVerifiedAt === null && stored.requestedBy === null && stored.campusId === south.id && stored.studentRowId === sS.id, 'student portal: request filed off chain, unverified (pending campus verification)')
+    const adminList = await listBadgeRequests(deps(), south.id)
+    ok(adminList.requests.some((r) => r.requestHash === filed.requestHash && r.walletAddress === walletS && r.walletVerifiedAt === null), 'student portal: the filed request is in the admin queue exactly as the admin list reads it')
+    await rejects(() => fileStudentBadgeRequest(sdeps(), { walletAddress: walletS }), 409, 'student portal: a second request while one is open → 409', STUDENT_REQUEST_OPEN_MESSAGE)
+    await rejects(() => approveBadgeRequest(deps(), { campusId: south.id, requestHash: filed.requestHash, courseId: southCourse.id, term: 'T', sessionAsa: 7 }, by), 409, 'student portal: a student-filed request cannot be approved before campus verification → 409', WALLET_NOT_VERIFIED_MESSAGE)
+
+    await verifyBadgeRequestWallet(deps(), { campusId: south.id, requestHash: filed.requestHash }, by)
+    const afterVerify = await getStudentBadgeRequests(sdeps(), walletS)
+    ok(afterVerify.requests.length === 1 && afterVerify.requests[0].stage === 'awaiting_approval', 'student portal: after campus verification the request is awaiting approval')
+
+    // Same wallet linked on a second campus: the student picks the campus.
+    const sS2 = await students.createStudent({ campusId: north.id, studentId: 'DEMO-0006' })
+    await students.linkStudent(sS2.id, { studentHash: '0x' + '34'.repeat(32), walletAddress: walletS })
+    ok((await getStudentBadgeRequests(sdeps(), walletS)).campuses.length === 2, 'student portal: a wallet linked on two campuses lists both')
+    await rejects(() => fileStudentBadgeRequest(sdeps(), { walletAddress: walletS }), 409, 'student portal: linked on two campuses, no campusId → 409 pick a campus', STUDENT_PICK_CAMPUS_MESSAGE)
+    const filedNorth = await fileStudentBadgeRequest(sdeps(), { walletAddress: walletS, campusId: north.id })
+    ok(filedNorth.campusId === north.id && filedNorth.stage === 'pending_verification', 'student portal: with campusId the request is filed on that campus')
   }
 
   // --- Wording -------------------------------------------------------------------------------

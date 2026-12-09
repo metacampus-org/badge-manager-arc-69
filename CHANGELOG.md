@@ -4,6 +4,15 @@ All notable changes to the metaCAMPUS demo repository are listed here.
 
 ## Unreleased
 
+### Student portal files off-chain badge requests
+
+- `/student` files badge requests through `POST /api/student/badge-requests` into the app database (`badge_requests`), the same rows the University Admin queue reads. The on-chain request creation through the legacy badge app is removed from that page; the read-only legacy badge display stays.
+- The student portal has no sign-in. A request is accepted only for a wallet linked to an active student and is always unverified, so the campus must verify the student and wallet before approve. Wallets linked on several campuses pick one. A second request while one is open is `409`; MainNet is `409`; the read-only demo blocks the `POST`.
+- The student page shows request filed / pending campus verification, and a hint to opt in to mC Token (ASA `773957514`) when the wallet has not opted in.
+- `docs/second-badge-transfer.md`: badges approved before requests moved off chain have no `badge_requests` row, so one released after this change cannot be approved again; handling those is pending next release.
+- `RISK.md`: notes that on chain the Treasury keeps the mC Token clawback role for future recovery (pending next release), and that only the app and campus policy prevent moving units out of a student holding; the app has no code path that does it.
+
+
 ### metaBADGE = 1 unit of mC Token (off-chain requests, two-step seal group)
 
 - Badge requests are recorded off-chain in the app database (`badge_requests`; `POST /api/badge-requests`, `POST /api/badge-requests/verify`). The campus verifies the student's identity and wallet before approving; `walletVerifiedAt` and `verifiedBy` are stored, and approve refuses an unverified request (`409`). The metaCAMPUS badge app is no longer part of issuance; the auth app is unchanged.

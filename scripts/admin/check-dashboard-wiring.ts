@@ -26,6 +26,15 @@ import {
 } from '../../lib/issuance-client'
 import { MAINNET_BLOCKED_MESSAGE, NETWORK_UNCONFIRMED_MESSAGE } from '../../lib/issuance-network'
 import { alreadyApprovedMessage } from '../../lib/badge-issuance'
+import {
+  STUDENT_STAGE_LABEL,
+  canFileStudentRequest,
+  fileStudentBadgeRequest,
+  loadStudentBadgeRequests,
+  optInHint,
+  type StudentRequestStage,
+  type StudentRequestsView,
+} from '../../lib/student-request-client'
 
 let failures = 0
 const ok = (cond: boolean, label: string, extra = '') => {
@@ -34,6 +43,7 @@ const ok = (cond: boolean, label: string, extra = '') => {
 }
 
 type Call = { url: string; init?: RequestInit }
+type FetchLike = (url: string, init?: RequestInit) => Promise<Response>
 function fakeFetch(status: number, body: unknown, calls: Call[]) {
   return async (url: string, init?: RequestInit) => {
     calls.push({ url, init })
@@ -156,6 +166,34 @@ async function main() {
   ok(JSON.stringify(parseSloLines(' a \n\n b\r\n')) === '["a","b"]', 'SLOs: one per line, blanks dropped')
   ok(parseAsaId('880001') === 880001 && parseAsaId('0') === null && parseAsaId('-1') === null && parseAsaId('1.5') === null && parseAsaId('abc') === null, 'session ASA id must be a positive integer')
   ok(loraUrl('testnet', 'asset', 7) === 'https://lora.algokit.io/testnet/asset/7' && loraUrl('mainnet', 'transaction', 'X').includes('/testnet/'), 'explorer links stay on TestNet (no MainNet link)')
+
+  // --- Student portal files off-chain requests ---------------------------------------------
+  const studentPage = readFileSync(join(ROOT, 'app', 'student', 'page.tsx'), 'utf8')
+  ok(!/badgeService\.createBadgeRequest|create_badge_request/.test(studentPage) && studentPage.includes('fileStudentBadgeRequest(accountAddress'), 'student portal files requests through the off-chain student request API, not the legacy badge app')
+  ok(studentPage.includes('data-testid="request-filed"') && studentPage.includes('Pending campus verification') && studentPage.includes('data-testid="opt-in-hint"'), 'student portal shows request filed, pending campus verification and the opt-in hint')
+  ok(/Read-only view of badges recorded for your wallet earlier/.test(studentPage) && !/issuer/i.test(studentPage), 'student portal keeps the read-only legacy badge display and never calls anything the issuer')
+  const view = (over: Partial<StudentRequestsView> = {}): StudentRequestsView => ({
+    walletAddress: 'W', linked: true, campuses: [], mcTokenAsaId: 773957514, optedIn: true, requests: [], ...over,
+  })
+  const srow = (stage: StudentRequestStage): StudentRequestsView['requests'][number] => ({ id: 1, requestHash: 'a'.repeat(48), campusId: 1, campusName: 'N', requestedAt: '', filedBy: 'student', stage })
+  ok(canFileStudentRequest(view()) && !canFileStudentRequest(view({ linked: false })) && !canFileStudentRequest(null), 'student portal: a linked wallet with no open request can file one; an unlinked wallet cannot')
+  ok(!canFileStudentRequest(view({ requests: [srow('pending_verification')] })) && !canFileStudentRequest(view({ requests: [srow('released')] })) && canFileStudentRequest(view({ requests: [srow('sealed')] })), 'student portal: no second request while one is open; a new one after a sealed metaBADGE')
+  ok(STUDENT_STAGE_LABEL.pending_verification === 'Request filed: pending campus verification' && /Opt in to ASA 773957514/.test(optInHint(773957514)), 'student portal labels: request filed / pending campus verification; opt-in hint names ASA 773957514')
+  const scalls: Call[] = []
+  const fake = (status: number, body: unknown): FetchLike => (async (url: string, init?: RequestInit) => {
+    scalls.push({ url, init })
+    return new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } })
+  }) as FetchLike
+  await loadStudentBadgeRequests('W1', fake(200, { success: true, data: view() }))
+  ok(scalls[0].url === '/api/student/badge-requests?walletAddress=W1' && (scalls[0].init?.method ?? 'GET') === 'GET', 'student portal loads GET /api/student/badge-requests?walletAddress=')
+  await fileStudentBadgeRequest('W1', undefined, fake(201, { success: true, data: srow('pending_verification') }))
+  ok(scalls[1].url === '/api/student/badge-requests' && scalls[1].init?.method === 'POST' && JSON.stringify(JSON.parse(String(scalls[1].init?.body))) === JSON.stringify({ walletAddress: 'W1' }), 'student portal files with POST /api/student/badge-requests { walletAddress }')
+  try {
+    await fileStudentBadgeRequest('W1', undefined, fake(503, { success: false, readOnly: true, error: 'This is a read-only demo of metaCAMPUS. Saving and editing are turned off.' }))
+    ok(false, 'student portal: read-only demo refusal is shown')
+  } catch (e) {
+    ok(e instanceof Error && /read-only demo/.test(e.message), 'student portal: read-only demo refusal is shown')
+  }
 
   console.log(failures === 0 ? '\nALL PASS' : `\n${failures} FAILED`)
   process.exit(failures === 0 ? 0 : 1)

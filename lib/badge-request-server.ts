@@ -182,3 +182,30 @@ export function parseIndexerSealTxn(t: Record<string, unknown>): SealGroupOnChai
     frozen: typeof frz['new-freeze-status'] === 'boolean' ? (frz['new-freeze-status'] as boolean) : undefined,
   }
 }
+
+/**
+ * Read-only: has this wallet opted in to mC Token? true/false when algod answered (404 for the
+ * holding = not opted in), null when algod could not be read. Never signs or sends.
+ */
+export async function chainStudentOptInReader(
+  wallet: string,
+  asaId: number,
+  fetchImpl: typeof fetch = fetch
+): Promise<boolean | null> {
+  const { algod } = chainEndpoints()
+  const headers: Record<string, string> = { Accept: 'application/json' }
+  if (algod.token) headers[algod.tokenHeader] = algod.token
+  try {
+    const res = await fetchImpl(`${algod.base}/v2/accounts/${encodeURIComponent(wallet)}/assets/${asaId}`, {
+      headers,
+      signal: AbortSignal.timeout(8000),
+      cache: 'no-store',
+    })
+    if (res.status === 404) return false
+    if (!res.ok) return null
+    const body = (await res.json()) as { 'asset-holding'?: unknown }
+    return !!body?.['asset-holding']
+  } catch {
+    return null
+  }
+}
