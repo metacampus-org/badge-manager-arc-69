@@ -21,7 +21,7 @@ export default function HomePage() {
           </p>
           <h1 className="mt-4 font-display text-4xl font-medium leading-[1.08] tracking-tight text-foreground sm:text-5xl md:text-6xl">
             Your Academic Records,{" "}
-            <span className="text-primary">Sealed to your mC Wallet</span>
+            <span className="text-primary">Owned by You Forever</span>
           </h1>
           <p className="mx-auto mt-6 max-w-2xl text-base text-muted-foreground sm:text-lg md:text-xl">
             Stop waiting weeks for transcripts. Stop paying verification fees. Stop worrying about lost records.
