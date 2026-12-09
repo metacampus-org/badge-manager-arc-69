@@ -10,11 +10,14 @@ import { isForeignKeyViolation, isUniqueViolation, toSqlDb, type SqlDb } from '.
  *   1 = adds campuses, departments, courses
  *   2 = adds archivedAt on campuses, departments and courses
  *   3 = unique name/code indexes ignore archived rows; students + treasury_seeds
- *   4 = blank_mc_tokens (Treasury pool) + badge_issuances (seal_queued|sealed|released;
- *       partial unique on (campusId, requestHash) and asaId where status != released;
- *       on-chain seal check)
- * Every statement is CREATE ... IF NOT EXISTS or ADD COLUMN if missing, so
- * running this on any database (new, old or already migrated) is safe and
+ *   4 = badge_issuances (seal_queued|sealed|released; partial unique on
+ *       (campusId, requestHash) where status != released; on-chain seal check)
+ *   5 = off-chain badge_requests (campus-verified student wallet); drops the per-ASA
+ *       issuance unique index, since every metaBADGE is a unit of the same mC Token ASA.
+ *       A v4 database keeps its old blank_mc_tokens table and rows untouched; nothing
+ *       reads or writes it any more.
+ * Every statement is CREATE ... IF NOT EXISTS, DROP INDEX IF EXISTS or ADD COLUMN if
+ * missing, so running this on any database (new, old or already migrated) is safe and
  * never touches existing rows.
  *
  * No delete: the store and API offer list, add, edit, archive and unarchive.
@@ -32,7 +35,12 @@ import { isForeignKeyViolation, isUniqueViolation, toSqlDb, type SqlDb } from '.
  * unarchived.
  */
 
-export const ACADEMIC_SCHEMA_VERSION = 4
+/**
+ * PRAGMA user_version. 4: catalog, students, treasury seeds and badge issuances. 5: off-chain
+ * badge_requests table, and the per-ASA issuance unique index is dropped (every metaBADGE is a
+ * unit of the same mC Token ASA). Existing rows are kept as they are.
+ */
+export const ACADEMIC_SCHEMA_VERSION = 5
 
 const ACADEMIC_SCHEMA_SQL = `
   CREATE TABLE IF NOT EXISTS campuses (
@@ -136,13 +144,13 @@ function migrateBadgeIssuancesShape(db: Database.Database): void {
   }
 
   db.exec(`DROP INDEX IF EXISTS ux_badge_issuances_campus_request`)
+  // v5: every metaBADGE is a unit of the same mC Token ASA, so the per-ASA unique index goes.
   db.exec(`DROP INDEX IF EXISTS ux_badge_issuances_asa`)
   db.exec(`
     CREATE UNIQUE INDEX IF NOT EXISTS ux_badge_issuances_campus_request
       ON badge_issuances(campusId, requestHash) WHERE status != 'released';
-    CREATE UNIQUE INDEX IF NOT EXISTS ux_badge_issuances_asa
-      ON badge_issuances(asaId) WHERE status != 'released';
     CREATE INDEX IF NOT EXISTS idx_badge_issuances_campus ON badge_issuances(campusId);
+    CREATE INDEX IF NOT EXISTS idx_badge_issuances_wallet_asa ON badge_issuances(walletAddress, asaId);
   `)
 }
 
@@ -216,22 +224,6 @@ export function ensureAcademicSchema(db: Database.Database): void {
         ON treasury_seeds(campusId, studentHash);
       CREATE INDEX IF NOT EXISTS idx_treasury_seeds_campus ON treasury_seeds(campusId);
 
-      CREATE TABLE IF NOT EXISTS blank_mc_tokens (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        campusId INTEGER NOT NULL REFERENCES campuses(id) ON DELETE RESTRICT,
-        asaId INTEGER NOT NULL,
-        issuerAddress TEXT NOT NULL,
-        status TEXT NOT NULL DEFAULT 'available' CHECK (status IN ('available', 'reserved', 'sealed')),
-        issuanceId INTEGER,
-        chainVerified INTEGER NOT NULL DEFAULT 0,
-        network TEXT NOT NULL,
-        recordedAt TEXT NOT NULL,
-        recordedBy TEXT
-      );
-      CREATE UNIQUE INDEX IF NOT EXISTS ux_blank_mc_tokens_asa ON blank_mc_tokens(asaId);
-      CREATE INDEX IF NOT EXISTS idx_blank_mc_tokens_pool
-        ON blank_mc_tokens(campusId, issuerAddress, status);
-
       CREATE TABLE IF NOT EXISTS badge_issuances (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         campusId INTEGER NOT NULL REFERENCES campuses(id) ON DELETE RESTRICT,
@@ -259,9 +251,23 @@ export function ensureAcademicSchema(db: Database.Database): void {
       );
       CREATE UNIQUE INDEX IF NOT EXISTS ux_badge_issuances_campus_request
         ON badge_issuances(campusId, requestHash) WHERE status != 'released';
-      CREATE UNIQUE INDEX IF NOT EXISTS ux_badge_issuances_asa
-        ON badge_issuances(asaId) WHERE status != 'released';
       CREATE INDEX IF NOT EXISTS idx_badge_issuances_campus ON badge_issuances(campusId);
+
+      CREATE TABLE IF NOT EXISTS badge_requests (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        campusId INTEGER NOT NULL REFERENCES campuses(id) ON DELETE RESTRICT,
+        requestHash TEXT NOT NULL,
+        studentRowId INTEGER NOT NULL REFERENCES students(id) ON DELETE RESTRICT,
+        walletAddress TEXT NOT NULL,
+        hashVerified INTEGER NOT NULL DEFAULT 0,
+        issuanceId INTEGER,
+        requestedAt TEXT NOT NULL,
+        requestedBy TEXT,
+        walletVerifiedAt TEXT,
+        verifiedBy TEXT
+      );
+      CREATE UNIQUE INDEX IF NOT EXISTS ux_badge_requests_campus_hash ON badge_requests(campusId, requestHash);
+      CREATE INDEX IF NOT EXISTS idx_badge_requests_campus ON badge_requests(campusId);
     `)
     migrateBadgeIssuancesShape(db)
     if (current < ACADEMIC_SCHEMA_VERSION) {

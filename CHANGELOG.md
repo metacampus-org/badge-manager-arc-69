@@ -4,6 +4,16 @@ All notable changes to the metaCAMPUS demo repository are listed here.
 
 ## Unreleased
 
+### metaBADGE = 1 unit of mC Token (off-chain requests, two-step seal group)
+
+- Badge requests are recorded off-chain in the app database (`badge_requests`; `POST /api/badge-requests`, `POST /api/badge-requests/verify`). The campus verifies the student's identity and wallet before approving; `walletVerifiedAt` and `verifiedBy` are stored, and approve refuses an unverified request (`409`). The metaCAMPUS badge app is no longer part of issuance; the auth app is unchanged.
+- A metaBADGE is now 1 unit of the existing TestNet mC Token (ASA `773957514`) sent from the campus Treasury. Nothing is minted. The blank mC Token pool, its mint-plan and record routes (`/api/treasury/blank-mc-tokens*`), its store and its dashboard text are removed.
+- The unsigned seal group is `[0] axfer` 1 unit to the student with the seal note (same nine properties, 1024-byte limit) and `[1] afrz` of the student's holding; no `acfg`. Approve checks on algod that the student wallet has opted in to mC Token (`409` "The student wallet has not opted in to mC Token (ASA 773957514). Ask the student to opt in, then approve again."), that the Treasury holds at least 1 unit, and that freeze and clawback are the Treasury; algod down is `503`. `/sealed` verifies the two-transaction group.
+- Second and later metaBADGEs: when the student's holding is frozen (or the wallet already has another active issuance), `[0]` is a transfer sent by the Treasury as the clawback account from its own holding. Chosen over unfreeze → transfer → refreeze; see `docs/second-badge-transfer.md`.
+- Approve keeps its concurrency protections: Postgres advisory locks on the campus + request hash and on the student wallet, then a claim on the request row (`issuanceId`). Concurrency checks cover same-request and same-wallet races on SQLite and PGlite.
+- Schema: SQLite `user_version` 4 → 5, Postgres `schema_version` 6 → 7. Both add `badge_requests` and an index on issuance wallet + ASA, and drop the per-ASA issuance unique (every metaBADGE is the same ASA). New databases get no `blank_mc_tokens` table; an existing one and its rows are left as they are. Issuances queued in the earlier seal group format cannot be signed now; release them and approve again.
+- MainNet stays blocked: "MainNet is not supported in this release." Account recovery and reissue are pending next release.
+
 ### University sign-ups and transcripts on Postgres
 
 - Sign-ups and transcripts now sit behind the async store (`getUniversityStore()`, `lib/university-records.ts`). With `DATABASE_URL` set they use Postgres (Neon); otherwise SQLite as before. Tables `university_signups` and `transcripts` are created under the same advisory lock; Postgres `schema_version` is now 6 (SQLite `user_version` stays 4). API responses are unchanged on both backends, except the generic database-error body on the sign-up route, which is "Failed to create signup request" on SQLite and Postgres; the Resend email behaviour is untouched. When `DEMO_READ_ONLY=true`, a sign-up stays email-only (no row is written). Setting `DATABASE_URL` in the hosting environment (for example Vercel with Neon) is a deploy-time step; this repo does not ship a connection string.

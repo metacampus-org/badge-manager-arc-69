@@ -9,15 +9,17 @@ import { Badge } from "@/components/ui/badge"
 import { Input } from "@/components/ui/input"
 import { Textarea } from "@/components/ui/textarea"
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert"
-import { AlertTriangle, Award, BookOpen, CheckCircle, Clock, Copy, Hash, Landmark, Link2, Lock, RefreshCw, Search, Undo2, Users } from "lucide-react"
+import { AlertTriangle, Award, BookOpen, CheckCircle, Clock, Copy, Hash, Landmark, Lock, Plus, RefreshCw, Search, ShieldCheck, Undo2, Users } from "lucide-react"
 import { useToast } from "@/hooks/use-toast"
 import {
   type BadgeRequestList,
   type BadgeRequestRow,
   type IssuanceRecordView,
   type QueueFilter,
+  type RequestStage,
   STAGE_LABEL,
   TX_ID_PATTERN,
+  canApprove,
   describeIssuanceError,
   issuanceClient,
   loraUrl,
@@ -29,10 +31,13 @@ import {
 
 interface CampusOpt { id: number; name: string; code: string; archivedAt: string | null }
 interface CourseOpt { id: number; name: string; code: string; campusId?: number; archivedAt: string | null }
+interface StudentOpt { id: number; studentId: string; walletAddress: string | null; studentHash: string | null; archivedAt: string | null }
+interface NewRequestDraft { studentRowId: string; verified: boolean }
 type ErrorView = ReturnType<typeof describeIssuanceError>
 interface ApproveDraft { courseId: string; term: string; sessionAsa: string; slo: string }
 
 const EMPTY_DRAFT: ApproveDraft = { courseId: "", term: "", sessionAsa: "", slo: "" }
+const EMPTY_NEW_REQUEST: NewRequestDraft = { studentRowId: "", verified: false }
 const selectClass =
   "h-9 w-full rounded-md border border-input bg-transparent px-3 text-sm shadow-xs focus-visible:outline-none focus-visible:ring-[3px] focus-visible:ring-ring/50"
 
@@ -77,11 +82,11 @@ function SealGroupPanel({ issuance }: { issuance: IssuanceRecordView }) {
         {steps.map((s) => (
           <li key={s.index} className="font-mono break-all" data-testid={`seal-step-${s.index}`}>
             [{s.index}] {s.type}{" "}
-            {s.type === "acfg"
-              ? `seal blank mC Token ${s.assetId} with its ARC-69 note (${s.noteBytes ?? "?"} bytes)`
-              : s.type === "axfer"
-                ? `transfer ${s.amount ?? 1} of ${s.assetId} to the student ${short(s.to)}`
-                : `freeze the student holding of ${s.assetId} (${short(s.target)})`}
+            {s.type === "axfer"
+              ? `${s.path === "clawback" ? "clawback-authority transfer" : "transfer"} ${s.amount ?? 1} mC Token (ASA ${s.assetId}) to the student ${short(s.to)} with the seal note (${s.noteBytes ?? "?"} bytes)`
+              : s.type === "afrz"
+                ? `freeze the student holding of ${s.assetId} (${short(s.target)})`
+                : `earlier seal group format (${s.assetId}); release it and approve again`}
           </li>
         ))}
       </ol>
@@ -125,6 +130,9 @@ export default function AdminDashboard() {
   const [drafts, setDrafts] = useState<Record<string, ApproveDraft>>({})
   const [sealInputs, setSealInputs] = useState<Record<string, string>>({})
   const [details, setDetails] = useState<Record<number, IssuanceRecordView>>({})
+  const [students, setStudents] = useState<StudentOpt[]>([])
+  const [newRequest, setNewRequest] = useState<NewRequestDraft>(EMPTY_NEW_REQUEST)
+  const [newRequestError, setNewRequestError] = useState<ErrorView | null>(null)
 
   const setError = (key: string, e: unknown) => {
     const view = e === null ? undefined : describeIssuanceError(e)
@@ -136,7 +144,12 @@ export default function AdminDashboard() {
     setLoading(true)
     setLoadError(null)
     try {
-      setQueue(await issuanceClient.list(id))
+      const [list, studentRows] = await Promise.all([
+        issuanceClient.list(id),
+        loadJson<StudentOpt[]>(`/api/students?campusId=${encodeURIComponent(String(id))}`).catch(() => [] as StudentOpt[]),
+      ])
+      setQueue(list)
+      setStudents(studentRows.filter((s) => !s.archivedAt && s.walletAddress && s.studentHash))
     } catch (e) {
       setQueue(null)
       setLoadError(describeIssuanceError(e))
@@ -187,7 +200,7 @@ export default function AdminDashboard() {
     const q = searchTerm.trim().toLowerCase()
     const hit =
       !q ||
-      [r.requestHash, r.sender, r.student?.studentId, r.txId].some((f) => typeof f === "string" && f.toLowerCase().includes(q))
+      [r.requestHash, r.walletAddress, r.student?.studentId].some((f) => typeof f === "string" && f.toLowerCase().includes(q))
     return hit && (filter === "all" || requestStage(r) === filter)
   })
 
@@ -198,6 +211,60 @@ export default function AdminDashboard() {
   const draftFor = (hash: string): ApproveDraft => drafts[hash] ?? EMPTY_DRAFT
   const updateDraft = (hash: string, patch: Partial<ApproveDraft>) =>
     setDrafts((prev) => ({ ...prev, [hash]: { ...(prev[hash] ?? EMPTY_DRAFT), ...patch } }))
+
+  const selectedStudent = students.find((s) => String(s.id) === newRequest.studentRowId) ?? null
+
+  const createRequest = async () => {
+    if (campusId === null) return
+    if (!selectedStudent || !selectedStudent.walletAddress) {
+      setNewRequestError({ status: null, title: "Check the form", message: "Pick a linked student on this campus." })
+      return
+    }
+    setBusy("new-request")
+    setNewRequestError(null)
+    try {
+      await issuanceClient.createRequest({
+        campusId,
+        studentRowId: selectedStudent.id,
+        walletAddress: selectedStudent.walletAddress,
+        walletVerified: newRequest.verified,
+      })
+      setNewRequest(EMPTY_NEW_REQUEST)
+      toast({
+        title: "Badge request recorded",
+        description: newRequest.verified
+          ? "Identity and wallet are verified. The request can be approved."
+          : "Verify the student's identity and wallet before approving.",
+      })
+      await refresh()
+    } catch (e) {
+      const view = describeIssuanceError(e)
+      setNewRequestError(view)
+      toast({ title: view.title, description: view.message, variant: "destructive" })
+    } finally {
+      setBusy(null)
+    }
+  }
+
+  const verifyRequest = async (row: BadgeRequestRow) => {
+    if (campusId === null) return
+    if (
+      typeof window !== "undefined" &&
+      !window.confirm("Confirm that the campus verified this student's identity and that this wallet belongs to them.")
+    )
+      return
+    setBusy(row.requestHash)
+    setError(row.requestHash, null)
+    try {
+      await issuanceClient.verify(campusId, row.requestHash)
+      toast({ title: "Verified", description: "Identity and wallet verification recorded. The request can be approved." })
+      await refresh()
+    } catch (e) {
+      setError(row.requestHash, e)
+    } finally {
+      setBusy(null)
+    }
+  }
 
   const approve = async (row: BadgeRequestRow) => {
     if (campusId === null) return
@@ -230,7 +297,7 @@ export default function AdminDashboard() {
       setOpenForm(null)
       toast({
         title: "Approved: seal group queued",
-        description: `Blank mC Token ${rec.asaId} is reserved. It becomes a metaBADGE only after a human signs the seal group in the Treasury wallet. Nothing was signed or sent.`,
+        description: `1 mC Token (ASA ${rec.asaId}) goes to the student${rec.seal?.transferPath === "clawback" ? " by clawback-authority transfer (the holding is already frozen)" : ""}. It is a metaBADGE only after a human signs the seal group in the Treasury wallet. Nothing was signed or sent.`,
       })
       await refresh()
     } catch (e) {
@@ -280,7 +347,7 @@ export default function AdminDashboard() {
   }
 
   const release = async (row: BadgeRequestRow, id: number) => {
-    if (typeof window !== "undefined" && !window.confirm("Return the reserved blank mC Token to the pool? The request can then be approved again.")) return
+    if (typeof window !== "undefined" && !window.confirm("Release this unsigned seal group? The request can then be approved again.")) return
     setBusy(row.requestHash)
     setError(row.requestHash, null)
     try {
@@ -290,7 +357,7 @@ export default function AdminDashboard() {
         delete next[id]
         return next
       })
-      toast({ title: "Released", description: "The blank mC Token is back in the pool. The request can be approved again." })
+      toast({ title: "Released", description: "The unsigned seal group was set aside. The request can be approved again." })
       await refresh()
     } catch (e) {
       setError(row.requestHash, e)
@@ -299,11 +366,11 @@ export default function AdminDashboard() {
     }
   }
 
-  const stageBadge = (stage: ReturnType<typeof requestStage>) => {
+  const stageBadge = (stage: RequestStage) => {
     const cls =
       stage === "sealed"
         ? "bg-green-100 text-green-800"
-        : stage === "seal_queued"
+        : stage === "seal_queued" || stage === "unverified"
           ? "bg-amber-100 text-amber-800"
           : "border border-primary/25 bg-secondary text-primary"
     return (
@@ -320,9 +387,10 @@ export default function AdminDashboard() {
           <div>
             <h2 className="text-3xl font-bold text-foreground mb-2">Badge Management Dashboard</h2>
             <p className="text-muted-foreground">
-              Approve on-chain badge requests. Approving reserves a blank mC Token and queues one unsigned seal group:
-              [0] acfg seal with the ARC-69 note, [1] axfer to the student, [2] afrz. A human signs it in the Treasury
-              wallet; the token is a metaBADGE only after the seal. TestNet only.
+              Record badge requests after the campus verifies the student&apos;s identity and wallet, then approve them.
+              Approving checks that the student wallet has opted in to mC Token and queues one unsigned seal group:
+              [0] axfer of 1 mC Token to the student with the seal note, [1] afrz of the student holding. A human
+              signs it in the Treasury wallet; the unit is a metaBADGE only after the seal. TestNet only.
             </p>
           </div>
           <div className="flex flex-wrap gap-3">
@@ -377,7 +445,7 @@ export default function AdminDashboard() {
             { label: "Awaiting approval", value: stats.awaiting, icon: Clock, id: "awaiting" },
             { label: "Seal pending", value: stats.sealQueued, icon: Lock, id: "seal-queued" },
             { label: "Sealed metaBADGES", value: stats.sealed, icon: Award, id: "sealed" },
-            { label: "On-chain requests", value: stats.total, icon: Hash, id: "total" },
+            { label: "Badge requests", value: stats.total, icon: Hash, id: "total" },
           ].map(({ label, value, icon: Icon, id }) => (
             <Card key={id} className="border-border">
               <CardHeader className="pb-3">
@@ -393,25 +461,63 @@ export default function AdminDashboard() {
         <div className="space-y-6">
           {loadError && <ErrorAlert error={loadError} />}
 
-          {queue && (queue.notices.length > 0 || queue.hiddenUnlinked > 0) && (
-            <Alert data-testid="queue-notices">
-              <AlertTriangle className="h-4 w-4" />
-              <AlertTitle>Badge request queue</AlertTitle>
-              <AlertDescription>
-                <ul className="list-disc pl-4 space-y-1">
-                  {queue.notices.map((n) => (
-                    <li key={n}>{n}</li>
-                  ))}
-                  {queue.hiddenUnlinked > 0 && (
-                    <li>
-                      Student ID verification is on: {queue.hiddenUnlinked} request(s) hidden because the sender wallet is not
-                      linked to an active student on this campus.
-                    </li>
-                  )}
-                </ul>
-              </AlertDescription>
-            </Alert>
-          )}
+          <Card className="border-border" data-testid="new-request">
+            <CardHeader>
+              <CardTitle>Record a badge request</CardTitle>
+              <CardDescription>
+                For a student linked on this campus (Student ID, student hash and wallet). Verify the student&apos;s identity
+                and that the wallet belongs to them before approving.
+              </CardDescription>
+            </CardHeader>
+            <CardContent>
+              <form
+                className="grid gap-3 md:grid-cols-3 md:items-end"
+                onSubmit={(e) => {
+                  e.preventDefault()
+                  void createRequest()
+                }}
+              >
+                <label className="flex flex-col gap-1 text-sm">
+                  <span>Student</span>
+                  <select
+                    aria-label="Student"
+                    className={selectClass}
+                    value={newRequest.studentRowId}
+                    onChange={(e) => setNewRequest((prev) => ({ ...prev, studentRowId: e.target.value }))}
+                  >
+                    <option value="">Select a linked student</option>
+                    {students.map((st) => (
+                      <option key={st.id} value={st.id}>
+                        {st.studentId}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                <div className="text-xs text-muted-foreground break-all">
+                  Wallet: <span className="font-mono">{selectedStudent?.walletAddress ?? "—"}</span>
+                </div>
+                <label className="flex items-center gap-2 text-sm">
+                  <input
+                    type="checkbox"
+                    aria-label="Identity and wallet verified"
+                    checked={newRequest.verified}
+                    onChange={(e) => setNewRequest((prev) => ({ ...prev, verified: e.target.checked }))}
+                  />
+                  <span>The campus verified this student&apos;s identity and that this wallet is theirs</span>
+                </label>
+                <div>
+                  <Button type="submit" disabled={busy === "new-request" || campusId === null || !adminSession.authenticated}>
+                    <Plus className="mr-2 h-4 w-4" /> {busy === "new-request" ? "Recording…" : "Record request"}
+                  </Button>
+                </div>
+              </form>
+              {newRequestError && (
+                <div className="mt-3">
+                  <ErrorAlert error={newRequestError} />
+                </div>
+              )}
+            </CardContent>
+          </Card>
 
           <Card className="border-border">
             <CardHeader>
@@ -432,6 +538,7 @@ export default function AdminDashboard() {
                   {(
                     [
                       ["all", "All"],
+                      ["unverified", "Needs verification"],
                       ["awaiting", "Awaiting approval"],
                       ["seal_queued", "Seal pending"],
                       ["sealed", "Sealed"],
@@ -450,8 +557,8 @@ export default function AdminDashboard() {
             <CardHeader>
               <CardTitle>Badge Requests</CardTitle>
               <CardDescription>
-                On-chain requests from mC Wallet for this campus ({filtered.length} shown). Approve, then sign the seal group in
-                the Treasury wallet and record its transaction id. Deleting is not permitted.
+                Badge requests recorded by this campus ({filtered.length} shown). Approve, then sign the seal group in the
+                Treasury wallet and record its transaction id. Deleting is not permitted.
               </CardDescription>
             </CardHeader>
             <CardContent>
@@ -479,30 +586,35 @@ export default function AdminDashboard() {
                             {stageBadge(stage)}
                           </div>
                           <div className="text-xs text-muted-foreground">
-                            Wallet: <span className="font-mono break-all">{row.sender ?? "unknown yet (indexer)"}</span>
+                            Wallet: <span className="font-mono break-all">{row.walletAddress}</span>
                           </div>
                           <div className="text-xs text-muted-foreground">
                             Student:{" "}
                             {row.student ? (
                               <span className="text-foreground">{row.student.studentId}</span>
                             ) : (
-                              <span className="text-amber-700">not linked to an active student on this campus</span>
+                              <span className="text-amber-700">student record not found</span>
+                            )}
+                            {row.student?.archived && <span className="text-amber-700"> (archived)</span>}
+                            {row.student && !row.student.walletMatches && (
+                              <span className="text-amber-700"> (the linked wallet changed since this request)</span>
                             )}
                           </div>
-                          {row.requestedAt ? (
-                            <div className="text-xs text-muted-foreground">Requested {new Date(row.requestedAt * 1000).toLocaleString()}</div>
-                          ) : null}
-                          {row.txId ? (
-                            <div className="flex items-center gap-1 text-xs">
-                              <Link2 className="h-3 w-3" />
-                              <a className="text-primary underline" href={loraUrl("testnet", "transaction", row.txId)} target="_blank" rel="noopener noreferrer">
-                                request txn
-                              </a>
-                            </div>
-                          ) : null}
-                          {iss && stage !== "awaiting" && (
+                          <div className="text-xs text-muted-foreground">Requested {new Date(row.requestedAt).toLocaleString()}</div>
+                          <div className="text-xs text-muted-foreground" data-testid="wallet-verification">
+                            {row.walletVerifiedAt ? (
+                              <>
+                                <ShieldCheck className="mr-1 inline h-3 w-3 text-green-600" />
+                                Identity and wallet verified {new Date(row.walletVerifiedAt).toLocaleDateString()}
+                                {row.verifiedBy ? ` by ${row.verifiedBy}` : ""}
+                              </>
+                            ) : (
+                              <span className="text-amber-700">Identity and wallet not verified yet</span>
+                            )}
+                          </div>
+                          {iss && (stage === "seal_queued" || stage === "sealed") && (
                             <div className="text-xs text-muted-foreground" data-testid="issuance-summary">
-                              {stage === "sealed" ? "metaBADGE" : "Reserved blank mC Token"} ASA{" "}
+                              {stage === "sealed" ? "metaBADGE: 1 mC Token," : "Seal pending: 1 mC Token,"} ASA{" "}
                               <a className="text-primary underline" href={loraUrl(full?.network ?? "testnet", "asset", iss.asaId)} target="_blank" rel="noopener noreferrer">
                                 {iss.asaId}
                               </a>{" "}
@@ -521,11 +633,16 @@ export default function AdminDashboard() {
                         </div>
 
                         <div className="flex flex-wrap gap-2 lg:justify-end">
+                          {stage === "unverified" && (
+                            <Button variant="outline" onClick={() => void verifyRequest(row)} disabled={isBusy || !adminSession.authenticated}>
+                              <ShieldCheck className="mr-2 h-4 w-4" /> Verify identity and wallet
+                            </Button>
+                          )}
                           {stage === "awaiting" && (
                             <Button
                               onClick={() => setOpenForm(openForm === row.requestHash ? null : row.requestHash)}
-                              disabled={isBusy || !adminSession.authenticated || !row.student}
-                              title={row.student ? undefined : "Link the requester wallet to an active student first"}
+                              disabled={isBusy || !adminSession.authenticated || !canApprove(row)}
+                              title={canApprove(row) ? undefined : "The student must be active and still linked to this wallet"}
                             >
                               {openForm === row.requestHash ? "Cancel" : "Approve…"}
                             </Button>
@@ -536,7 +653,7 @@ export default function AdminDashboard() {
                                 {isBusy ? "Loading…" : "Show unsigned seal group"}
                               </Button>
                               <Button variant="outline" onClick={() => void release(row, iss.id)} disabled={isBusy}>
-                                <Undo2 className="mr-2 h-4 w-4" /> Release blank mC Token
+                                <Undo2 className="mr-2 h-4 w-4" /> Release seal group
                               </Button>
                             </>
                           )}

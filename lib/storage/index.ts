@@ -6,7 +6,7 @@ import { createSqliteStudentStore } from './sqlite-student-store'
 import type { CatalogStore } from './types'
 import type { StudentStore } from './student-types'
 import { BadgeIssuanceRepo } from '../badge-issuance'
-import { BlankMcTokenRepo } from '../blank-mc-tokens'
+import { BadgeRequestRepo } from '../badge-requests'
 import { UniversityRecordsRepo } from '../university-records'
 import { databaseUrlFromEnv, getPostgresSqlDb } from './postgres'
 
@@ -87,7 +87,7 @@ export function resetStudentStoreForTests(): void {
   studentStore = null
 }
 
-// Badge issuances (approved badge requests → unsigned seal group) and the blank mC Token pool
+// Badge issuances (approved badge requests → unsigned seal group) and off-chain badge requests
 // Same backend choice as the catalog: Postgres (shared Neon pool) when DATABASE_URL is set.
 export { BadgeIssuanceRepo } from '../badge-issuance'
 let badgeIssuanceStore: BadgeIssuanceRepo | null = null
@@ -106,19 +106,19 @@ export function resetBadgeIssuanceStoreForTests(): void {
   badgeIssuanceStore = null
 }
 
-export { BlankMcTokenRepo } from '../blank-mc-tokens'
-let blankMcTokenStore: BlankMcTokenRepo | null = null
+export { BadgeRequestRepo } from '../badge-requests'
+let badgeRequestStore: BadgeRequestRepo | null = null
 
-export function getBlankMcTokenStore(): BlankMcTokenRepo {
-  if (!blankMcTokenStore) {
+export function getBadgeRequestStore(): BadgeRequestRepo {
+  if (!badgeRequestStore) {
     const url = databaseUrlFromEnv()
-    blankMcTokenStore = url ? new BlankMcTokenRepo(getPostgresSqlDb(url)) : getSQLiteService().getBlankMcTokenRepo()
+    badgeRequestStore = url ? new BadgeRequestRepo(getPostgresSqlDb(url)) : getSQLiteService().getBadgeRequestRepo()
   }
-  return blankMcTokenStore
+  return badgeRequestStore
 }
 
-export function resetBlankMcTokenStoreForTests(): void {
-  blankMcTokenStore = null
+export function resetBadgeRequestStoreForTests(): void {
+  badgeRequestStore = null
 }
 
 // University sign-ups and transcripts. Same backend choice: Postgres (shared Neon pool) when DATABASE_URL is set.

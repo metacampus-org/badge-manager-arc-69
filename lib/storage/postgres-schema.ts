@@ -1,7 +1,7 @@
 /**
- * Postgres (Neon) schema for the catalog, student, badge-issuance and blank mC Token stores.
+ * Postgres (Neon) schema for the catalog, student, badge-request and badge-issuance stores.
  *
- * Mirrors the SQLite schema in lib/academic-structure.ts (ACADEMIC_SCHEMA_VERSION 4):
+ * Mirrors the SQLite schema in lib/academic-structure.ts (ACADEMIC_SCHEMA_VERSION 5):
  * same tables, columns, CHECKs, foreign keys (ON DELETE RESTRICT) and partial unique
  * indexes. Every statement is idempotent (CREATE ... IF NOT EXISTS), so running it on a
  * new or already-migrated database is safe and never touches existing rows.
@@ -24,12 +24,18 @@
  * Version 6 adds a partial unique index on lower(contactEmail) WHERE status = 'pending', so two
  * concurrent sign-ups for the same email cannot both land as pending. If a v5 database already
  * has duplicate pending rows, ensurePostgresSchema throws (row ids, no emails) and changes nothing.
+ *
+ * Version 7 adds the off-chain badge_requests table (campus-verified student wallet: walletVerifiedAt,
+ * verifiedBy) and drops the per-ASA issuance unique index ux_badge_issuances_asa, because every
+ * metaBADGE is now one unit of the same mC Token ASA. Safe for existing rows: a new table, a
+ * dropped index and a new plain index. A v6 database keeps its old blank_mc_tokens table and rows
+ * untouched; nothing reads or writes it any more, and a new database does not create it.
  */
 import type { PgSqlDb } from './sql-db'
 import { assertNoPendingEmailDuplicates } from '../university-records'
 
-/** schema_version.version on Postgres: 4 = catalog, students, issuances, blank tokens; 5 adds sign-ups and transcripts; 6 adds the pending-email unique index. */
-export const POSTGRES_SCHEMA_VERSION = 6
+/** schema_version.version on Postgres: 4 = catalog, students, issuances; 5 adds sign-ups and transcripts; 6 adds the pending-email unique index; 7 adds badge_requests and drops the per-ASA issuance unique. */
+export const POSTGRES_SCHEMA_VERSION = 7
 
 /** One statement per entry (PGlite and the extended query protocol run one statement at a time). */
 export const POSTGRES_SCHEMA_STATEMENTS: readonly string[] = [
@@ -113,20 +119,6 @@ export const POSTGRES_SCHEMA_STATEMENTS: readonly string[] = [
   )`,
   `CREATE UNIQUE INDEX IF NOT EXISTS ux_treasury_seeds_campus_hash ON treasury_seeds (campusId, studentHash)`,
   `CREATE INDEX IF NOT EXISTS idx_treasury_seeds_campus ON treasury_seeds(campusId)`,
-  `CREATE TABLE IF NOT EXISTS blank_mc_tokens (
-    id SERIAL PRIMARY KEY,
-    campusId INTEGER NOT NULL REFERENCES campuses(id) ON DELETE RESTRICT,
-    asaId BIGINT NOT NULL,
-    issuerAddress TEXT NOT NULL,
-    status TEXT NOT NULL DEFAULT 'available' CHECK (status IN ('available', 'reserved', 'sealed')),
-    issuanceId INTEGER,
-    chainVerified INTEGER NOT NULL DEFAULT 0,
-    network TEXT NOT NULL,
-    recordedAt TEXT NOT NULL,
-    recordedBy TEXT
-  )`,
-  `CREATE UNIQUE INDEX IF NOT EXISTS ux_blank_mc_tokens_asa ON blank_mc_tokens (asaId)`,
-  `CREATE INDEX IF NOT EXISTS idx_blank_mc_tokens_pool ON blank_mc_tokens (campusId, issuerAddress, status)`,
   `CREATE TABLE IF NOT EXISTS badge_issuances (
     id SERIAL PRIMARY KEY,
     campusId INTEGER NOT NULL REFERENCES campuses(id) ON DELETE RESTRICT,
@@ -154,8 +146,25 @@ export const POSTGRES_SCHEMA_STATEMENTS: readonly string[] = [
   )`,
   `CREATE UNIQUE INDEX IF NOT EXISTS ux_badge_issuances_campus_request
     ON badge_issuances (campusId, requestHash) WHERE status != 'released'`,
-  `CREATE UNIQUE INDEX IF NOT EXISTS ux_badge_issuances_asa ON badge_issuances (asaId) WHERE status != 'released'`,
+  // v7: every metaBADGE is a unit of the same mC Token ASA, so the per-ASA unique index goes.
+  `DROP INDEX IF EXISTS ux_badge_issuances_asa`,
   `CREATE INDEX IF NOT EXISTS idx_badge_issuances_campus ON badge_issuances(campusId)`,
+  `CREATE INDEX IF NOT EXISTS idx_badge_issuances_wallet_asa ON badge_issuances (walletAddress, asaId)`,
+  `CREATE TABLE IF NOT EXISTS badge_requests (
+    id SERIAL PRIMARY KEY,
+    campusId INTEGER NOT NULL REFERENCES campuses(id) ON DELETE RESTRICT,
+    requestHash TEXT NOT NULL,
+    studentRowId INTEGER NOT NULL REFERENCES students(id) ON DELETE RESTRICT,
+    walletAddress TEXT NOT NULL,
+    hashVerified INTEGER NOT NULL DEFAULT 0,
+    issuanceId INTEGER,
+    requestedAt TEXT NOT NULL,
+    requestedBy TEXT,
+    walletVerifiedAt TEXT,
+    verifiedBy TEXT
+  )`,
+  `CREATE UNIQUE INDEX IF NOT EXISTS ux_badge_requests_campus_hash ON badge_requests (campusId, requestHash)`,
+  `CREATE INDEX IF NOT EXISTS idx_badge_requests_campus ON badge_requests(campusId)`,
   // University sign-ups and transcripts (same columns as SQLite; courses and verificationDocuments are JSON text).
   `CREATE TABLE IF NOT EXISTS transcripts (
     id SERIAL PRIMARY KEY,

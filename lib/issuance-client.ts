@@ -1,13 +1,16 @@
 /**
  * Browser-side client for the metaBADGE issuance APIs used by the /university-admin dashboard.
  *
- *   GET  /api/badge-requests?campusId=        on-chain requests + linked student + issuance
- *   POST /api/badge-requests/approve          reserve a blank mC Token, queue the unsigned seal group
+ *   GET  /api/badge-requests?campusId=        off-chain requests + student + active issuance
+ *   POST /api/badge-requests                  record a request for a linked student (campus-verified wallet)
+ *   POST /api/badge-requests/verify           record that the campus verified identity and wallet
+ *   POST /api/badge-requests/approve          check the mC Token opt-in, queue the unsigned seal group
  *   GET  /api/badge-requests/:id              one issuance, with fresh unsigned txns while seal_queued
  *   POST /api/badge-requests/:id/sealed       record the txId of the human-signed seal group
- *   POST /api/badge-requests/:id/release      return the reserved blank mC Token to the pool
+ *   POST /api/badge-requests/:id/release      set aside an unsigned seal group so the request can be approved again
  *
- * The seal group is [0] acfg seal with the ARC-69 note, [1] axfer to the student, [2] afrz.
+ * The seal group is [0] axfer of 1 mC Token to the student with the seal note (a clawback-authority
+ * transfer when the student's holding is already frozen), [1] afrz of the student's holding.
  * Nothing here signs or sends a transaction: the dashboard only shows the unsigned group for a
  * human to sign in the Treasury wallet. No React imports, so the checks can run it in Node.
  */
@@ -16,9 +19,13 @@ export type IssuanceStatus = "seal_queued" | "sealed" | "released"
 
 export interface SealStepView {
   index: number
-  type: "acfg" | "axfer" | "afrz"
+  /** "acfg" appears only on an issuance queued in an earlier format (release it and approve again). */
+  type: "axfer" | "afrz" | "acfg"
   from: string
   assetId: number
+  /** axfer only: "axfer" (plain transfer) or "clawback" (clawback-authority transfer, assetSender = Treasury). */
+  path?: "axfer" | "clawback"
+  assetSender?: string | null
   to?: string
   target?: string
   amount?: number
@@ -45,32 +52,36 @@ export interface IssuanceRecordView {
   sealedAt: string | null
   sealChainVerified: boolean
   releasedAt: string | null
-  seal?: { steps: SealStepView[]; instruction: string; signed: false; atomic: true; network: string }
+  seal?: { steps: SealStepView[]; instruction: string; signed: false; atomic: true; network: string; transferPath?: "axfer" | "clawback" }
   /** Base64 msgpack unsigned txns in group order, or null when algod could not be reached. */
   unsignedTxns?: string[] | null
   notice?: string
 }
 
 export interface BadgeRequestRow {
+  id: number
   requestHash: string
-  sender: string | null
-  requestedAt: number | null
-  txId: string | null
-  student: { id: number; studentId: string; studentHash: string | null } | null
+  walletAddress: string
+  requestedAt: string
+  requestedBy: string | null
+  walletVerifiedAt: string | null
+  verifiedBy: string | null
+  hashVerified: boolean
+  student: { id: number; studentId: string; studentHash: string | null; archived: boolean; walletMatches: boolean } | null
   issuance: { id: number; status: IssuanceStatus; asaId: number; courseId: number; sessionAsa: number; term: string; approvedAt: string } | null
 }
 
 export interface BadgeRequestList {
-  appId: number | null
-  notices: string[]
-  studentIdVerify: boolean
-  hiddenUnlinked: number
+  campusId: number
+  mcTokenAsaId: number
   requests: BadgeRequestRow[]
   issuances: IssuanceRecordView[]
 }
 
 export const issuanceUrls = {
   list: (campusId: number) => `/api/badge-requests?campusId=${encodeURIComponent(String(campusId))}`,
+  create: "/api/badge-requests",
+  verify: "/api/badge-requests/verify",
   approve: "/api/badge-requests/approve",
   get: (id: number) => `/api/badge-requests/${id}`,
   sealed: (id: number) => `/api/badge-requests/${id}/sealed`,
@@ -129,8 +140,29 @@ export function approveBody(input: ApproveInput): string {
   })
 }
 
+export interface CreateRequestInput {
+  campusId: number
+  studentRowId: number
+  walletAddress: string
+  /** The campus confirms it verified the student's identity and that this wallet is theirs. */
+  walletVerified: boolean
+}
+
+export function createRequestBody(input: CreateRequestInput): string {
+  return JSON.stringify({
+    campusId: input.campusId,
+    studentRowId: input.studentRowId,
+    walletAddress: input.walletAddress.trim(),
+    walletVerified: input.walletVerified === true,
+  })
+}
+
 export const issuanceClient = {
   list: (campusId: number, f?: FetchLike) => issuanceApi<BadgeRequestList>(issuanceUrls.list(campusId), {}, f),
+  createRequest: (input: CreateRequestInput, f?: FetchLike) =>
+    issuanceApi<BadgeRequestRow>(issuanceUrls.create, { method: "POST", body: createRequestBody(input) }, f),
+  verify: (campusId: number, requestHash: string, f?: FetchLike) =>
+    issuanceApi<BadgeRequestRow>(issuanceUrls.verify, { method: "POST", body: JSON.stringify({ campusId, requestHash }) }, f),
   approve: (input: ApproveInput, f?: FetchLike) =>
     issuanceApi<IssuanceRecordView>(issuanceUrls.approve, { method: "POST", body: approveBody(input) }, f),
   get: (id: number, f?: FetchLike) => issuanceApi<IssuanceRecordView>(issuanceUrls.get(id), {}, f),
@@ -199,26 +231,34 @@ export function describeIssuanceError(error: unknown): { status: number | null; 
   return { status, title, message }
 }
 
-export type QueueFilter = "all" | "awaiting" | "seal_queued" | "sealed"
+export type QueueFilter = "all" | "unverified" | "awaiting" | "seal_queued" | "sealed"
+export type RequestStage = "unverified" | "awaiting" | "seal_queued" | "sealed"
 
 /** Where a request is in the flow. A released issuance means the request can be approved again. */
-export function requestStage(row: Pick<BadgeRequestRow, "issuance">): "awaiting" | "seal_queued" | "sealed" {
+export function requestStage(row: Pick<BadgeRequestRow, "issuance" | "walletVerifiedAt">): RequestStage {
   const s = row.issuance?.status
   if (s === "seal_queued") return "seal_queued"
   if (s === "sealed") return "sealed"
-  return "awaiting"
+  return row.walletVerifiedAt ? "awaiting" : "unverified"
 }
 
-export const STAGE_LABEL: Record<ReturnType<typeof requestStage>, string> = {
+export const STAGE_LABEL: Record<RequestStage, string> = {
+  unverified: "Waiting for identity and wallet verification",
   awaiting: "Awaiting approval",
   seal_queued: "Approved: seal group waiting to be signed",
   sealed: "Sealed metaBADGE",
+}
+
+/** True when the request can be approved now: verified, and the student is active with the same linked wallet. */
+export function canApprove(row: Pick<BadgeRequestRow, "issuance" | "walletVerifiedAt" | "student">): boolean {
+  return requestStage(row) === "awaiting" && !!row.student && !row.student.archived && row.student.walletMatches
 }
 
 export function queueStats(rows: BadgeRequestRow[]) {
   const stages = rows.map(requestStage)
   return {
     total: rows.length,
+    unverified: stages.filter((s) => s === "unverified").length,
     awaiting: stages.filter((s) => s === "awaiting").length,
     sealQueued: stages.filter((s) => s === "seal_queued").length,
     sealed: stages.filter((s) => s === "sealed").length,

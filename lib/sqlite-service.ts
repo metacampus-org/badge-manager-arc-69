@@ -6,7 +6,7 @@ import { UniversityRecordsRepo, ensureUniversitySqliteSchema } from './universit
 import { ensureAcademicSchema, AcademicStructureRepo } from './academic-structure';
 import { StudentRecordsRepo } from './student-records';
 import { BadgeIssuanceRepo } from './badge-issuance';
-import { BlankMcTokenRepo } from './blank-mc-tokens';
+import { BadgeRequestRepo } from './badge-requests';
 
 export type { Course, TranscriptRecord, UniversitySignupRecord } from './university-records';
 
@@ -61,8 +61,8 @@ export class SQLiteService {
     return new BadgeIssuanceRepo(this.db);
   }
 
-  getBlankMcTokenRepo(): BlankMcTokenRepo {
-    return new BlankMcTokenRepo(this.db);
+  getBadgeRequestRepo(): BadgeRequestRepo {
+    return new BadgeRequestRepo(this.db);
   }
 
   /** University sign-ups and transcripts (async; the same repo runs on Postgres when DATABASE_URL is set). */

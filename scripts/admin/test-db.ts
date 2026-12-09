@@ -24,7 +24,7 @@ export const TEST_BACKEND: TestBackend = (process.env.TEST_DB || '').trim().toLo
 
 export interface TestDb {
   backend: TestBackend
-  /** Pass to the repositories (AcademicStructureRepo, StudentRecordsRepo, BadgeIssuanceRepo, BlankMcTokenRepo). */
+  /** Pass to the repositories (AcademicStructureRepo, StudentRecordsRepo, BadgeIssuanceRepo, BadgeRequestRepo). */
   db: SqlDb
   /** better-sqlite3 handle (SQLite backend only). */
   raw: BetterSqlite3.Database | null
@@ -36,7 +36,7 @@ export interface TestDb {
   close(): Promise<void>
 }
 
-/** Schema version a fresh test DB records: SQLite PRAGMA user_version 4, Postgres schema_version 6 (sign-ups, transcripts, pending-email unique index). */
+/** Schema version a fresh test DB records: SQLite PRAGMA user_version 5, Postgres schema_version 7 (adds badge_requests; drops the per-ASA issuance unique). */
 export const EXPECTED_SCHEMA_VERSION: number = TEST_BACKEND === 'pglite' ? POSTGRES_SCHEMA_VERSION : ACADEMIC_SCHEMA_VERSION
 
 export function backendLabel(): string {
@@ -80,7 +80,7 @@ const CAMEL = new Map(
     'linkedAt', 'studentRowId', 'amountMicroAlgos', 'queuedAt', 'queuedBy', 'paymentJson', 'asaId', 'issuerAddress',
     'issuanceId', 'chainVerified', 'recordedAt', 'recordedBy', 'requestHash', 'courseId', 'sessionAsa', 'hashVerified',
     'noteJson', 'sealJson', 'approvedAt', 'approvedBy', 'sealTxId', 'sealedAt', 'sealedBy', 'sealChainVerified',
-    'releasedAt', 'releasedBy',
+    'releasedAt', 'releasedBy', 'requestedAt', 'requestedBy', 'walletVerifiedAt', 'verifiedBy',
   ].map((c) => [c.toLowerCase(), c])
 )
 

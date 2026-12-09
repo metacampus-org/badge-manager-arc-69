@@ -182,7 +182,7 @@ export class BadgeService {
   /**
    * @deprecated Old local-storage approve flow (approve_badge_request + create_meta_badge, never sent).
    * The /university-admin dashboard no longer calls it: approval now goes through
-   * POST /api/badge-requests/approve (reserve a blank mC Token, unsigned seal group), then
+   * POST /api/badge-requests/approve (unsigned seal group: mC Token transfer, freeze), then
    * /api/badge-requests/:id/sealed or /release. See lib/issuance-client.ts.
    */
   async approveBadgeRequest(

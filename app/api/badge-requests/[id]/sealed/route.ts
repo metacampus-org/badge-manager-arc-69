@@ -13,9 +13,9 @@ type Ctx = { params: Promise<{ id: string }> }
 
 /**
  * POST /api/badge-requests/:id/sealed — record the transaction id of the human-signed seal group.
- * Body: { txId }. The reserved blank mC Token becomes a metaBADGE (status `sealed`).
- * When algod or the indexer is reachable, the txId must be a confirmed group of
- * [acfg on that ASA from the issuer with the note, axfer 1 to the student, afrz frozen].
+ * Body: { txId }. The mC Token unit sent to the student is then a metaBADGE (status `sealed`).
+ * When the indexer is reachable, the txId must be a confirmed group of
+ * [axfer 1 mC Token from the issuer to the student with the seal note, afrz frozen].
  * A mismatch is 409. If the node is unreachable, the seal is recorded as not chain-verified,
  * with a notice. Idempotent for the same txId, 409 for a different one. Does not sign or send.
  */

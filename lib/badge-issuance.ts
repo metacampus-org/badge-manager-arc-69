@@ -1,56 +1,70 @@
 /**
- * Badge issuance: approve an on-chain badge request and queue the unsigned seal group
- * that turns a blank mC Token into a metaBADGE.
+ * Badge issuance: approve an off-chain badge request and queue the unsigned seal group that
+ * sends one mC Token to the student as a metaBADGE.
  *
  * Nothing here signs or sends. The Badge Manager builds and stores the transactions; a human
- * signs them with the issuer wallet. Agents never hold issuer or Treasury keys.
+ * signs them with the Treasury (issuer) wallet. The app never holds issuer or Treasury keys.
  *
- * Flow (no revocation, no delete, no unfreeze):
- *   1. The Treasury pre-mints blank mC Tokens (blank-mc-tokens.ts): total 1, decimals 0, no note.
- *   2. Approving a request reserves ONE available blank mC Token for that campus/issuer
- *      (atomically) and stores the unsigned seal group, status `seal_queued`:
- *        [0] acfg  reconfigure the reserved blank mC Token with the ARC-69 note (the seal:
- *                  student hash, course, session_asa, SLOs, request id, term, institution).
- *                  Restates manager, freeze, clawback = issuer exactly as at the blank mint
- *                  (an acfg that omits a role clears it), reserve stays empty.
- *        [1] axfer 1 unit issuer -> student (the student must already be opted in)
- *        [2] afrz  freeze the student's holding (frozen = true)
- *      One atomic group, all sent by the issuer.
+ * A metaBADGE is 1 unit of the existing TestNet mC Token ASA (MC_TOKEN_ASA_ID, 773957514),
+ * sent from the campus Treasury. Nothing new is minted, and there is no acfg: ARC-69 metadata on
+ * the ASA would be shared by every unit, so the seal lives in the transfer's note instead.
+ *
+ * Flow (no delete, no unfreeze):
+ *   1. The campus records a badge request off-chain (lib/badge-requests.ts) after it has
+ *      verified the student's identity and that the requesting wallet is theirs.
+ *   2. Approving the request checks that the student wallet has opted in to mC Token and that
+ *      the Treasury holds at least 1 unit, then stores the unsigned seal group, status
+ *      `seal_queued`:
+ *        [0] axfer 1 mC Token Treasury -> student, note = the institutional seal JSON
+ *            (ARC-69 shape: student hash, course, session_asa, SLOs, request id, term,
+ *            institution; at most 1024 bytes)
+ *        [1] afrz  freeze the student's mC Token holding (frozen = true)
+ *      One atomic group with one group id, both sent by the Treasury.
+ *      A student whose holding is already frozen (a later metaBADGE) cannot receive a plain
+ *      transfer, so [0] is then a clawback-authority transfer: sent by the Treasury as the
+ *      clawback account with assetSender = Treasury. See docs/second-badge-transfer.md.
  *   3. After a human signs and sends it, POST .../sealed records the txId: status `sealed`.
- *      When algod or the indexer is reachable, the txId must be a confirmed group of
- *      [acfg on that ASA from the issuer with the note, axfer 1 to the student, afrz frozen].
- *      A mismatch is 409. If the node is unreachable, the seal is recorded as not
- *      chain-verified, with a notice. Only a sealed token is called a metaBADGE.
+ *      When the indexer is reachable, the txId must be a confirmed group matching the plan.
  *   4. POST .../release (admin-only, never deletes): a `seal_queued` issuance that was never
- *      sealed returns its reserved blank mC Token to the pool as available and is marked
- *      `released` (releasedAt / releasedBy). The same request can then be approved again
- *      (partial unique index ignores released rows). A sealed issuance returns 409.
+ *      sealed is marked `released`; the request can then be approved again. A sealed
+ *      metaBADGE cannot be released.
  *
- * INTERIM, TESTNET ONLY (see issuance-network.ts): manager, freeze and clawback stay = Treasury.
- * On TestNet the Treasury can still edit the note or unfreeze. This is a known gap. The seal
- * does NOT clear manager, freeze or clawback.
- * TODO(George): lost-wallet reissue = a clawback restricted to moving the badge to the same
- * student's new wallet. Clearing the manager would make clawback permanent and close that
- * decision. MainNet is blocked and not targeted this release; account recovery and reissue are pending next release.
+ * TestNet only (see issuance-network.ts). The Treasury keeps manager, freeze and clawback on
+ * mC Token; clawback is used only as the transfer mechanism for later metaBADGEs. Account
+ * recovery is pending next release.
  *
  * Terminology: a course is taught as one or more sessions per term. The per-session SLO text
- * ASA is the session ASA (`session_asa` in the note). An approved SLO or curriculum change
- * takes effect in the next session of the same course.
+ * ASA is the session ASA (`session_asa` in the note).
  */
 import algosdk from 'algosdk'
 import { createHash } from 'node:crypto'
 import type Database from 'better-sqlite3'
-import { AcademicError, parseId } from './academic-structure'
+import { AcademicError } from './academic-structure'
 import { assertNotMainnet, assertNotMainnetParams } from './issuance-network'
 import { isUniqueViolation, toSqlDb, type SqlDb } from './storage/sql-db'
 
 export const BADGE_NOTE_SCHEMA = 'metabadge/1' as const
-/** ARC-69 notes must fit in the 1 KB note field. */
+/** The seal note must fit in the 1 KB note field. */
 export const MAX_BADGE_NOTE_BYTES = 1024
 export const REQUEST_HASH_RE = /^[0-9a-f]{48}$/
 const TERM_RE = /^[A-Za-z0-9][A-Za-z0-9 ._:-]{0,31}$/
 const TX_ID_RE = /^[A-Z2-7]{52}$/
 export const SEAL_NOT_INDEXED_MESSAGE = 'The seal transaction is not indexed yet, retry shortly'
+
+/** The existing TestNet mC Token ASA. A metaBADGE is 1 unit of it, sent from the Treasury. */
+export const MC_TOKEN_ASA_ID = 773957514
+
+/**
+ * How [0] moves the unit:
+ *   'axfer'    a plain transfer from the Treasury (the student's holding is not frozen yet);
+ *   'clawback' a clawback-authority transfer (sender = Treasury as clawback, assetSender =
+ *              Treasury), which still delivers when the student's holding is frozen.
+ */
+export type TransferPath = 'axfer' | 'clawback'
+
+/** Shown when a stored seal group predates this format (it cannot be rebuilt or verified). */
+export const LEGACY_SEAL_MESSAGE =
+  'This issuance was queued with an earlier seal group format and cannot be signed now. Release it, then approve the request again.'
 
 export type IssuanceStatus = 'seal_queued' | 'sealed' | 'released'
 
@@ -75,23 +89,24 @@ export interface Arc69Note {
 export type UnsignedSealStep =
   | {
       index: 0
-      type: 'acfg'
+      type: 'axfer'
+      path: TransferPath
       from: string
+      /** Set only on the clawback path: the account the unit is taken from (the Treasury). */
+      assetSender: string | null
+      to: string
       assetId: number
-      manager: string
-      freeze: string
-      clawback: string
-      reserve: ''
+      amount: 1
       noteJson: string
       noteBytes: number
     }
-  | { index: 1; type: 'axfer'; from: string; to: string; assetId: number; amount: 1 }
-  | { index: 2; type: 'afrz'; from: string; target: string; assetId: number; frozen: true }
+  | { index: 1; type: 'afrz'; from: string; target: string; assetId: number; frozen: true }
 
 export interface UnsignedSealGroup {
   atomic: true
   network: string
   signed: false
+  transferPath: TransferPath
   steps: UnsignedSealStep[]
   instruction: string
 }
@@ -109,7 +124,7 @@ export interface BadgeIssuanceRecord {
   hashVerified: boolean
   status: IssuanceStatus
   note: Arc69Note
-  /** ASA id of the reserved blank mC Token (becomes the metaBADGE once sealed). */
+  /** The mC Token ASA id (MC_TOKEN_ASA_ID); one unit of it is the metaBADGE once sealed. */
   asaId: number
   seal: UnsignedSealGroup
   network: string
@@ -190,14 +205,14 @@ export function validateSessionAsa(raw: unknown): number {
 /**
  * The plain 409 for approving a request that already has an active issuance on this campus.
  * A `sealed` issuance is a metaBADGE and can never be approved again; a `seal_queued` one is
- * waiting for its seal group to be signed (record the seal, or release the blank mC Token first).
+ * waiting for its seal group to be signed (record the seal, or release the issuance first).
  * Released issuances do not block a new approval.
  */
 export function alreadyApprovedMessage(status: IssuanceStatus | null | undefined): string {
   if (status === 'sealed') {
     return 'Already approved and sealed: the metaBADGE for this badge request is sealed on this campus, so it cannot be approved again.'
   }
-  return 'Already approved: this badge request is waiting for its seal group to be signed. Record the seal, or release the blank mC Token before approving again.'
+  return 'Already approved: this badge request is waiting for its seal group to be signed. Record the seal, or release it before approving again.'
 }
 
 /** Internal marker: a 409 raised inside the approve transaction that must be re-checked once it has rolled back. */
@@ -262,11 +277,20 @@ export function buildArc69Note(input: {
   return { note, json, bytes }
 }
 
+/** True when a stored seal group uses the current [axfer with note, afrz] format. */
+export function isCurrentSealGroup(group: UnsignedSealGroup | null | undefined): boolean {
+  const [send, freeze] = group?.steps ?? []
+  return group?.steps?.length === 2 && send?.type === 'axfer' && freeze?.type === 'afrz'
+}
+
+const SEAL_INSTRUCTION_TAIL =
+  'After it confirms, record the transaction id. Interim TestNet only: the Treasury keeps manager, freeze and clawback.'
+
 /**
- * The unsigned seal group for one reserved blank mC Token. Order matters:
- * [0] acfg (note) then [1] axfer then [2] afrz. Refuses on MainNet.
- * The acfg restates manager, freeze and clawback = issuer, exactly as at the blank mint,
- * because an acfg that omits a role clears it. Reserve stays empty.
+ * The unsigned seal group for one approved request. Order matters: [0] axfer of 1 mC Token to
+ * the student carrying the seal note, then [1] afrz freezing the student's holding. On the
+ * 'clawback' path [0] is a clawback-authority transfer (assetSender = Treasury), which still
+ * delivers to an already-frozen holding. Refuses on MainNet.
  */
 export function buildUnsignedSealGroup(opts: {
   issuer: string
@@ -274,32 +298,35 @@ export function buildUnsignedSealGroup(opts: {
   assetId: number
   noteJson: string
   network: string
+  path?: TransferPath
 }): UnsignedSealGroup {
   assertNotMainnet(opts.network)
+  const path: TransferPath = opts.path ?? 'axfer'
+  const first =
+    path === 'clawback'
+      ? 'The student already holds a frozen mC Token, so the transfer is sent by the Treasury as the clawback account (asset sender = Treasury), which can deliver to a frozen holding.'
+      : 'The student must already be opted in to mC Token.'
   return {
     atomic: true,
     network: opts.network,
     signed: false,
+    transferPath: path,
     steps: [
       {
         index: 0,
-        type: 'acfg',
+        type: 'axfer',
+        path,
         from: opts.issuer,
+        assetSender: path === 'clawback' ? opts.issuer : null,
+        to: opts.student,
         assetId: opts.assetId,
-        manager: opts.issuer,
-        freeze: opts.issuer,
-        // TODO(George): lost-wallet reissue = clawback restricted to the same student's new wallet.
-        // Do not clear clawback or manager until that is decided (see issuance-network.ts).
-        clawback: opts.issuer,
-        reserve: '',
+        amount: 1,
         noteJson: opts.noteJson,
         noteBytes: Buffer.byteLength(opts.noteJson, 'utf8'),
       },
-      { index: 1, type: 'axfer', from: opts.issuer, to: opts.student, assetId: opts.assetId, amount: 1 },
-      { index: 2, type: 'afrz', from: opts.issuer, target: opts.student, assetId: opts.assetId, frozen: true },
+      { index: 1, type: 'afrz', from: opts.issuer, target: opts.student, assetId: opts.assetId, frozen: true },
     ],
-    instruction:
-      'The student must opt in first. A human signs all three with the issuer wallet as one atomic group, in this order: seal the blank mC Token with its ARC-69 note, transfer it to the student, freeze the student holding. After it confirms, record the transaction id. Interim TestNet only: the Treasury keeps manager, freeze and clawback.',
+    instruction: `${first} A human signs both with the Treasury wallet as one atomic group, in this order: transfer 1 mC Token to the student with the seal note, then freeze the student holding. ${SEAL_INSTRUCTION_TAIL}`,
   }
 }
 
@@ -307,27 +334,18 @@ export function buildUnsignedSealGroup(opts: {
 export function sealTxns(group: UnsignedSealGroup, params: algosdk.SuggestedParams): algosdk.Transaction[] {
   assertNotMainnet(group.network)
   assertNotMainnetParams(params)
-  const [seal, send, freeze] = group.steps
-  if (seal?.type !== 'acfg' || send?.type !== 'axfer' || freeze?.type !== 'afrz') {
-    throw new AcademicError(500, 'Seal group is out of order')
-  }
+  if (!isCurrentSealGroup(group)) throw new AcademicError(409, LEGACY_SEAL_MESSAGE)
+  const [send, freeze] = group.steps
+  if (send.type !== 'axfer' || freeze.type !== 'afrz') throw new AcademicError(500, 'Seal group is out of order')
   const txns = [
-    algosdk.makeAssetConfigTxnWithSuggestedParamsFromObject({
-      sender: seal.from,
-      assetIndex: seal.assetId,
-      manager: seal.manager,
-      freeze: seal.freeze,
-      clawback: seal.clawback,
-      reserve: undefined,
-      note: new TextEncoder().encode(seal.noteJson),
-      strictEmptyAddressChecking: false,
-      suggestedParams: params,
-    }),
     algosdk.makeAssetTransferTxnWithSuggestedParamsFromObject({
       sender: send.from,
       receiver: send.to,
       amount: 1,
       assetIndex: send.assetId,
+      // Clawback path only: the Treasury (clawback account) moves the unit out of its own holding.
+      ...(send.path === 'clawback' && send.assetSender ? { assetSender: send.assetSender } : {}),
+      note: new TextEncoder().encode(send.noteJson),
       suggestedParams: params,
     }),
     algosdk.makeAssetFreezeTxnWithSuggestedParamsFromObject({
@@ -353,13 +371,11 @@ export interface SealTxnOnChain {
   assetId: number | null
   note?: string | null
   to?: string | null
+  /** Clawback transfers only: the account the unit was taken from. */
+  assetSender?: string | null
   amount?: number | bigint
   target?: string | null
   frozen?: boolean
-  manager?: string | null
-  freeze?: string | null
-  clawback?: string | null
-  reserve?: string | null
 }
 
 export interface SealGroupOnChain {
@@ -373,33 +389,31 @@ export interface SealGroupOnChain {
 /** Returns the reasons a recorded txId is not the expected seal group (empty list = OK). */
 export function sealGroupProblems(
   info: SealGroupOnChain,
-  expected: { txId: string; issuer: string; student: string; assetId: number; noteJson: string }
+  expected: { txId: string; issuer: string; student: string; assetId: number; noteJson: string; path: TransferPath }
 ): string[] {
   const problems: string[] = []
   if (!info.confirmed) problems.push('the transaction is not confirmed')
-  if (info.transactions.length !== 3) {
-    problems.push('the group must contain exactly 3 transactions')
+  if (info.transactions.length !== 2) {
+    problems.push('the group must contain exactly 2 transactions')
     return problems
   }
-  const [acfg, axfer, afrz] = info.transactions
-  if (acfg.type !== 'acfg') problems.push('[0] must be an acfg')
-  if (acfg.from !== expected.issuer) problems.push('[0] acfg is not from the issuer')
-  if (Number(acfg.assetId) !== expected.assetId) problems.push('[0] acfg is not on the reserved ASA')
-  if (acfg.note !== expected.noteJson) problems.push('[0] acfg note does not match the stored ARC-69 note')
-  if (acfg.manager !== expected.issuer) problems.push('[0] acfg manager is not the issuer')
-  if (acfg.freeze !== expected.issuer) problems.push('[0] acfg freeze is not the issuer')
-  if (acfg.clawback !== expected.issuer) problems.push('[0] acfg clawback is not the issuer')
-  if (acfg.reserve) problems.push('[0] acfg reserve is not empty')
-  if (axfer.type !== 'axfer') problems.push('[1] must be an axfer')
-  if (axfer.from !== expected.issuer) problems.push('[1] axfer is not from the issuer')
-  if (Number(axfer.assetId) !== expected.assetId) problems.push('[1] axfer is not of the reserved ASA')
-  if (axfer.to !== expected.student) problems.push('[1] axfer is not to the student wallet')
-  if (BigInt(axfer.amount ?? -1) !== BigInt(1)) problems.push('[1] axfer amount is not 1')
-  if (afrz.type !== 'afrz') problems.push('[2] must be an afrz')
-  if (afrz.from !== expected.issuer) problems.push('[2] afrz is not from the issuer')
-  if (Number(afrz.assetId) !== expected.assetId) problems.push('[2] afrz is not of the reserved ASA')
-  if (afrz.target !== expected.student) problems.push('[2] afrz target is not the student wallet')
-  if (afrz.frozen !== true) problems.push('[2] afrz is not frozen=true')
+  const [axfer, afrz] = info.transactions
+  if (axfer.type !== 'axfer') problems.push('[0] must be an axfer')
+  if (axfer.from !== expected.issuer) problems.push('[0] axfer is not from the issuer')
+  if (Number(axfer.assetId) !== expected.assetId) problems.push('[0] axfer is not of mC Token')
+  if (axfer.to !== expected.student) problems.push('[0] axfer is not to the student wallet')
+  if (BigInt(axfer.amount ?? -1) !== BigInt(1)) problems.push('[0] axfer amount is not 1')
+  if (axfer.note !== expected.noteJson) problems.push('[0] axfer note does not match the stored seal note')
+  if (expected.path === 'clawback') {
+    if (axfer.assetSender !== expected.issuer) problems.push('[0] clawback transfer does not take the unit from the issuer')
+  } else if (axfer.assetSender) {
+    problems.push('[0] axfer must not be a clawback transfer')
+  }
+  if (afrz.type !== 'afrz') problems.push('[1] must be an afrz')
+  if (afrz.from !== expected.issuer) problems.push('[1] afrz is not from the issuer')
+  if (Number(afrz.assetId) !== expected.assetId) problems.push('[1] afrz is not of mC Token')
+  if (afrz.target !== expected.student) problems.push('[1] afrz target is not the student wallet')
+  if (afrz.frozen !== true) problems.push('[1] afrz is not frozen=true')
   return problems
 }
 
@@ -429,6 +443,9 @@ export async function recordSealedIssuance(
     throw new AcademicError(409, 'This metaBADGE is already sealed; the transaction id cannot be changed')
   }
   if (existing.status === 'sealed' && existing.sealChainVerified) return existing
+  if (existing.status === 'seal_queued' && !isCurrentSealGroup(existing.seal)) {
+    throw new AcademicError(409, LEGACY_SEAL_MESSAGE)
+  }
 
   let chainVerified = false
   let notice: string | undefined
@@ -446,13 +463,13 @@ export async function recordSealedIssuance(
         student: existing.walletAddress,
         assetId: existing.asaId,
         noteJson: JSON.stringify(existing.note),
+        path: existing.seal.transferPath ?? 'axfer',
       })
       if (problems.length) {
         const message = `Transaction ${txId} is not the confirmed seal group for this issuance: ${problems.join('; ')}`
         if (existing.status === 'sealed') {
           // An unverified seal stays sealed. Log the later mismatch; do not change state.
           console.error('[badge-requests] later seal check does not match a recorded unverified seal; state left unchanged:', message)
-          throw new AcademicError(409, message)
         }
         throw new AcademicError(409, message)
       }
@@ -466,7 +483,6 @@ export async function recordSealedIssuance(
   const record = await deps.issuances.recordSealed(id, txId, sealedBy, chainVerified)
   return notice ? { ...record, notice } : record
 }
-
 
 // ---------------------------------------------------------------------------
 // Store (SQLite; same table shape for the Postgres adapter)
@@ -492,6 +508,26 @@ function fromRow(r: Row): BadgeIssuanceRecord {
 
 function now(): string {
   return new Date().toISOString()
+}
+
+export interface ApproveIssuanceInput {
+  campusId: number
+  requestHash: string
+  studentRowId: number
+  courseId: number
+  sessionAsa: number
+  walletAddress: string
+  issuerAddress: string
+  term: string
+  hashVerified: boolean
+  note: Arc69Note
+  noteJson: string
+  network: string
+  approvedBy?: string | null
+  /** mC Token ASA id; defaults to MC_TOKEN_ASA_ID. */
+  assetId?: number
+  /** True when the chain shows the student's (or the Treasury's) mC Token holding is frozen. */
+  holdingFrozen?: boolean
 }
 
 export class BadgeIssuanceRepo {
@@ -525,36 +561,25 @@ export class BadgeIssuanceRepo {
   }
 
   /**
-   * Approve a request: in ONE transaction, reserve one available blank mC Token for this
-   * campus and issuer, build the seal group for it, and store the issuance (`seal_queued`).
-   * One active issuance per request per campus (released rows do not block a new approval).
-   * 409 if the pool has no blank mC Token left.
+   * Approve a request: in ONE transaction, claim the off-chain badge request, pick the transfer
+   * path, build the seal group and store the issuance (`seal_queued`). One active issuance per
+   * request per campus (released rows do not block a new approval).
+   *
+   * Transfer path: 'clawback' when the chain shows a frozen holding (holdingFrozen) OR this
+   * wallet already has another active (seal_queued or sealed) issuance of the same ASA, since
+   * that one leaves the holding frozen once it is signed. Otherwise a plain 'axfer'.
    *
    * SQLite: the whole transaction holds the database write lock (BEGIN IMMEDIATE). Postgres:
    * the transaction first takes pg_advisory_xact_lock keyed on (campus, request hash), so
-   * concurrent approvals of the SAME request run one at a time, and only then re-checks for an
-   * existing issuance. Only after that is a token claimed with SELECT ... FOR UPDATE SKIP LOCKED
-   * (so approvals of different requests never get the same blank mC Token; the conditional
-   * UPDATE below re-checks status = 'available'). A loser therefore never touches the pool.
-   * As a backstop, a unique violation (23505) or a token miss is turned into the "Already
-   * approved" 409 with the winner's issuanceId and status, re-read AFTER the failed Postgres
-   * transaction has rolled back (a statement in an aborted transaction cannot run).
+   * concurrent approvals of the SAME request run one at a time, then a second advisory lock on
+   * the student wallet, so two different requests for the same student pick their transfer
+   * paths one at a time. Only then does it re-check for an existing issuance and claim the
+   * request row with a conditional UPDATE (issuanceId IS NULL). As a backstop, a unique
+   * violation (23505) or a lost claim is turned into the "Already approved" 409 with the
+   * winner's issuanceId and status, re-read AFTER the failed Postgres transaction has rolled
+   * back (a statement in an aborted transaction cannot run).
    */
-  async approve(input: {
-    campusId: number
-    requestHash: string
-    studentRowId: number
-    courseId: number
-    sessionAsa: number
-    walletAddress: string
-    issuerAddress: string
-    term: string
-    hashVerified: boolean
-    note: Arc69Note
-    noteJson: string
-    network: string
-    approvedBy?: string | null
-  }): Promise<BadgeIssuanceRecord> {
+  async approve(input: ApproveIssuanceInput): Promise<BadgeIssuanceRecord> {
     assertNotMainnet(input.network)
     let issuanceId: number
     try {
@@ -574,44 +599,34 @@ export class BadgeIssuanceRepo {
     return this.get(issuanceId)
   }
 
-  private async approveInTransaction(input: {
-    campusId: number
-    requestHash: string
-    studentRowId: number
-    courseId: number
-    sessionAsa: number
-    walletAddress: string
-    issuerAddress: string
-    term: string
-    hashVerified: boolean
-    note: Arc69Note
-    noteJson: string
-    network: string
-    approvedBy?: string | null
-  }): Promise<number> {
+  private async approveInTransaction(input: ApproveIssuanceInput): Promise<number> {
     const postgres = this.db.dialect === 'postgres'
-    const lockClause = postgres ? ' FOR UPDATE SKIP LOCKED' : ''
+    const assetId = input.assetId ?? MC_TOKEN_ASA_ID
     return this.db.transaction(async (): Promise<number> => {
       if (postgres) {
-        // Serialize per (campus, request) BEFORE claiming a token. Released on commit/rollback.
+        // Serialize per (campus, request), then per student wallet. Released on commit/rollback.
         await this.db.get('SELECT pg_advisory_xact_lock(?::int, hashtext(?)) AS locked', [input.campusId, input.requestHash])
+        await this.db.get('SELECT pg_advisory_xact_lock(hashtext(?)) AS locked', [`mc-wallet:${input.walletAddress}`])
       }
       const active = await this.findByRequest(input.campusId, input.requestHash)
       if (active) throw alreadyApprovedError(active)
-      // Prefer chain-verified blank mC Tokens, then the oldest.
-      const token = await this.db.get<{ id: number; asaId: number }>(
-        `SELECT id, asaId FROM blank_mc_tokens
-         WHERE campusId = ? AND issuerAddress = ? AND status = 'available'
-         ORDER BY chainVerified DESC, id ASC LIMIT 1${lockClause}`,
-        [input.campusId, input.issuerAddress]
+      const request = await this.db.get<{ id: number; issuanceId: number | null }>(
+        'SELECT id, issuanceId FROM badge_requests WHERE campusId = ? AND requestHash = ?',
+        [input.campusId, input.requestHash]
       )
-      if (!token) throw raceCheckError(new AcademicError(409, 'No blank mC Token available; mint more first'))
+      if (!request) throw new AcademicError(404, 'No badge request with that hash on this campus')
+      const other = await this.db.get<{ id: number }>(
+        `SELECT id FROM badge_issuances WHERE walletAddress = ? AND asaId = ? AND status != 'released' LIMIT 1`,
+        [input.walletAddress, assetId]
+      )
+      const path: TransferPath = input.holdingFrozen || other ? 'clawback' : 'axfer'
       const seal = buildUnsignedSealGroup({
         issuer: input.issuerAddress,
         student: input.walletAddress,
-        assetId: token.asaId,
+        assetId,
         noteJson: input.noteJson,
         network: input.network,
+        path,
       })
       let newId: number
       try {
@@ -631,7 +646,7 @@ export class BadgeIssuanceRepo {
             input.term,
             input.hashVerified ? 1 : 0,
             JSON.stringify(input.note),
-            token.asaId,
+            assetId,
             JSON.stringify(seal),
             input.network,
             now(),
@@ -642,16 +657,17 @@ export class BadgeIssuanceRepo {
         if (isUniqueViolation(e)) throw raceCheckError(new AcademicError(409, ALREADY_APPROVED_PLACEHOLDER))
         throw e
       }
-      const upd = await this.db.run(
-        `UPDATE blank_mc_tokens SET status = 'reserved', issuanceId = ? WHERE id = ? AND status = 'available'`,
-        [newId, token.id]
+      // Claim the request row: only one active issuance may point at it.
+      const claim = await this.db.run(
+        `UPDATE badge_requests SET issuanceId = ? WHERE id = ? AND issuanceId IS NULL`,
+        [newId, request.id]
       )
-      if (upd.changes !== 1) throw raceCheckError(new AcademicError(409, 'No blank mC Token available; mint more first'))
+      if (claim.changes !== 1) throw raceCheckError(new AcademicError(409, ALREADY_APPROVED_PLACEHOLDER))
       return newId
     })
   }
 
-  /** Record the transaction id of the human-signed seal group. The reserved blank mC Token becomes a metaBADGE. */
+  /** Record the transaction id of the human-signed seal group. The sent mC Token unit is then a metaBADGE. */
   async recordSealed(
     id: number,
     rawTxId: unknown,
@@ -673,22 +689,18 @@ export class BadgeIssuanceRepo {
       }
       return existing
     }
-    await this.db.transaction(async () => {
-      const upd = await this.db.run(
-        `UPDATE badge_issuances SET status = 'sealed', sealTxId = ?, sealedAt = ?, sealedBy = ?, sealChainVerified = ?
-         WHERE id = ? AND status = 'seal_queued'`,
-        [txId, now(), sealedBy ?? null, chainVerified ? 1 : 0, id]
-      )
-      if (upd.changes !== 1) throw new AcademicError(409, 'This issuance is not waiting for a seal')
-      await this.db.run(`UPDATE blank_mc_tokens SET status = 'sealed' WHERE issuanceId = ? AND status = 'reserved'`, [id])
-    })
+    const upd = await this.db.run(
+      `UPDATE badge_issuances SET status = 'sealed', sealTxId = ?, sealedAt = ?, sealedBy = ?, sealChainVerified = ?
+       WHERE id = ? AND status = 'seal_queued'`,
+      [txId, now(), sealedBy ?? null, chainVerified ? 1 : 0, id]
+    )
+    if (upd.changes !== 1) throw new AcademicError(409, 'This issuance is not waiting for a seal')
     return this.get(id)
   }
 
   /**
-   * Release a `seal_queued` issuance: return its reserved blank mC Token to the pool as available
-   * and mark this row `released`. Never deletes. A sealed issuance returns 409. The same request
-   * can then be approved again.
+   * Release a `seal_queued` issuance: mark it `released` and free its badge request so it can be
+   * approved again. Never deletes. A sealed metaBADGE cannot be released (409).
    */
   async release(id: number, releasedBy?: string | null): Promise<BadgeIssuanceRecord> {
     const existing = await this.get(id)
@@ -705,13 +717,7 @@ export class BadgeIssuanceRepo {
         [now(), releasedBy ?? null, id]
       )
       if (upd.changes !== 1) throw new AcademicError(409, 'This issuance is not waiting for a seal')
-      const tok = await this.db.run(
-        `UPDATE blank_mc_tokens SET status = 'available', issuanceId = NULL WHERE issuanceId = ? AND status = 'reserved'`,
-        [id]
-      )
-      if (tok.changes !== 1) {
-        throw new AcademicError(409, 'The reserved blank mC Token could not be returned to the pool')
-      }
+      await this.db.run(`UPDATE badge_requests SET issuanceId = NULL WHERE issuanceId = ?`, [id])
     })
     return this.get(id)
   }

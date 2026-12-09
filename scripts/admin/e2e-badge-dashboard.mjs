@@ -5,13 +5,15 @@
  * Starts `next start` itself (run `npm run build` first) on a fresh temp SQLite database,
  * seeds a campus / department / course through the real admin API, signs a scratch admin
  * session cookie (random AUTH_SESSION_SECRET, never reused), and drives the dashboard with
- * Playwright. The /api/badge-requests* routes are stubbed in the browser (there is no chain
- * here), so the check covers what the UI sends and how it shows each answer:
- *   - list, approve (reserves a blank mC Token), the unsigned seal group [acfg, axfer, afrz],
- *     record seal (txId), release; the old local-storage / approve_badge_request flow is never called
- *   - 409 (MainNet, no blank mC Token, missing holding, duplicate approve) and 503 (algod outage)
- *     shown as clear alerts
- *   - one real (unstubbed) load: with no badge app id configured the real API's notice is shown
+ * Playwright. First, against the real API (no chain calls): record a badge request for a linked
+ * student and verify the student's identity and wallet. Then the /api/badge-requests* routes are
+ * stubbed in the browser (there is no chain here), so the check covers what the UI sends and how
+ * it shows each answer:
+ *   - list, approve, the unsigned seal group [axfer of 1 mC Token with the seal note, afrz],
+ *     including the clawback-authority transfer for a later metaBADGE, record seal (txId), release;
+ *     the old local-storage / approve_badge_request flow is never called
+ *   - 409 (MainNet, wallet not opted in to mC Token, Treasury holds none, duplicate approve) and
+ *     503 (algod outage) shown as clear alerts
  * Nothing is signed or sent. Fake data only (Demo University, DEMO-0001, admin@example.edu).
  *
  *   npm run build
@@ -83,6 +85,7 @@ async function startServer() {
       DATABASE_URL: "",
       NEXT_PUBLIC_BADGE_APP_ID: "",
       NEXT_PUBLIC_ALGORAND_APP_ID: "",
+      MC_LIVE_TESTNET: "",
     },
     stdio: ["ignore", "pipe", "pipe"],
   })
@@ -128,29 +131,31 @@ const addr = (n) => algosdk.encodeAddress(new Uint8Array(32).fill(n))
 const TREASURY = addr(31)
 const ALEX = addr(32)
 const JORDAN = addr(33)
-const STRANGER = addr(34)
+const RILEY = addr(34)
+const SAM = addr(35)
 const H_ALEX = "a1".repeat(24)
 const H_JORDAN = "b2".repeat(24)
-const H_STRANGER = "c3".repeat(24)
+const H_RILEY = "c3".repeat(24)
 const H_SEALED = "d4".repeat(24)
+const H_SAM = "e5".repeat(24)
+const MC = 773957514
 const TXID = "S".repeat(52)
 
-function sealOf(asaId, student) {
+function sealOf(asaId, student, path = "axfer") {
   const noteJson = JSON.stringify({ standard: "arc69", properties: { session_asa: 880001 } })
   return {
-    atomic: true, network: "testnet", signed: false,
-    instruction: "The student must opt in first. A human signs all three with the issuer wallet as one atomic group.",
+    atomic: true, network: "testnet", signed: false, transferPath: path,
+    instruction: "The student must be opted in to mC Token. A human signs both with the Treasury wallet as one atomic group.",
     steps: [
-      { index: 0, type: "acfg", from: TREASURY, assetId: asaId, manager: TREASURY, freeze: TREASURY, clawback: TREASURY, reserve: "", noteJson, noteBytes: noteJson.length },
-      { index: 1, type: "axfer", from: TREASURY, to: student, assetId: asaId, amount: 1 },
-      { index: 2, type: "afrz", from: TREASURY, target: student, assetId: asaId, frozen: true },
+      { index: 0, type: "axfer", path, from: TREASURY, assetSender: path === "clawback" ? TREASURY : null, to: student, assetId: asaId, amount: 1, noteJson, noteBytes: noteJson.length },
+      { index: 1, type: "afrz", from: TREASURY, target: student, assetId: asaId, frozen: true },
     ],
   }
 }
-function issuance(id, campusId, hash, student, asaId, status, extra = {}) {
+function issuance(id, campusId, hash, student, asaId, status, extra = {}, path = "axfer") {
   return {
     id, campusId, requestHash: hash, studentRowId: 1, courseId: 1, sessionAsa: 880001, walletAddress: student,
-    issuerAddress: TREASURY, term: "Fall 2026", hashVerified: false, status, asaId, seal: sealOf(asaId, student),
+    issuerAddress: TREASURY, term: "Fall 2026", hashVerified: false, status, asaId, seal: sealOf(asaId, student, path),
     network: "testnet", approvedAt: "2026-12-01T18:00:00.000Z", approvedBy: "admin@example.edu",
     sealTxId: status === "sealed" ? TXID : null, sealedAt: status === "sealed" ? "2026-12-01T19:00:00.000Z" : null,
     sealedBy: null, sealChainVerified: status === "sealed", releasedAt: null, releasedBy: null, note: {}, ...extra,
@@ -181,36 +186,57 @@ try {
   const seen = []
   page.on("request", (r) => seen.push(`${r.method()} ${new URL(r.url()).pathname}`))
 
-  // --- 1. Real API (unstubbed): no badge app id → the real notice, no requests -----------
+  // --- 1. Real API (unstubbed, no chain): record a request, then verify identity and wallet ---
+  const linked = await api("POST", "/api/students", { campusId: CID, studentId: "DEMO-0001", studentHash: "e".repeat(64), walletAddress: ALEX })
+  ok(linked.status === 201, "seed: linked student DEMO-0001", String(linked.status))
   await page.goto(`${BASE}/university-admin`)
-  const realNotice = page.getByTestId("queue-notices")
-  await realNotice.waitFor({ timeout: 30000 })
-  ok(/NEXT_PUBLIC_BADGE_APP_ID is not set/.test(await realNotice.innerText()), "real API: dashboard loads GET /api/badge-requests and shows the server notice (no badge app id here)")
+  const newReq = page.getByTestId("new-request")
+  await newReq.waitFor({ timeout: 30000 })
+  await page.waitForFunction(() => document.querySelectorAll('select[aria-label="Student"] option').length > 1, null, { timeout: 30000 })
   ok(seen.includes(`GET /api/badge-requests`), "real API: dashboard called GET /api/badge-requests?campusId=")
   ok((await page.getByTestId("badge-request").count()) === 0, "real API: no requests listed")
   ok(!/Showing local requests only/.test(await page.content()), 'no "Showing local requests only" text')
+  await newReq.getByLabel("Student").selectOption(String(linked.data.id))
+  ok((await newReq.innerText()).includes(ALEX), "the form shows the student's linked wallet")
+  await newReq.getByRole("button", { name: "Record request" }).click()
+  const realCard = page.getByTestId("badge-request").first()
+  await realCard.waitFor({ timeout: 15000 })
+  ok((await realCard.getAttribute("data-stage")) === "unverified" && /not verified yet/.test(await realCard.getByTestId("wallet-verification").innerText()), "real API: a request recorded without verification waits for identity and wallet verification")
+  ok((await realCard.getByRole("button", { name: "Approve…" }).count()) === 0, "real API: an unverified request has no approve action")
+  await realCard.getByRole("button", { name: "Verify identity and wallet" }).click()
+  await page.waitForFunction(() => document.querySelector('[data-testid="badge-request"]')?.getAttribute("data-stage") === "awaiting", null, { timeout: 15000 })
+  ok(/verified/.test(await realCard.getByTestId("wallet-verification").innerText()) && /admin@example\.edu/.test(await realCard.getByTestId("wallet-verification").innerText()), "real API: verify records who verified the identity and wallet")
+  ok(seen.includes("POST /api/badge-requests") && seen.includes("POST /api/badge-requests/verify"), "real API: the form POSTs /api/badge-requests and /api/badge-requests/verify")
+  const realList = await api("GET", `/api/badge-requests?campusId=${CID}`)
+  ok(realList.status === 200 && realList.data.requests.length === 1 && realList.data.requests[0].walletVerifiedAt && realList.data.requests[0].verifiedBy === "admin@example.edu" && realList.data.mcTokenAsaId === MC, "real API: the request is stored off-chain with walletVerifiedAt and verifiedBy")
 
   // --- 2. Stubbed issuance API (stateful) ----------------------------------------------
   const state = {
     issuances: [
-      issuance(41, CID, H_SEALED, ALEX, 700040, "sealed"),
-      issuance(42, CID, H_JORDAN, JORDAN, 700042, "seal_queued"),
+      issuance(41, CID, H_SEALED, ALEX, MC, "sealed"),
+      issuance(42, CID, H_JORDAN, JORDAN, MC, "seal_queued"),
     ],
     nextApprove: null, // { status, body } to force an error answer
     posts: [],
   }
-  const student = (id, sid) => ({ id, studentId: sid, studentHash: "e".repeat(64) })
+  const student = (id, sid, walletMatches = true) => ({ id, studentId: sid, studentHash: "e".repeat(64), archived: false, walletMatches })
   const rowsNow = () => {
     const byHash = new Map(state.issuances.filter((i) => i.status !== "released").map((i) => [i.requestHash, i]))
     const view = (h) => {
       const i = byHash.get(h)
       return i ? { id: i.id, status: i.status, asaId: i.asaId, courseId: i.courseId, sessionAsa: i.sessionAsa, term: i.term, approvedAt: i.approvedAt } : null
     }
+    const r = (id, h, wallet, st, verified, at) => ({
+      id, requestHash: h, walletAddress: wallet, requestedAt: at, requestedBy: "admin@example.edu",
+      walletVerifiedAt: verified ? "2026-12-01T17:00:00.000Z" : null, verifiedBy: verified ? "admin@example.edu" : null,
+      hashVerified: false, student: st, issuance: view(h),
+    })
     return [
-      { requestHash: H_ALEX, sender: ALEX, requestedAt: 1795720617, txId: "R".repeat(52), student: student(1, "DEMO-0001"), issuance: view(H_ALEX) },
-      { requestHash: H_JORDAN, sender: JORDAN, requestedAt: 1795720660, txId: null, student: student(2, "DEMO-0002"), issuance: view(H_JORDAN) },
-      { requestHash: H_STRANGER, sender: STRANGER, requestedAt: 1795720700, txId: null, student: null, issuance: null },
-      { requestHash: H_SEALED, sender: ALEX, requestedAt: 1795720500, txId: null, student: student(1, "DEMO-0001"), issuance: view(H_SEALED) },
+      r(1, H_ALEX, ALEX, student(1, "DEMO-0001"), true, "2026-12-01T16:00:00.000Z"),
+      r(2, H_JORDAN, JORDAN, student(2, "DEMO-0002"), true, "2026-12-01T16:01:00.000Z"),
+      r(3, H_RILEY, RILEY, student(3, "DEMO-0003", false), true, "2026-12-01T16:02:00.000Z"),
+      r(4, H_SEALED, ALEX, student(1, "DEMO-0001"), true, "2026-12-01T15:00:00.000Z"),
+      r(5, H_SAM, SAM, student(4, "DEMO-0004"), false, "2026-12-01T16:03:00.000Z"),
     ]
   }
   const reply = (route, status, body) => route.fulfill({ status, contentType: "application/json", body: JSON.stringify(body) })
@@ -219,7 +245,7 @@ try {
     const u = new URL(req.url())
     const p = u.pathname
     if (req.method() === "GET" && p === "/api/badge-requests") {
-      return reply(route, 200, { success: true, data: { appId: 777000, notices: [], studentIdVerify: false, hiddenUnlinked: 0, requests: rowsNow(), issuances: state.issuances } })
+      return reply(route, 200, { success: true, data: { campusId: CID, mcTokenAsaId: MC, requests: rowsNow(), issuances: state.issuances } })
     }
     const body = req.postData() ? JSON.parse(req.postData()) : null
     state.posts.push({ method: req.method(), path: p, body })
@@ -229,9 +255,10 @@ try {
         state.nextApprove = null
         return reply(route, f.status, { success: false, error: f.error, ...(f.extra || {}) })
       }
-      const rec = issuance(43, CID, body.requestHash, ALEX, 700043, "seal_queued", { sessionAsa: body.sessionAsa, term: body.term, courseId: body.courseId })
+      // Alex already holds a sealed metaBADGE (frozen holding), so the server picks the clawback path.
+      const rec = issuance(43, CID, body.requestHash, ALEX, MC, "seal_queued", { sessionAsa: body.sessionAsa, term: body.term, courseId: body.courseId }, "clawback")
       state.issuances.push(rec)
-      return reply(route, 201, { success: true, data: { ...rec, unsignedTxns: ["QUNGRw==", "QVhGRVI=", "QUZSWg=="] } })
+      return reply(route, 201, { success: true, data: { ...rec, unsignedTxns: ["QVhGRVI=", "QUZSWg=="] } })
     }
     const m = p.match(/^\/api\/badge-requests\/(\d+)(?:\/(sealed|release))?$/)
     if (m) {
@@ -253,15 +280,16 @@ try {
   await page.getByRole("button", { name: "Refresh" }).click()
   const card = (h) => page.locator(`[data-testid="badge-request"][data-request-hash="${h}"]`)
   await card(H_ALEX).waitFor()
-  ok((await page.getByTestId("badge-request").count()) === 4, "queue lists the 4 on-chain requests")
+  ok((await page.getByTestId("badge-request").count()) === 5, "queue lists the 5 recorded requests")
   const stat = async (id) => (await page.getByTestId(`stat-${id}`).innerText()).trim()
-  ok((await stat("awaiting")) === "2" && (await stat("seal-queued")) === "1" && (await stat("sealed")) === "1" && (await stat("total")) === "4", "stats: 2 awaiting, 1 seal pending, 1 sealed metaBADGE, 4 total")
-  ok(/Sealed metaBADGE/.test(await card(H_SEALED).innerText()) && /metaBADGE ASA/.test(await card(H_SEALED).innerText()) && /chain-verified/.test(await card(H_SEALED).innerText()), "sealed request shows as a sealed metaBADGE with its ASA and seal txn")
-  ok(/Reserved blank mC Token ASA/.test(await card(H_JORDAN).innerText()) && !/metaBADGE ASA/.test(await card(H_JORDAN).innerText()), "seal-pending request shows a reserved blank mC Token, not a metaBADGE")
-  ok(await card(H_STRANGER).getByRole("button", { name: /Approve/ }).isDisabled(), "approve is disabled for a requester not linked to an active student")
+  ok((await stat("awaiting")) === "2" && (await stat("seal-queued")) === "1" && (await stat("sealed")) === "1" && (await stat("total")) === "5", "stats: 2 awaiting, 1 seal pending, 1 sealed metaBADGE, 5 total")
+  ok(/Sealed metaBADGE/.test(await card(H_SEALED).innerText()) && /metaBADGE: 1 mC Token, ASA 773957514/.test(await card(H_SEALED).innerText()) && /chain-verified/.test(await card(H_SEALED).innerText()), "sealed request shows as a sealed metaBADGE (1 mC Token) with its seal txn")
+  ok(/Seal pending: 1 mC Token, ASA 773957514/.test(await card(H_JORDAN).innerText()) && !/metaBADGE:/.test(await card(H_JORDAN).innerText()), "seal-pending request is not called a metaBADGE yet")
+  ok(await card(H_RILEY).getByRole("button", { name: /Approve/ }).isDisabled(), "approve is disabled when the student's linked wallet changed since the request")
+  ok((await card(H_SAM).getAttribute("data-stage")) === "unverified" && (await card(H_SAM).getByRole("button", { name: /Approve/ }).count()) === 0 && (await card(H_SAM).getByRole("button", { name: "Verify identity and wallet" }).count()) === 1, "an unverified request shows Verify, not Approve")
   ok((await card(H_SEALED).getByRole("button", { name: /Approve/ }).count()) === 0, "a sealed metaBADGE has no approve, release or delete action")
 
-  // Approve: validation, then MainNet 409, no blank mC Token 409, algod 503, duplicate 409, success.
+  // Approve: validation, then MainNet 409, not opted in 409, Treasury empty 409, algod 503, duplicate 409, success.
   const alex = card(H_ALEX)
   await alex.getByRole("button", { name: "Approve…" }).click()
   await alex.getByTestId("approve-form").waitFor()
@@ -282,15 +310,15 @@ try {
     )
     return alert.innerText()
   }
-  const tMain = await tryApprove({ status: 409, error: "metaBADGE issuance is TestNet only for now. MainNet is blocked and is not targeted this release; account recovery and reissue are pending next release." })
-  ok(/MainNet is blocked \(409\)/.test(tMain) && /pending next release/.test(tMain), "MainNet 409 shows \"MainNet is blocked (409)\" and the server message")
-  const tPool = await tryApprove({ status: 409, error: "No blank mC Token available; mint more first" })
-  ok(/Not allowed right now \(409\)/.test(tPool) && /No blank mC Token available/.test(tPool), "missing blank mC Token 409 shows clearly")
-  const tHold = await tryApprove({ status: 409, error: "The Treasury does not hold blank mC Token 700043 (holding 0)." })
-  ok(/\(409\)/.test(tHold) && /holding 0/.test(tHold), "missing holding 409 shows clearly")
+  const tMain = await tryApprove({ status: 409, error: "MainNet is not supported in this release. metaBADGE issuance is TestNet only; account recovery and reissue are pending next release." })
+  ok(/MainNet is blocked \(409\)/.test(tMain) && /MainNet is not supported in this release/.test(tMain), "MainNet 409 shows \"MainNet is blocked (409)\" and the server message")
+  const tOpt = await tryApprove({ status: 409, error: "The student wallet has not opted in to mC Token (ASA 773957514). Ask the student to opt in, then approve again." })
+  ok(/Not allowed right now \(409\)/.test(tOpt) && /has not opted in to mC Token \(ASA 773957514\)/.test(tOpt), "wallet not opted in 409 shows clearly")
+  const tHold = await tryApprove({ status: 409, error: "The Treasury holds no mC Token (ASA 773957514) to send. Fund the Treasury, then approve again." })
+  ok(/\(409\)/.test(tHold) && /holds no mC Token/.test(tHold), "Treasury holds no mC Token 409 shows clearly")
   const t503 = await tryApprove({ status: 503, error: "Algorand node unavailable: could not confirm the network is not MainNet. Nothing was saved; try again." })
   ok(/Algorand node unavailable \(503\)/.test(t503) && /Nothing was saved/.test(t503), "algod outage 503 shows \"Algorand node unavailable (503)\"")
-  const tDup = await tryApprove({ status: 409, error: "Already approved: this badge request is waiting for its seal group to be signed. Record the seal, or release the blank mC Token before approving again.", extra: { status: "seal_queued", issuanceId: 99 } })
+  const tDup = await tryApprove({ status: 409, error: "Already approved: this badge request is waiting for its seal group to be signed. Record the seal, or release it before approving again.", extra: { status: "seal_queued", issuanceId: 99 } })
   ok(/Already approved \(409\)/.test(tDup) && /waiting for its seal group/.test(tDup), "duplicate approve 409 shows \"Already approved (409)\" with a plain message")
 
   state.nextApprove = null
@@ -305,9 +333,14 @@ try {
     JSON.stringify(approvePost?.body)
   )
   ok((await alex.getAttribute("data-stage")) === "seal_queued", "after approve the request is seal pending")
-  const steps = await Promise.all([0, 1, 2].map((i) => alex.getByTestId(`seal-step-${i}`).innerText()))
-  ok(/^\[0\] acfg seal blank mC Token 700043 with its ARC-69 note/.test(steps[0]) && /^\[1\] axfer transfer 1 of 700043 to the student/.test(steps[1]) && /^\[2\] afrz freeze the student holding/.test(steps[2]), "seal group shown in order: [0] acfg seal, [1] axfer, [2] afrz", steps.join(" | "))
-  ok((await alex.getByTestId("unsigned-txns").inputValue()).split("\n").length === 3, "the 3 unsigned transactions are shown for a human to sign (nothing signed or sent)")
+  const steps = await Promise.all([0, 1].map((i) => alex.getByTestId(`seal-step-${i}`).innerText()))
+  ok(
+    /^\[0\] axfer clawback-authority transfer 1 mC Token \(ASA 773957514\) to the student .* with the seal note/.test(steps[0]) && /^\[1\] afrz freeze the student holding of 773957514/.test(steps[1]) &&
+      (await alex.getByTestId("seal-step-2").count()) === 0,
+    "seal group shown in order: [0] axfer (clawback-authority transfer for a later metaBADGE) with the seal note, [1] afrz; no third step",
+    steps.join(" | ")
+  )
+  ok((await alex.getByTestId("unsigned-txns").inputValue()).split("\n").length === 2, "the 2 unsigned transactions are shown for a human to sign (nothing signed or sent)")
   ok(state.issuances.filter((i) => i.requestHash === H_ALEX).length === 1, "one issuance created")
 
   // Show the seal group for the older seal-pending request (node down → notice).
@@ -331,7 +364,7 @@ try {
   ok((await stat("sealed")) === "2" && (await stat("awaiting")) === "1", "stats update after the seal")
 
   // Release the other seal-pending request.
-  await jordan.getByRole("button", { name: /Release blank mC Token/ }).click()
+  await jordan.getByRole("button", { name: /Release seal group/ }).click()
   await page.waitForFunction((h) => document.querySelector(`[data-request-hash="${h}"]`)?.getAttribute("data-stage") === "awaiting", H_JORDAN)
   const relPost = state.posts.find((x) => x.path === "/api/badge-requests/42/release")
   ok(relPost && relPost.method === "POST", "release POSTs to /api/badge-requests/:id/release")
@@ -346,7 +379,7 @@ try {
   const bad = seen.filter((s) => /\/api\/admin\/badge-requests\/chain|\/api\/storage\/|\/api\/blockchain\/(approve-badge|mint-badge|badge-request)|^DELETE /.test(s))
   ok(bad.length === 0, "the dashboard never called the old flow (chain merge, storage, /api/blockchain/*) or DELETE", bad.join(", "))
   const writes = state.posts.filter((x) => x.method !== "GET")
-  ok(writes.length > 0 && writes.every((x) => x.method === "POST" && /^\/api\/badge-requests\/(approve|\d+\/(sealed|release))$/.test(x.path)), "every write went to approve, sealed or release", writes.map((x) => `${x.method} ${x.path}`).join(", "))
+  ok(writes.length > 0 && writes.every((x) => x.method === "POST" && /^\/api\/badge-requests\/(approve|\d+\/(sealed|release))$/.test(x.path)), "every stubbed write went to approve, sealed or release", writes.map((x) => `${x.method} ${x.path}`).join(", "))
 } finally {
   if (browser) await browser.close().catch(() => {})
   await new Promise((resolve) => {

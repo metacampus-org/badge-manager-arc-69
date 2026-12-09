@@ -13,8 +13,8 @@ import algosdk from 'algosdk'
 import { PGlite } from '@electric-sql/pglite'
 import { AcademicError, AcademicStructureRepo, ACADEMIC_SCHEMA_VERSION, ensureAcademicSchema } from '../../lib/academic-structure'
 import { StudentRecordsRepo } from '../../lib/student-records'
-import { BadgeIssuanceRepo } from '../../lib/badge-issuance'
-import { BlankMcTokenRepo } from '../../lib/blank-mc-tokens'
+import { BadgeIssuanceRepo, MC_TOKEN_ASA_ID } from '../../lib/badge-issuance'
+import { BadgeRequestRepo } from '../../lib/badge-requests'
 import {
   PgSqlDb,
   isForeignKeyViolation,
@@ -32,9 +32,9 @@ import {
   createCatalogStore,
   createStudentStore,
   getBadgeIssuanceStore,
-  getBlankMcTokenStore,
+  getBadgeRequestStore,
   resetBadgeIssuanceStoreForTests,
-  resetBlankMcTokenStoreForTests,
+  resetBadgeRequestStoreForTests,
   resetPostgresSqlDbForTests,
 } from '../../lib/storage'
 
@@ -72,7 +72,7 @@ async function openPg(): Promise<PgSqlDb> {
 async function seed(db: SqlDb) {
   const catalog = new AcademicStructureRepo(db)
   const students = new StudentRecordsRepo(db)
-  const pool = new BlankMcTokenRepo(db)
+  const requests = new BadgeRequestRepo(db)
   const issuances = new BadgeIssuanceRepo(db)
   const campus = await catalog.createCampus({ name: 'North Campus', code: 'NTH', location: 'Springfield' })
   const dept = await catalog.createDepartment({ campusId: campus.id, name: 'Computer Science', code: 'CS' })
@@ -82,8 +82,7 @@ async function seed(db: SqlDb) {
   const student = await students.createStudent({ campusId: campus.id, studentId: 'S1', name: 'Ada' })
   const linked = await students.linkStudent(student.id, { studentHash: '0x' + 'ab'.repeat(32), walletAddress: wallet })
   const seedRec = await students.queueSeed(campus.id, student.id, { treasuryAddress: issuer, amountMicroAlgos: 1_000_000, network: 'testnet' })
-  const bigAsa = 2 ** 40 + 7 // beyond int4: must round-trip as a JS number
-  const token = await pool.record({ campusId: campus.id, asaId: bigAsa, issuerAddress: issuer, chainVerified: true, network: 'testnet' })
+  const request = await requests.create({ campusId: campus.id, requestHash: 'a'.repeat(48), studentRowId: student.id, walletAddress: wallet, hashVerified: true, walletVerified: true, requestedBy: 'admin@example.edu' })
   const note = { standard: 'arc69', description: 'x', properties: {} } as never
   const issuance = await issuances.approve({
     campusId: campus.id, requestHash: 'a'.repeat(48), studentRowId: student.id, courseId: course.id, sessionAsa: 2 ** 33,
@@ -96,10 +95,9 @@ async function seed(db: SqlDb) {
     course: await catalog.getCourse(course.id),
     student: linked,
     seed: seedRec,
-    token: (await pool.findByAsa(bigAsa))!,
-    tokenRecorded: token,
+    request,
+    requestClaimed: (await requests.findByHash(campus.id, 'a'.repeat(48)))!,
     issuance,
-    bigAsa,
   }
 }
 
@@ -119,31 +117,37 @@ async function main() {
 
     // --- Schema: idempotent, versioned, constraints -------------------------------
     const pg = await openPg()
-    ok((await readPostgresSchemaVersion(pg)) === POSTGRES_SCHEMA_VERSION && POSTGRES_SCHEMA_VERSION === 6 && ACADEMIC_SCHEMA_VERSION === 4, 'schema_version table records version 6 (SQLite stays at 4)')
+    ok((await readPostgresSchemaVersion(pg)) === POSTGRES_SCHEMA_VERSION && POSTGRES_SCHEMA_VERSION === 7 && ACADEMIC_SCHEMA_VERSION === 5, 'schema_version table records version 7 (SQLite user_version 5)')
     await ensurePostgresSchema(pg)
     await ensurePostgresSchema(pg)
-    ok((await readPostgresSchemaVersion(pg)) === 6, 'ensurePostgresSchema is idempotent (ran 3 times)')
+    ok((await readPostgresSchemaVersion(pg)) === 7, 'ensurePostgresSchema is idempotent (ran 3 times)')
     const versions = await pg.rawQuery('SELECT CAST(COUNT(*) AS INTEGER) AS n FROM schema_version')
     ok(Number(versions.rows[0].n) === 1, 'schema_version keeps a single row')
-    ok(POSTGRES_SCHEMA_STATEMENTS.every((s) => /^\s*CREATE (UNIQUE )?(TABLE|INDEX) IF NOT EXISTS/.test(s)), 'every DDL statement is CREATE ... IF NOT EXISTS')
+    ok(
+      POSTGRES_SCHEMA_STATEMENTS.every((s) => /^\s*(CREATE (UNIQUE )?(TABLE|INDEX) IF NOT EXISTS|DROP INDEX IF EXISTS ux_badge_issuances_asa$)/.test(s)),
+      'every DDL statement is CREATE ... IF NOT EXISTS (plus the one DROP INDEX IF EXISTS for the old per-ASA unique)'
+    )
+    ok(!POSTGRES_SCHEMA_STATEMENTS.some((s) => /blank_mc_tokens/.test(s)), 'a new database gets no blank_mc_tokens table')
     const tables = (await pg.rawQuery(`SELECT tablename FROM pg_tables WHERE schemaname = 'public' ORDER BY tablename`)).rows.map((r) => String(r.tablename))
-    ok(['badge_issuances', 'blank_mc_tokens', 'campuses', 'courses', 'departments', 'schema_version', 'students', 'transcripts', 'treasury_seeds', 'university_signups'].every((t) => tables.includes(t)), 'all store tables exist', tables.join(','))
+    ok(['badge_issuances', 'badge_requests', 'campuses', 'courses', 'departments', 'schema_version', 'students', 'transcripts', 'treasury_seeds', 'university_signups'].every((t) => tables.includes(t)), 'all store tables exist', tables.join(','))
     const idx = (await pg.rawQuery(`SELECT indexname, indexdef FROM pg_indexes WHERE schemaname = 'public'`)).rows
     const def = (name: string) => String(idx.find((r) => r.indexname === name)?.indexdef ?? '')
     ok(/lower\(code\)/.test(def('ux_campuses_code_active')) && /archivedat IS NULL/i.test(def('ux_campuses_code_active')), 'campus code unique is lower(code) on active rows')
-    ok(/status <> 'released'/.test(def('ux_badge_issuances_campus_request')) && /status <> 'released'/.test(def('ux_badge_issuances_asa')), 'issuance uniques are partial (status != released)')
+    ok(/status <> 'released'/.test(def('ux_badge_issuances_campus_request')), 'the per-request issuance unique is partial (status != released)')
+    ok(!def('ux_badge_issuances_asa') && !!def('idx_badge_issuances_wallet_asa'), 'no per-ASA issuance unique (every metaBADGE is mC Token); wallet + ASA index exists')
+    ok(/UNIQUE/.test(def('ux_badge_requests_campus_hash')), 'badge request hash is unique per campus')
     ok(/lower\(contactemail\)/i.test(def('ux_signups_pending_email')) && /status = 'pending'/.test(def('ux_signups_pending_email')), 'pending sign-up email unique is lower(contactEmail) WHERE status = pending')
     const cols = (await pg.rawQuery(`SELECT table_name, column_name, data_type FROM information_schema.columns WHERE table_schema = 'public'`)).rows
     const typeOf = (t: string, c: string) => String(cols.find((r) => r.table_name === t && r.column_name === c)?.data_type ?? '')
-    ok(typeOf('blank_mc_tokens', 'asaid') === 'bigint' && typeOf('badge_issuances', 'sessionasa') === 'bigint' && typeOf('treasury_seeds', 'amountmicroalgos') === 'bigint', 'asaId, sessionAsa and amountMicroAlgos are BIGINT')
+    ok(typeOf('badge_issuances', 'asaid') === 'bigint' && typeOf('badge_issuances', 'sessionasa') === 'bigint' && typeOf('treasury_seeds', 'amountmicroalgos') === 'bigint', 'asaId, sessionAsa and amountMicroAlgos are BIGINT')
     ok(typeOf('campuses', 'createdat') === 'text' && typeOf('badge_issuances', 'approvedat') === 'text', 'timestamps stay TEXT (ISO strings), as on SQLite')
 
     // CHECK and FK constraints
     try {
-      await pg.run(`INSERT INTO blank_mc_tokens (campusId, asaId, issuerAddress, status, network, recordedAt) VALUES (1, 1, 'x', 'bogus', 'testnet', 'now')`)
-      ok(false, 'bad status should fail')
+      await pg.run(`INSERT INTO badge_requests (campusId, requestHash, studentRowId, walletAddress, requestedAt) VALUES (999, 'h', 999, 'x', 'now')`)
+      ok(false, 'badge request without a campus should fail')
     } catch (e) {
-      ok(String((e as { code?: string }).code) === '23514' || String((e as { code?: string }).code) === '23503', 'CHECK / FK constraints reject a bad blank_mc_tokens row', String((e as { code?: string }).code))
+      ok(isForeignKeyViolation(e), 'FK constraints reject a badge_requests row with no campus or student', String((e as { code?: string }).code))
     }
     try {
       await pg.run(`INSERT INTO departments (campusId, name, code, createdAt, updatedAt) VALUES (999, 'x', 'x', 'now', 'now')`)
@@ -157,11 +161,12 @@ async function main() {
     ensureAcademicSchema(raw)
     const a = await seed(sqliteSqlDb(raw))
     const b = await seed(pg)
-    for (const k of ['campus', 'campuses', 'department', 'course', 'student', 'seed', 'token', 'tokenRecorded', 'issuance'] as const) {
+    for (const k of ['campus', 'campuses', 'department', 'course', 'student', 'seed', 'request', 'requestClaimed', 'issuance'] as const) {
       ok(shape(a[k]) === shape(b[k]), `${k} record has the same keys and value types on SQLite and Postgres`, shape(a[k]) === shape(b[k]) ? '' : `\n    sqlite: ${shape(a[k])}\n    pg:     ${shape(b[k])}`)
     }
-    ok(b.token.asaId === b.bigAsa && typeof b.token.asaId === 'number', 'a BIGINT ASA id beyond int4 round-trips as a JS number')
-    ok(b.issuance.sessionAsa === 2 ** 33 && b.issuance.asaId === b.bigAsa, 'sessionAsa / asaId BIGINTs come back as numbers on the issuance')
+    ok(b.issuance.sessionAsa === 2 ** 33 && typeof b.issuance.sessionAsa === 'number', 'a BIGINT sessionAsa beyond int4 round-trips as a JS number')
+    ok(b.issuance.asaId === MC_TOKEN_ASA_ID && typeof b.issuance.asaId === 'number', 'issuance asaId is mC Token (773957514) as a number')
+    ok(b.requestClaimed.issuanceId === b.issuance.id && b.request.walletVerifiedAt !== null && b.request.verifiedBy === 'admin@example.edu', 'approve claims the badge request; walletVerifiedAt and verifiedBy are kept')
     ok(b.campus.departmentCount === 1 && typeof b.department.courseCount === 'number', 'COUNT subqueries come back as numbers')
     ok(b.seed.amountMicroAlgos === 1_000_000 && b.seed.payment.amountMicroAlgos === 1_000_000, 'seed amountMicroAlgos is a number')
     raw.close()
@@ -184,10 +189,13 @@ async function main() {
     // --- 23505 → same 409 messages ------------------------------------------------
     const catalog = new AcademicStructureRepo(pg)
     const students = new StudentRecordsRepo(pg)
-    const pool = new BlankMcTokenRepo(pg)
+    const requests = new BadgeRequestRepo(pg)
     await rejects(() => catalog.createCampus({ name: 'NORTH CAMPUS', code: 'ZZZ' }), 409, 'duplicate campus name (any case) → 409', 'A campus with that name or code already exists')
     await rejects(() => students.createStudent({ campusId: b.campus.id, studentId: 's1' }), 409, 'duplicate Student ID (any case) → 409', 'A student with that Student ID, hash or wallet already exists on this campus')
-    await rejects(() => pool.record({ campusId: b.campus.id, asaId: b.bigAsa, issuerAddress: 'x', chainVerified: false, network: 'testnet' }), 409, 'duplicate blank mC Token ASA → 409', 'That ASA id is already in the blank mC Token pool')
+    await rejects(
+      () => requests.create({ campusId: b.campus.id, requestHash: 'a'.repeat(48), studentRowId: b.student.id, walletAddress: b.student.walletAddress!, hashVerified: false, walletVerified: false }),
+      409, 'duplicate badge request hash on a campus → 409', 'A badge request with that hash already exists on this campus'
+    )
     try {
       await pg.run(`INSERT INTO campuses (name, code, createdAt, updatedAt) VALUES ('North Campus', 'Q', 'now', 'now')`)
       ok(false, 'raw duplicate campus name should fail')
@@ -220,11 +228,12 @@ async function main() {
     ok((await catalog.getDepartment(b.department.id)).archivedAt !== null && (await catalog.getCourse(b.course.id)).archivedAt !== null, 'archiveCampus cascades in one Postgres transaction')
     await catalog.unarchiveCampus(b.campus.id)
 
-    // --- Reservation: concurrent approvals never share a blank mC Token --------------------
+    // --- Concurrent approvals for one wallet: one plain transfer, the rest clawback ---------
     const issuances = new BadgeIssuanceRepo(pg)
     const issuer2 = algosdk.generateAccount().addr.toString()
-    await pool.record({ campusId: b.campus.id, asaId: 9001, issuerAddress: issuer2, chainVerified: false, network: 'testnet' })
-    await pool.record({ campusId: b.campus.id, asaId: 9002, issuerAddress: issuer2, chainVerified: false, network: 'testnet' })
+    for (const h of ['1', '2', '3']) {
+      await requests.create({ campusId: b.campus.id, requestHash: h.repeat(48), studentRowId: b.student.id, walletAddress: b.student.walletAddress!, hashVerified: false, walletVerified: true })
+    }
     const base = {
       campusId: b.campus.id, studentRowId: b.student.id, courseId: b.course.id, sessionAsa: 1, walletAddress: b.student.walletAddress!,
       issuerAddress: issuer2, term: 'Fall 2026', hashVerified: false, note: b.issuance.note, noteJson: '{}', network: 'testnet',
@@ -234,15 +243,38 @@ async function main() {
       issuances.approve({ ...base, requestHash: '2'.repeat(48) }),
       issuances.approve({ ...base, requestHash: '3'.repeat(48) }),
     ])
-    const won = three.filter((r) => r.status === 'fulfilled').map((r) => (r as PromiseFulfilledResult<{ asaId: number }>).value.asaId)
-    const lost = three.filter((r) => r.status === 'rejected').map((r) => (r as PromiseRejectedResult).reason)
-    ok(won.length === 2 && new Set(won).size === 2 && won.every((x) => x === 9001 || x === 9002), 'two tokens, three concurrent approvals: two distinct tokens reserved', won.join(','))
-    ok(lost.length === 1 && lost[0] instanceof AcademicError && lost[0].status === 409 && lost[0].message === 'No blank mC Token available; mint more first', 'the third concurrent approval → 409 (no blank mC Token)')
+    const won = three.filter((r) => r.status === 'fulfilled').map((r) => (r as PromiseFulfilledResult<{ seal: { transferPath: string } }>).value.seal.transferPath)
+    // The seed issuance for this wallet is already active, so all three use the clawback path.
+    ok(won.length === 3 && won.every((p) => p === 'clawback'), 'three concurrent approvals for a wallet with an active issuance: all succeed on the clawback path', won.join(','))
     const dup = await Promise.allSettled([
       issuances.approve({ ...base, requestHash: '1'.repeat(48) }),
     ])
     ok(dup[0].status === 'rejected' && (dup[0].reason as AcademicError).status === 409, 'approving the same request twice → 409')
     ok((await pg.rawQuery(`SELECT 1 AS one`)).rows.length === 1, 'connection still usable after the concurrent approvals')
+
+    // --- Migration v6 → v7 on an existing database: rows kept, old table left alone ---------
+    {
+      const old = createPgSqlDb(singleConnectionPool(new PGlite()))
+      await ensurePostgresSchema(old)
+      // Rewind to a v6 shape: no badge_requests, per-ASA unique present, old blank_mc_tokens table with a row.
+      await old.run('DROP TABLE badge_requests')
+      await old.run('DROP INDEX idx_badge_issuances_wallet_asa')
+      await old.run(`CREATE UNIQUE INDEX ux_badge_issuances_asa ON badge_issuances (asaId) WHERE status <> 'released'`)
+      await old.run(`CREATE TABLE blank_mc_tokens (id SERIAL PRIMARY KEY, campusId INTEGER NOT NULL, asaId BIGINT NOT NULL, status TEXT NOT NULL)`)
+      const c = await new AcademicStructureRepo(old).createCampus({ name: 'Old Campus', code: 'OLD' })
+      await old.run(`INSERT INTO blank_mc_tokens (campusId, asaId, status) VALUES (?, 1234, 'available')`, [c.id])
+      await old.run('UPDATE schema_version SET version = 6 WHERE id = 1')
+      ok((await readPostgresSchemaVersion(old)) === 6, 'migration fixture starts at schema_version 6')
+      await ensurePostgresSchema(old)
+      const oldIdx = (await old.rawQuery(`SELECT indexname FROM pg_indexes WHERE schemaname = 'public'`)).rows.map((r) => String(r.indexname))
+      const oldTables = (await old.rawQuery(`SELECT tablename FROM pg_tables WHERE schemaname = 'public'`)).rows.map((r) => String(r.tablename))
+      ok((await readPostgresSchemaVersion(old)) === 7, 'ensurePostgresSchema moves a v6 database to version 7')
+      ok(oldTables.includes('badge_requests') && oldIdx.includes('ux_badge_requests_campus_hash') && oldIdx.includes('idx_badge_issuances_wallet_asa'), 'v6 → v7 adds badge_requests and the wallet + ASA index')
+      ok(!oldIdx.includes('ux_badge_issuances_asa'), 'v6 → v7 drops the per-ASA issuance unique')
+      const kept = await old.all<{ asaId: number }>('SELECT asaId FROM blank_mc_tokens')
+      ok(kept.length === 1 && kept[0].asaId === 1234 && (await new AcademicStructureRepo(old).getCampus(c.id)).code === 'OLD', 'v6 → v7 keeps existing rows (old blank_mc_tokens rows are left untouched)')
+      await old.close()
+    }
 
     // --- Neon pool fails fast on an unresponsive host (config only; nothing connects) ---
     const cfg = neonPoolConfig(PLACEHOLDER_URL)
@@ -259,14 +291,14 @@ async function main() {
     try {
       process.env.DATABASE_URL = PLACEHOLDER_URL
       resetBadgeIssuanceStoreForTests()
-      resetBlankMcTokenStoreForTests()
+      resetBadgeRequestStoreForTests()
       ok(getBadgeIssuanceStore() instanceof BadgeIssuanceRepo, 'getBadgeIssuanceStore() no longer throws 501 when DATABASE_URL is set')
-      ok(getBlankMcTokenStore() instanceof BlankMcTokenRepo, 'getBlankMcTokenStore() no longer throws 501 when DATABASE_URL is set')
+      ok(getBadgeRequestStore() instanceof BadgeRequestRepo, 'getBadgeRequestStore() returns the Postgres-backed badge request store when DATABASE_URL is set')
     } finally {
       if (savedUrl === undefined) delete process.env.DATABASE_URL
       else process.env.DATABASE_URL = savedUrl
       resetBadgeIssuanceStoreForTests()
-      resetBlankMcTokenStoreForTests()
+      resetBadgeRequestStoreForTests()
       resetPostgresSqlDbForTests()
     }
 

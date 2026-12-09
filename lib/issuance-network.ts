@@ -1,22 +1,19 @@
 /**
- * Network guard for the metaBADGE issuance builders (blank mC Token mints and seals).
+ * Network guard for the metaBADGE issuance builders (the seal group: an mC Token transfer with
+ * the seal note, then a freeze of the student's holding).
  *
- * INTERIM, TESTNET ONLY. The blank mC Tokens and the seal keep manager, freeze and
- * clawback = the Treasury. On TestNet the Treasury can therefore still edit a
- * metaBADGE's note or unfreeze a student's holding after the seal. That is a known
- * interim gap, accepted by CoS for TestNet only (sprint scope; not a decision by George).
+ * TESTNET ONLY. The Treasury keeps manager, freeze and clawback on mC Token. Clawback is used
+ * only as the Treasury's transfer mechanism for a student's later metaBADGEs (see
+ * docs/second-badge-transfer.md). Account recovery is pending next release.
  *
- * TODO(MainNet): MainNet stays BLOCKED until George decides account recovery
- * (a lost-wallet reissue path, i.e. a clawback restricted to moving the badge to the
- * same student's new wallet) and what happens to manager/freeze after the seal.
- * Clearing the manager would make a clawback permanent and close that decision, so it is
- * deliberately NOT done here. Deferred: there are no accounts yet. Do not add a MainNet
- * config path until then.
+ * MainNet stays BLOCKED in code ("MainNet is not supported in this release"): a configured
+ * MainNet name, or algod params with a MainNet genesis id or hash, are refused with 409 before
+ * anything is stored. Do not add a MainNet config path.
  */
 import { AcademicError } from './academic-structure'
 
 export const MAINNET_BLOCKED_MESSAGE =
-  'metaBADGE issuance is TestNet only for now. MainNet is blocked and is not targeted this release; account recovery and reissue are pending next release.'
+  'MainNet is not supported in this release. metaBADGE issuance is TestNet only; account recovery and reissue are pending next release.'
 
 /** True for any network name that is not clearly a test network (fail closed on MainNet-like names). */
 export function isMainnetLike(network: string | null | undefined): boolean {

@@ -336,9 +336,9 @@ async function main() {
   // ---- Postgres-only ----------------------------------------------------------------
   if (db.dialect === 'postgres') {
     const pg = db as PgSqlDb
-    ok((await readPostgresSchemaVersion(pg)) === POSTGRES_SCHEMA_VERSION && POSTGRES_SCHEMA_VERSION === 6, 'schema_version is 6')
+    ok((await readPostgresSchemaVersion(pg)) === POSTGRES_SCHEMA_VERSION && POSTGRES_SCHEMA_VERSION === 7, 'schema_version is 7')
     await ensurePostgresSchema(pg)
-    ok((await readPostgresSchemaVersion(pg)) === 6, 'ensurePostgresSchema stays idempotent with the new tables')
+    ok((await readPostgresSchemaVersion(pg)) === 7, 'ensurePostgresSchema stays idempotent with the new tables')
     let code = ''
     try {
       await pg.run(`INSERT INTO transcripts (studentAddress, universityAddress, courses, hash, createdAt, updatedAt) VALUES ('STUDENT1', 'U', '[]', 'h', 'n', 'n')`)
@@ -380,7 +380,7 @@ async function main() {
     ok(beforeCount === 5 && JSON.stringify(afterRows) === '[9001,9002,9010,9011,9012]', 'the failed migration deletes or alters no pending rows')
     await pg.run(`DELETE FROM university_signups WHERE id >= 9001`)
     await ensurePostgresSchema(pg)
-    ok((await readPostgresSchemaVersion(pg)) === 6, 'after the duplicates are gone, ensurePostgresSchema reaches version 6')
+    ok((await readPostgresSchemaVersion(pg)) === 7, 'after the duplicates are gone, ensurePostgresSchema reaches version 7')
     ok(!!(await pg.rawQuery(`SELECT indexname FROM pg_indexes WHERE indexname = 'ux_signups_pending_email'`)).rows[0], 'the unique index is created once duplicates are gone')
   }
 

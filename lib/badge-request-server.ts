@@ -1,16 +1,13 @@
-/** Server wiring for the badge-request routes (real stores, chain reader and algod params). */
+/** Server wiring for the badge-request routes (real stores, algod params and read-only chain checks). */
 import algosdk from 'algosdk'
-import { getBadgeAppId } from './app-ids'
-import { chainEndpoints, readChainBadgeRequests } from './badge-chain-reader'
-import type { BadgeRequestDeps } from './badge-request-api'
+import { chainEndpoints } from './badge-chain-reader'
+import type { BadgeRequestDeps, McTokenHolding, McTokenHoldings } from './badge-request-api'
 import { AcademicError } from './academic-structure'
 import { getConfiguredNetwork } from './algorand-network'
 import { assertNotMainnetParams } from './issuance-network'
-import { isStudentIdVerifyEnabled } from './student-id-verify'
 import { treasuryAddressForCampus } from './treasury'
-import { getBadgeIssuanceStore, getBlankMcTokenStore, getCatalogStore, getStudentStore } from './storage'
-import { type BadgeIssuanceRecord, type SealGroupOnChain, encodeUnsigned, sealTxns } from './badge-issuance'
-import { blankMintTxn, type BlankMcTokenDeps, type ChainAssetInfo, type UnsignedBlankMint } from './blank-mc-tokens'
+import { getBadgeIssuanceStore, getBadgeRequestStore, getCatalogStore, getStudentStore } from './storage'
+import { type BadgeIssuanceRecord, type SealGroupOnChain, LEGACY_SEAL_MESSAGE, MC_TOKEN_ASA_ID, encodeUnsigned, isCurrentSealGroup, sealTxns } from './badge-issuance'
 
 /** One algod params fetch per request (the approve guard and the unsigned txns share it). */
 function memoParams(): ParamsFetcher {
@@ -31,23 +28,13 @@ export function badgeRequestDeps(): BadgeRequestDeps & { fetchParams: ParamsFetc
     catalog: getCatalogStore(),
     students: getStudentStore(),
     issuances: getBadgeIssuanceStore(),
-    readChain: () => readChainBadgeRequests(getBadgeAppId()),
+    requests: getBadgeRequestStore(),
     // The Treasury is the issuer wallet this sprint.
     issuerForCampus: treasuryAddressForCampus,
-    studentIdVerify: isStudentIdVerifyEnabled(),
     network: getConfiguredNetwork() || 'testnet',
     fetchParams: memoParams(),
-  }
-}
-
-export function blankMcTokenDeps(): BlankMcTokenDeps {
-  return {
-    catalog: getCatalogStore(),
-    pool: getBlankMcTokenStore(),
-    issuerForCampus: treasuryAddressForCampus,
-    network: getConfiguredNetwork() || 'testnet',
-    fetchParams: suggestedParams,
-    readAsset: chainAssetReader,
+    readHoldings: (q) => chainHoldingsReader(q.assetId, q.issuer, q.student),
+    mcTokenAsaId: MC_TOKEN_ASA_ID,
   }
 }
 
@@ -80,12 +67,14 @@ const NODE_UNAVAILABLE =
 
 /**
  * Add base64 unsigned transactions (msgpack) for wallets, valid for ~1000 rounds: the seal group
- * in order [acfg seal, axfer, afrz]. If algod is unreachable, return the record without them and
- * a generic notice; the raw error goes to the server log only. Refuses on MainNet.
+ * in order [axfer with the seal note, afrz]. If algod is unreachable, return the record without
+ * them and a generic notice; the raw error goes to the server log only. Refuses on MainNet.
+ * A seal group stored in an earlier format gets no transactions and a notice to release it.
  */
 export async function withUnsignedTxns(record: BadgeIssuanceRecord, fetchParams: ParamsFetcher = suggestedParams) {
   try {
     if (record.status === 'sealed' || record.status === 'released') return record
+    if (!isCurrentSealGroup(record.seal)) return { ...record, unsignedTxns: null, notice: LEGACY_SEAL_MESSAGE }
     const params = await fetchParams()
     assertNotMainnetParams(params)
     return { ...record, unsignedTxns: encodeUnsigned(sealTxns(record.seal, params)) }
@@ -96,72 +85,59 @@ export async function withUnsignedTxns(record: BadgeIssuanceRecord, fetchParams:
   }
 }
 
-/** Unsigned blank mC Token mints as base64 txns (each with a random lease so identical mints stay distinct). */
-export async function withBlankMintTxns<T extends { mints: UnsignedBlankMint[] }>(plan: T, fetchParams: ParamsFetcher = suggestedParams) {
-  try {
-    const params = await fetchParams()
-    assertNotMainnetParams(params)
-    return { ...plan, unsignedTxns: encodeUnsigned(plan.mints.map((m) => blankMintTxn(m, params))) }
-  } catch (error) {
-    if (error instanceof AcademicError) throw error
-    console.error('[blank-mc-tokens] could not build unsigned transactions:', error)
-    return { ...plan, unsignedTxns: null, notice: NODE_UNAVAILABLE }
-  }
-}
-
-export const ASA_NOT_FOUND_MESSAGE = 'ASA not found on chain. Nothing was recorded; check the ASA id and network.'
+export const ASA_NOT_FOUND_MESSAGE = 'mC Token was not found on this network. Nothing was saved; check the network configuration.'
 
 /**
- * Read-only chain check for a recorded blank mC Token (algod + indexer). Never signs or sends.
+ * Read-only mC Token check for one approval (algod). Never signs or sends.
  *
- * A REACHABLE algod that answers 404 for the asset is definitive: 409 ASA_NOT_FOUND_MESSAGE,
- * and the caller stores nothing. A 404 for the issuer's holding means the Treasury does not
- * hold it (holding 0, which the blank-token checks refuse with 409). Only a genuinely
- * unreachable node (network error, timeout, 5xx or other non-404 failure) throws a plain
- * Error, which the caller records as not chain-verified. fetchImpl is injectable for tests.
+ * A REACHABLE algod that answers 404 for the asset is definitive: 409 ASA_NOT_FOUND_MESSAGE.
+ * A 404 for an account's holding means that account has not opted in. Only a genuinely
+ * unreachable node (network error, timeout, 5xx or other non-404 failure) throws a plain Error,
+ * which approve turns into a 503 (nothing stored). fetchImpl is injectable for tests.
  */
-export async function chainAssetReader(asaId: number, issuer: string, fetchImpl: typeof fetch = fetch): Promise<ChainAssetInfo> {
-  const { algod, indexer } = chainEndpoints()
-  const get = async (ep: typeof algod, path: string, on404?: () => unknown) => {
+export async function chainHoldingsReader(
+  asaId: number,
+  issuer: string,
+  student: string,
+  fetchImpl: typeof fetch = fetch
+): Promise<McTokenHoldings> {
+  const { algod } = chainEndpoints()
+  const get = async (path: string, on404: () => unknown) => {
     const headers: Record<string, string> = { Accept: 'application/json' }
-    if (ep.token) headers[ep.tokenHeader] = ep.token
-    const res = await fetchImpl(`${ep.base}${path}`, { headers, signal: AbortSignal.timeout(8000), cache: 'no-store' })
-    if (res.status === 404 && on404) return on404()
+    if (algod.token) headers[algod.tokenHeader] = algod.token
+    const res = await fetchImpl(`${algod.base}${path}`, { headers, signal: AbortSignal.timeout(8000), cache: 'no-store' })
+    if (res.status === 404) return on404()
     if (!res.ok) throw new Error(`HTTP ${res.status}`)
     return res.json()
   }
-  const asset = (await get(algod, `/v2/assets/${asaId}`, () => {
+  const asset = (await get(`/v2/assets/${asaId}`, () => {
     throw new AcademicError(409, ASA_NOT_FOUND_MESSAGE)
-  })) as { params: Record<string, unknown> }
-  const holding = (await get(algod, `/v2/accounts/${issuer}/assets/${asaId}`, () => ({ 'asset-holding': { amount: 0 } }))) as {
-    'asset-holding'?: { amount?: number }
+  })) as { params?: Record<string, unknown> }
+  const holding = async (addr: string): Promise<McTokenHolding> => {
+    const h = (await get(`/v2/accounts/${encodeURIComponent(addr)}/assets/${asaId}`, () => null)) as {
+      'asset-holding'?: { amount?: number | string; 'is-frozen'?: boolean }
+    } | null
+    const ah = h?.['asset-holding']
+    if (!ah) return { optedIn: false, amount: BigInt(0), frozen: false }
+    return { optedIn: true, amount: BigInt(String(ah.amount ?? 0)), frozen: ah['is-frozen'] === true }
   }
-  const txs = (await get(indexer, `/v2/assets/${asaId}/transactions?tx-type=acfg&limit=50`)) as {
-    transactions?: Array<{ note?: string }>
-  }
-  const p = asset.params
+  const p = asset.params ?? {}
   const addr = (v: unknown) => (typeof v === 'string' && v ? v : null)
   return {
-    creator: String(p.creator ?? ''),
-    total: BigInt(String(p.total ?? 0)),
-    decimals: Number(p.decimals ?? -1),
-    defaultFrozen: p['default-frozen'] === true,
-    manager: addr(p.manager),
     freeze: addr(p.freeze),
     clawback: addr(p.clawback),
-    reserve: addr(p.reserve),
-    treasuryHolding: BigInt(holding['asset-holding']?.amount ?? 0),
-    hasNote: (txs.transactions ?? []).some((t) => typeof t.note === 'string' && t.note.length > 0),
+    student: await holding(student),
+    treasury: await holding(issuer),
   }
 }
 
-/** Read-only chain check for a recorded seal group (indexer). Never signs or sends. */
-export async function chainSealGroupReader(txId: string): Promise<SealGroupOnChain> {
+/** Read-only chain check for a recorded seal group (indexer). Never signs or sends. fetchImpl is injectable for tests. */
+export async function chainSealGroupReader(txId: string, fetchImpl: typeof fetch = fetch): Promise<SealGroupOnChain> {
   const { indexer } = chainEndpoints()
   const headers: Record<string, string> = { Accept: 'application/json' }
   if (indexer.token) headers[indexer.tokenHeader] = indexer.token
   const get = async (path: string, allow404 = false): Promise<any | null> => {
-    const res = await fetch(`${indexer.base}${path}`, { headers, signal: AbortSignal.timeout(8000), cache: 'no-store' })
+    const res = await fetchImpl(`${indexer.base}${path}`, { headers, signal: AbortSignal.timeout(8000), cache: 'no-store' })
     if (allow404 && res.status === 404) return null
     if (!res.ok) throw new Error(`HTTP ${res.status}`)
     return res.json()
@@ -185,28 +161,23 @@ export async function chainSealGroupReader(txId: string): Promise<SealGroupOnCha
   return { confirmed, txId, transactions: raw.map(parseIndexerSealTxn) }
 }
 
-function parseIndexerSealTxn(t: Record<string, unknown>): SealGroupOnChain['transactions'][number] {
+export function parseIndexerSealTxn(t: Record<string, unknown>): SealGroupOnChain['transactions'][number] {
   const type = String(t['tx-type'] ?? '')
   const noteB64 = typeof t.note === 'string' ? t.note : ''
   const note = noteB64 ? Buffer.from(noteB64, 'base64').toString('utf8') : null
-  const cfg = (t['asset-config-transaction'] ?? {}) as Record<string, unknown>
   const xfer = (t['asset-transfer-transaction'] ?? {}) as Record<string, unknown>
   const frz = (t['asset-freeze-transaction'] ?? {}) as Record<string, unknown>
-  const assetId = Number(cfg['asset-id'] ?? xfer['asset-id'] ?? frz['asset-id'] ?? t['created-asset-index'] ?? 0) || null
-  const cfgParams = (cfg.params && typeof cfg.params === 'object' ? cfg.params : cfg) as Record<string, unknown>
-  const addr = (v: unknown) => (typeof v === 'string' && v ? v : null)
+  const assetId = Number(xfer['asset-id'] ?? frz['asset-id'] ?? 0) || null
   return {
     type,
     from: String(t.sender ?? ''),
     assetId,
     note,
     to: typeof xfer.receiver === 'string' ? xfer.receiver : null,
+    // Indexer's asset-transfer `sender` is the clawback source (asnd); empty on a plain transfer.
+    assetSender: typeof xfer.sender === 'string' && xfer.sender ? xfer.sender : null,
     amount: xfer.amount !== undefined ? BigInt(String(xfer.amount)) : undefined,
     target: typeof frz.address === 'string' ? frz.address : null,
     frozen: typeof frz['new-freeze-status'] === 'boolean' ? (frz['new-freeze-status'] as boolean) : undefined,
-    manager: addr(cfgParams.manager),
-    freeze: addr(cfgParams.freeze),
-    clawback: addr(cfgParams.clawback),
-    reserve: addr(cfgParams.reserve),
   }
 }

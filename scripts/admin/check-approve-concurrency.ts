@@ -1,9 +1,10 @@
 /**
- * Concurrency regression check: many concurrent approves of the SAME request must give
- * exactly one success, one issuance and one reserved blank mC Token; every loser must get
- * the plain "Already approved" 409 carrying the winner's issuanceId and status.
- * (Postgres used to hand some losers "No blank mC Token available" via SKIP LOCKED, or an
- * "Already approved" 409 with no details after a 23505.)
+ * Concurrency regression check: many concurrent approves of the SAME off-chain request must
+ * give exactly one success, one issuance and one claim on the request row; every loser must
+ * get the plain "Already approved" 409 carrying the winner's issuanceId and status.
+ * Second check: concurrent approves of DIFFERENT requests for the SAME student wallet must all
+ * succeed, with exactly one plain transfer and every other group on the clawback path (the
+ * Postgres wallet advisory lock makes them pick their paths one at a time).
  *
  *   node --import tsx scripts/admin/check-approve-concurrency.ts                  # SQLite
  *   TEST_DB=pglite node --import tsx scripts/admin/check-approve-concurrency.ts   # embedded Postgres
@@ -12,7 +13,7 @@
  *
  * PG_TEST_URL must point at localhost; the check creates (and drops) its own throwaway database
  * there. It never reads DATABASE_URL. LAYER=repo (BadgeIssuanceRepo.approve) or LAYER=api
- * (approveBadgeRequest with stub chain and algod deps); default runs both. ROUNDS (default 100),
+ * (approveBadgeRequest with stub algod and mC Token holdings deps); default runs both. ROUNDS (default 100),
  * 5 to 10 concurrent approves per round. Nothing is signed or sent; no network except that
  * localhost Postgres.
  */
@@ -24,7 +25,7 @@ import algosdk from 'algosdk'
 import { AcademicError, AcademicStructureRepo } from '../../lib/academic-structure'
 import { StudentRecordsRepo } from '../../lib/student-records'
 import { BadgeIssuanceRepo, buildArc69Note, alreadyApprovedMessage } from '../../lib/badge-issuance'
-import { BlankMcTokenRepo } from '../../lib/blank-mc-tokens'
+import { BadgeRequestRepo } from '../../lib/badge-requests'
 import { approveBadgeRequest, type BadgeRequestDeps } from '../../lib/badge-request-api'
 import { createPgSqlDb } from '../../lib/storage/postgres'
 import { ensurePostgresSchema } from '../../lib/storage/postgres-schema'
@@ -75,7 +76,7 @@ async function runLayer(layer: 'repo' | 'api') {
   const cat = new AcademicStructureRepo(db)
   const students = new StudentRecordsRepo(db)
   const iss = new BadgeIssuanceRepo(db)
-  const pool = new BlankMcTokenRepo(db)
+  const requests = new BadgeRequestRepo(db)
   const issuer = algosdk.encodeAddress(new Uint8Array(32).fill(41))
   let bad = 0
   let totalLosers = 0
@@ -89,14 +90,17 @@ async function runLayer(layer: 'repo' | 'api') {
     const course = await cat.createCourse({ departmentId: dep.id, name: 'K', code: 'K' })
     const wallet = algosdk.encodeAddress(new Uint8Array(32).fill(50 + (r % 100)))
     const stu = await students.createStudent({ campusId: camp.id, studentId: 'S1', studentHash: '0x' + 'ab'.repeat(32), walletAddress: wallet })
-    const tokens = 3
-    for (let k = 1; k <= tokens; k++) await pool.record({ campusId: camp.id, asaId: 100000 + r * 10 + k, issuerAddress: issuer, chainVerified: true, network: 'testnet' })
     const hash = 'f'.repeat(48)
+    await requests.create({ campusId: camp.id, requestHash: hash, studentRowId: stu.id, walletAddress: wallet, hashVerified: false, walletVerified: true, requestedBy: null })
     const { note, json } = buildArc69Note({ institutionId: 'demo', courseCode: 'K', courseName: 'K', term: 'T', requestHash: hash, studentHash: '0x' + 'ab'.repeat(32), sessionAsa: 7, slo: [] })
     const deps = {
-      catalog: cat, students, issuances: iss,
-      readChain: async () => ({ appId: 1, requests: [{ hash, sender: wallet, requestedAt: 1, approved: false, approvedAt: null, txId: 'T', round: 1 }], notices: [] }),
-      issuerForCampus: () => issuer, studentIdVerify: false, network: 'testnet', fetchParams: async () => TESTNET,
+      catalog: cat, students, issuances: iss, requests,
+      issuerForCampus: () => issuer, network: 'testnet', fetchParams: async () => TESTNET,
+      readHoldings: async () => ({
+        freeze: issuer, clawback: issuer,
+        student: { optedIn: true, amount: BigInt(0), frozen: false },
+        treasury: { optedIn: true, amount: BigInt(100), frozen: false },
+      }),
     } as unknown as BadgeRequestDeps
     const one = () =>
       layer === 'api'
@@ -120,18 +124,31 @@ async function runLayer(layer: 'repo' | 'api') {
       if (!good) problems.push(`loser: ${key}`)
     }
     const active = (await iss.list(camp.id)).filter((i) => i.status !== 'released')
-    const toks = await pool.list(camp.id)
-    const reserved = toks.filter((t) => t.status === 'reserved')
     if (active.length !== 1) problems.push(`${active.length} active issuances`)
-    if (reserved.length !== 1 || reserved[0]?.issuanceId !== winnerId) problems.push(`${reserved.length} reserved tokens`)
-    if (toks.filter((t) => t.status === 'available').length !== tokens - 1) problems.push('pool count off')
+    const claimed = await requests.findByHash(camp.id, hash)
+    if (claimed?.issuanceId !== winnerId) problems.push(`request claim points at ${claimed?.issuanceId}, not the winner`)
+    // Same student, different requests, concurrently: all succeed; exactly one plain transfer.
+    const hashes = Array.from({ length: n }, (_, k) => (k + 1).toString(16).padStart(2, '0').repeat(24))
+    for (const h of hashes) await requests.create({ campusId: camp.id, requestHash: h, studentRowId: stu.id, walletAddress: wallet, hashVerified: false, walletVerified: true, requestedBy: null })
+    const many = await Promise.allSettled(
+      hashes.map((h) =>
+        layer === 'api'
+          ? approveBadgeRequest(deps, { campusId: camp.id, requestHash: h, courseId: course.id, term: 'T', sessionAsa: 7 }, null)
+          : iss.approve({ campusId: camp.id, requestHash: h, studentRowId: stu.id, courseId: course.id, sessionAsa: 7, walletAddress: wallet, issuerAddress: issuer, term: 'T', hashVerified: false, note, noteJson: json, network: 'testnet' })
+      )
+    )
+    const okMany = many.filter((m) => m.status === 'fulfilled') as PromiseFulfilledResult<{ seal: { transferPath: string } }>[]
+    if (okMany.length !== n) problems.push(`${n - okMany.length} of ${n} same-wallet approves failed`)
+    // The first request above already holds a plain transfer, so every one of these must be clawback.
+    const plain = okMany.filter((m) => m.value.seal.transferPath === 'axfer').length
+    if (plain !== 0) problems.push(`${plain} extra plain transfers for one wallet`)
     if (problems.length) {
       bad++
       if (samples.length < 3) samples.push(`round ${r} (n=${n}): ${problems.join('; ')}`)
     }
   }
   console.log(`      ${layer} on ${label}: loser answers ${JSON.stringify(Object.fromEntries(histogram))}`)
-  ok(ROUNDS >= 100, `${layer}: ${ROUNDS} rounds of 5 to 10 concurrent approves of one request`)
+  ok(ROUNDS >= 100, `${layer}: ${ROUNDS} rounds of 5 to 10 concurrent approves of one request, then 5 to 10 of different requests for the same wallet`)
   ok(bad === 0, `${layer}: ${bad} bad rounds out of ${ROUNDS} (${totalLosers} losers checked) on ${label}`, samples.join(' | '))
   await close()
 }

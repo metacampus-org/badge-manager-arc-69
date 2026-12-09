@@ -1,6 +1,6 @@
 /**
- * Minimal async SQL layer shared by the catalog, student, badge-issuance and blank
- * mC Token stores, with two backends:
+ * Minimal async SQL layer shared by the catalog, student, badge-request and badge-issuance
+ * stores, with two backends:
  *
  *   - SQLite (better-sqlite3, the default, local file). Statements run synchronously
  *     under an async mutex so a transaction that spans awaits cannot interleave with
@@ -203,7 +203,7 @@ const CAMEL_COLUMNS = [
   'studentRowId', 'amountMicroAlgos', 'queuedAt', 'queuedBy', 'paymentJson', 'asaId', 'issuerAddress',
   'issuanceId', 'chainVerified', 'recordedAt', 'recordedBy', 'requestHash', 'courseId', 'sessionAsa',
   'hashVerified', 'noteJson', 'sealJson', 'approvedAt', 'approvedBy', 'sealTxId', 'sealedAt', 'sealedBy',
-  'sealChainVerified', 'releasedAt', 'releasedBy',
+  'sealChainVerified', 'releasedAt', 'releasedBy', 'requestedAt', 'requestedBy', 'walletVerifiedAt', 'verifiedBy',
   'studentAddress', 'universityAddress', 'institutionName', 'contactName', 'contactTitle', 'contactEmail',
   'contactPhone', 'institutionWebsite', 'verificationDocuments', 'submittedAt', 'reviewedAt', 'reviewedBy',
   'rejectionReason',

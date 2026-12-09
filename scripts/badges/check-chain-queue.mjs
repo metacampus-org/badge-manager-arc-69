@@ -10,21 +10,26 @@
 //       NEXT_PUBLIC_INDEXER_* or public TestNet) and checks every expected hash
 //       (full hash or prefix) comes back pending with a valid sender address.
 //
+// The badge app read here is only the legacy read-only chain view (/api/admin/badge-requests/chain).
+// metaBADGE issuance does not use it: requests are recorded in the app database.
+//
 //   node scripts/badges/check-chain-queue.mjs --simulate
 //       Unit checks plus the seal group offline: builds the unsigned group the Badge Manager
-//       queues on approve ([0] acfg seal with the ARC-69 note, [1] axfer 1 to the student,
-//       [2] afrz frozen) from lib/badge-issuance.ts with fake addresses, and checks order,
-//       group id, roles, note and the MainNet refusal. No network. Nothing is signed or sent.
+//       queues on approve ([0] axfer of 1 mC Token unit to the student with the seal note,
+//       [1] afrz of the student holding) from lib/badge-issuance.ts with fake addresses, for both
+//       transfer paths (plain axfer, and the Treasury clawback transfer used when the holding is
+//       already frozen), and checks order, group id, roles, note and the MainNet refusal.
+//       No network. Nothing is signed or sent.
 //
-//   ... --live --app <id> --simulate --asa <blankMcTokenAsaId> --student <address> [--sender <issuer>]
-//       Dry run only: builds that same seal group for a real blank mC Token on TestNet and runs
-//       it through algod simulate with allow-empty-signatures. The issuer defaults to the
-//       asset's manager (the Treasury). Nothing is signed or sent. The student must already be
-//       opted in to the ASA, or simulate reports the axfer as failing.
+//   ... --live --app <id> --simulate --student <address> [--asa 773957514] [--sender <treasury>] [--path axfer|clawback]
+//       Dry run only: builds that same seal group for mC Token on TestNet and runs it through
+//       algod simulate with allow-empty-signatures. The Treasury defaults to the asset's clawback
+//       account; the path defaults to clawback when the student's holding is frozen. Nothing is
+//       signed or sent. The student must already be opted in to mC Token.
 //
 // Example (TestNet; no app id is committed, take it from your .env.local):
 //   node scripts/badges/check-chain-queue.mjs --live --app "$NEXT_PUBLIC_BADGE_APP_ID" \
-//     --expect <hash-or-prefix>,<hash-or-prefix> --simulate --asa <blank-mC-Token-asa> --student <address>
+//     --expect <hash-or-prefix>,<hash-or-prefix> --simulate --student <address>
 import { mkdtempSync, readFileSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { dirname, join } from "node:path"
@@ -268,7 +273,7 @@ const TESTNET_PARAMS = {
   genesisHash: Buffer.from("SGO1GKSzyE7IEPItTxCByw9x8FmnrCDexi9/cOUJOiI=", "base64"),
 }
 
-function sampleSeal(b, { issuer, student, assetId, requestHash }) {
+function sampleSeal(b, { issuer, student, assetId, requestHash, path = "axfer" }) {
   const { json } = b.buildArc69Note({
     institutionId: "demo",
     courseCode: "CS101",
@@ -279,71 +284,79 @@ function sampleSeal(b, { issuer, student, assetId, requestHash }) {
     sessionAsa: 880001,
     slo: ["Write programs"],
   })
-  return { json, group: b.buildUnsignedSealGroup({ issuer, student, assetId, noteJson: json, network: "testnet" }) }
+  return { json, group: b.buildUnsignedSealGroup({ issuer, student, assetId, noteJson: json, network: "testnet", path }) }
 }
 
 /** Offline: the seal group from lib/badge-issuance.ts, exactly as approve queues it. No network. */
 function simulateOffline({ b }) {
   const issuer = fakeAddr(21)
   const student = fakeAddr(22)
-  const assetId = 700001
-  const { json, group } = sampleSeal(b, { issuer, student, assetId, requestHash: "a".repeat(48) })
-  ok(group.atomic === true && group.signed === false && group.network === "testnet", "simulate: seal group is one unsigned atomic TestNet group")
-  ok(group.steps.map((x) => x.type).join(",") === "acfg,axfer,afrz", "simulate: steps in order acfg (seal), axfer, afrz", group.steps.map((x) => x.type).join(","))
-  const txns = b.sealTxns(group, TESTNET_PARAMS)
-  ok(txns.length === 3, "simulate: three algosdk transactions")
-  const gid = txns[0].group ? Buffer.from(txns[0].group).toString("base64") : ""
-  ok(!!gid && txns.every((t) => t.group && Buffer.from(t.group).toString("base64") === gid), "simulate: one group id across all three")
-  ok(txns.map((t) => t.type).join(",") === "acfg,axfer,afrz", "simulate: algosdk types acfg, axfer, afrz", txns.map((t) => t.type).join(","))
-  ok(txns.every((t) => t.sender.toString() === issuer), "simulate: every transaction is sent by the issuer (Treasury)")
-  const [cfg, xfer, frz] = txns
-  const p = cfg.assetConfig
-  ok(Number(p.assetIndex) === assetId && p.manager?.toString() === issuer && p.freeze?.toString() === issuer && p.clawback?.toString() === issuer, "simulate: [0] acfg reconfigures the reserved blank mC Token, manager/freeze/clawback restated = Treasury (TestNet interim)")
-  ok(!p.reserve || p.reserve.toString() === algosdk.ALGORAND_ZERO_ADDRESS_STRING, "simulate: [0] acfg leaves reserve empty")
-  const note = new TextDecoder().decode(cfg.note)
-  const parsed = JSON.parse(note)
-  ok(note === json && parsed.standard === "arc69" && parsed.properties.session_asa === 880001 && Array.isArray(parsed.properties.slo), "simulate: [0] acfg note is the ARC-69 seal note (session_asa, SLOs)")
-  ok(!note.includes("class" + "_asa"), "simulate: seal note uses session_asa, not the old name")
-  ok(Number(xfer.assetTransfer.assetIndex) === assetId && Number(xfer.assetTransfer.amount) === 1 && xfer.assetTransfer.receiver.toString() === student, "simulate: [1] axfer moves 1 unit to the student")
-  ok(Number(frz.assetFreeze.assetIndex) === assetId && frz.assetFreeze.freezeAccount.toString() === student && frz.assetFreeze.frozen === true, "simulate: [2] afrz freezes the student holding")
-  ok(txns.every((t) => !t.type.startsWith("appl")), "simulate: no app call (the old approve_badge_request + create_meta_badge group is gone)")
-  const encoded = b.encodeUnsigned(txns)
-  const decoded = encoded.map((e) => algosdk.decodeUnsignedTransaction(Buffer.from(e, "base64")))
-  ok(decoded.length === 3 && decoded.every((t, i) => t.txID() === txns[i].txID()), "simulate: base64 unsigned txns decode back to the same transactions (no signatures)")
-  let mainnetRefused = false
-  try {
-    b.sealTxns(group, { ...TESTNET_PARAMS, genesisID: "mainnet-v1.0", genesisHash: Buffer.from("wGHE2Pwdvd7S12BL5FaOP20EGYesN73ktiC1qzkkit8=", "base64") })
-  } catch (e) {
-    mainnetRefused = e?.status === 409
+  const assetId = b.MC_TOKEN_ASA_ID
+  ok(assetId === 773957514, "simulate: metaBADGEs are units of mC Token (ASA 773957514)")
+  for (const path of ["axfer", "clawback"]) {
+    const { json, group } = sampleSeal(b, { issuer, student, assetId, requestHash: "a".repeat(48), path })
+    ok(group.atomic === true && group.signed === false && group.network === "testnet" && group.transferPath === path, `simulate (${path}): seal group is one unsigned atomic TestNet group`)
+    ok(group.steps.map((x) => x.type).join(",") === "axfer,afrz", `simulate (${path}): steps in order axfer, afrz`, group.steps.map((x) => x.type).join(","))
+    const txns = b.sealTxns(group, TESTNET_PARAMS)
+    ok(txns.length === 2, `simulate (${path}): two algosdk transactions`)
+    const gid = txns[0].group ? Buffer.from(txns[0].group).toString("base64") : ""
+    ok(!!gid && txns.every((t) => t.group && Buffer.from(t.group).toString("base64") === gid), `simulate (${path}): one group id across both`)
+    ok(txns.map((t) => t.type).join(",") === "axfer,afrz", `simulate (${path}): algosdk types axfer, afrz (no acfg)`, txns.map((t) => t.type).join(","))
+    ok(txns.every((t) => t.sender.toString() === issuer), `simulate (${path}): every transaction is sent by the Treasury`)
+    const [xfer, frz] = txns
+    const t = xfer.assetTransfer
+    ok(Number(t.assetIndex) === assetId && Number(t.amount) === 1 && t.receiver.toString() === student, `simulate (${path}): [0] axfer moves 1 mC Token unit to the student`)
+    if (path === "axfer") ok(!t.assetSender, "simulate (axfer): [0] is a plain transfer (no assetSender)")
+    else ok(t.assetSender?.toString() === issuer, "simulate (clawback): [0] is a clawback-authority transfer from the Treasury's own holding (assetSender = Treasury)")
+    const note = new TextDecoder().decode(xfer.note)
+    const parsed = JSON.parse(note)
+    ok(note === json && parsed.standard === "arc69" && parsed.properties.session_asa === 880001 && Array.isArray(parsed.properties.slo), `simulate (${path}): [0] axfer note is the seal note (session_asa, SLOs)`)
+    ok(!note.includes("class" + "_asa"), `simulate (${path}): seal note uses session_asa, not the old name`)
+    ok(Number(frz.assetFreeze.assetIndex) === assetId && frz.assetFreeze.freezeAccount.toString() === student && frz.assetFreeze.frozen === true, `simulate (${path}): [1] afrz freezes the student holding`)
+    ok(txns.every((t) => !t.type.startsWith("appl")), `simulate (${path}): no app call`)
+    const encoded = b.encodeUnsigned(txns)
+    const decoded = encoded.map((e) => algosdk.decodeUnsignedTransaction(Buffer.from(e, "base64")))
+    ok(decoded.length === 2 && decoded.every((t, i) => t.txID() === txns[i].txID()), `simulate (${path}): base64 unsigned txns decode back to the same transactions (no signatures)`)
+    let mainnetRefused = false
+    try {
+      b.sealTxns(group, { ...TESTNET_PARAMS, genesisID: "mainnet-v1.0", genesisHash: Buffer.from("wGHE2Pwdvd7S12BL5FaOP20EGYesN73ktiC1qzkkit8=", "base64") })
+    } catch (e) {
+      mainnetRefused = e?.status === 409
+    }
+    ok(mainnetRefused, `simulate (${path}): MainNet params are refused (409); MainNet is not supported in this release`)
+    let mainnetGroup = false
+    try {
+      b.buildUnsignedSealGroup({ issuer, student, assetId, noteJson: json, network: "mainnet", path })
+    } catch (e) {
+      mainnetGroup = e?.status === 409
+    }
+    ok(mainnetGroup, `simulate (${path}): a MainNet seal group cannot be built (409)`)
   }
-  ok(mainnetRefused, "simulate: MainNet params are refused (409); MainNet is not targeted this release")
-  let mainnetGroup = false
-  try {
-    b.buildUnsignedSealGroup({ issuer, student, assetId, noteJson: json, network: "mainnet" })
-  } catch (e) {
-    mainnetGroup = e?.status === 409
-  }
-  ok(mainnetGroup, "simulate: a MainNet seal group cannot be built (409)")
 }
 
-/** Live dry run: the same seal group for a real blank mC Token, through algod simulate. Never signs or sends. */
+/** Live dry run: the same seal group for mC Token on TestNet, through algod simulate. Never signs or sends. */
 async function simulateLive({ r, b }, queue) {
-  const asaId = Number.parseInt(opt("--asa") || "", 10)
+  const asaId = Number.parseInt(opt("--asa") || String(b.MC_TOKEN_ASA_ID), 10)
   const student = opt("--student")
   if (!Number.isFinite(asaId) || asaId <= 0 || !student || !algosdk.isValidAddress(student)) {
-    ok(false, "simulate: pass --asa <blank mC Token ASA id> and --student <opted-in address>")
+    ok(false, "simulate: pass --student <address opted in to mC Token> (and optionally --asa)")
     return
   }
   const ep = r.chainEndpoints()
   const algod = new algosdk.Algodv2(ep.algod.token, ep.algod.base, "")
   const asset = await algod.getAssetByID(asaId).do()
-  const issuer = opt("--sender") || asset.params.manager?.toString()
-  ok(!!issuer && algosdk.isValidAddress(issuer), "simulate: issuer (asset manager = Treasury) known", issuer ?? "")
+  const issuer = opt("--sender") || asset.params.clawback?.toString()
+  ok(!!issuer && algosdk.isValidAddress(issuer), "simulate: Treasury (asset clawback account) known", issuer ?? "")
   if (!issuer) return
+  let path = opt("--path")
+  if (path !== "axfer" && path !== "clawback") {
+    const holding = await algod.accountAssetInformation(student, asaId).do().catch(() => null)
+    path = holding?.assetHolding?.isFrozen ? "clawback" : "axfer"
+  }
   const sp = await algod.getTransactionParams().do()
   const pending = queue.find((e) => e.status === "pending")
   const requestHash = pending?.onChainHash && /^[0-9a-f]{16,128}$/.test(pending.onChainHash) ? pending.onChainHash : "a".repeat(48)
-  const { group } = sampleSeal(b, { issuer, student, assetId: asaId, requestHash })
+  const { group } = sampleSeal(b, { issuer, student, assetId: asaId, requestHash, path })
   // Round-trip through the base64 the API returns, so simulate gets exactly what a wallet would
   // (and this script's algosdk instance, not the tsx-loaded one).
   const txns = b.encodeUnsigned(b.sealTxns(group, sp)).map((e) => algosdk.decodeUnsignedTransaction(Buffer.from(e, "base64")))
@@ -354,7 +367,7 @@ async function simulateLive({ r, b }, queue) {
   const res = await algod.simulateTransactions(req).do()
   const g = res.txnGroups[0]
   const failed = !!g.failureMessage
-  console.log(`SIM   seal group [acfg, axfer, afrz] asa=${asaId} issuer=${issuer} student=${student}\n      ${failed ? `fails at ${JSON.stringify(g.failedAt ?? null)}: ${g.failureMessage}` : "passes"}`)
+  console.log(`SIM   seal group [axfer (${path}), afrz] asa=${asaId} treasury=${issuer} student=${student}\n      ${failed ? `fails at ${JSON.stringify(g.failedAt ?? null)}: ${g.failureMessage}` : "passes"}`)
   ok(!failed, "simulate: the seal group would pass on chain (dry run, unsigned)", g.failureMessage ?? "")
 }
 

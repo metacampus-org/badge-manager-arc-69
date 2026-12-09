@@ -1,15 +1,16 @@
 import { NextRequest } from 'next/server'
+import { readJson } from '@/lib/academic-api'
 import { parseId } from '@/lib/academic-structure'
 import { assertCampusIdAccess, studentMethodNotAllowed, studentRoute } from '@/lib/student-api'
-import { listBadgeRequests } from '@/lib/badge-request-api'
+import { createBadgeRequest, listBadgeRequests } from '@/lib/badge-request-api'
 import { badgeRequestDeps } from '@/lib/badge-request-server'
 
 export const runtime = 'nodejs'
 export const dynamic = 'force-dynamic'
 
 /**
- * GET /api/badge-requests?campusId= — on-chain badge requests with the linked student (this campus)
- * and any approval already queued. With STUDENT_ID_VERIFY=true, unlinked requesters are hidden.
+ * GET /api/badge-requests?campusId= — off-chain badge requests for this campus with the linked
+ * student and any active issuance. Reads no chain and writes nothing.
  */
 export async function GET(request: NextRequest) {
   return studentRoute(request, async (_store, session) => {
@@ -19,10 +20,21 @@ export async function GET(request: NextRequest) {
   })
 }
 
+/**
+ * POST /api/badge-requests — record a badge request for a linked student (201).
+ * Body: { campusId, studentRowId, walletAddress, requestHash?, courseObject?, walletVerified? }.
+ * walletAddress must be the student's linked wallet; walletVerified: true records that the campus
+ * verified the student's identity and wallet. Nothing is signed or sent.
+ */
 export async function POST(request: NextRequest) {
-  return studentMethodNotAllowed(request, 'Approve with POST /api/badge-requests/approve.', 'GET')
+  return studentRoute(request, async (_store, session) => {
+    const body = await readJson(request)
+    const campusId = parseId((body as Record<string, unknown> | null)?.campusId, 'campusId')
+    await assertCampusIdAccess(session, campusId, 'write access')
+    return createBadgeRequest(badgeRequestDeps(), body, session.email)
+  }, 201)
 }
 
 export async function DELETE(request: NextRequest) {
-  return studentMethodNotAllowed(request, 'Badge requests and badges cannot be deleted.', 'GET')
+  return studentMethodNotAllowed(request, 'Deleting is not permitted.', 'GET, POST')
 }

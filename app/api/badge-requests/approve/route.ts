@@ -9,12 +9,14 @@ export const runtime = 'nodejs'
 export const dynamic = 'force-dynamic'
 
 /**
- * POST /api/badge-requests/approve — approve an on-chain badge request.
+ * POST /api/badge-requests/approve — approve a campus-verified off-chain badge request.
  * Body: { campusId, requestHash, courseId, term, sessionAsa, slo?, courseObject? }.
- * Reserves one blank mC Token (409 if none) and returns the UNSIGNED seal group, in order:
- * [acfg ARC-69 note (manager/freeze/clawback stay Treasury), axfer 1 to the student, afrz].
- * Does not sign or send. One approval per request per campus. TestNet only for now: MainNet
- * algod params (genesis id or hash) → 409 and nothing is stored; algod unreachable → 503.
+ * Checks read-only that the student wallet has opted in to mC Token (409 if not) and that the
+ * Treasury holds at least 1 unit, then returns the UNSIGNED seal group, in order:
+ * [0] axfer 1 mC Token to the student with the seal note (a clawback-authority transfer when the
+ * student's holding is already frozen), [1] afrz the student's holding. Does not sign or send.
+ * One approval per request per campus. TestNet only: MainNet algod params (genesis id or hash)
+ * → 409 and nothing is stored; algod unreachable → 503.
  */
 export async function POST(request: NextRequest) {
   return studentRoute(request, async (_store, session) => {

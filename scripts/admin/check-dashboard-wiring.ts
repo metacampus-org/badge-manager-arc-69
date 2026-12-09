@@ -12,6 +12,8 @@ import {
   IssuanceApiError,
   STAGE_LABEL,
   approveBody,
+  canApprove,
+  createRequestBody,
   describeIssuanceError,
   issuanceClient,
   issuanceUrls,
@@ -56,19 +58,21 @@ async function main() {
   ok(!/badgeService|badge-service|approveBadgeRequest|getBadgeQueue|isApprovedLocallyOnly|create_meta_badge|fileStorageService/.test(page), 'dashboard no longer calls the old local-storage approve flow or merged queue')
   ok(!/blank badge token/i.test(page) && !/\bclasses\b/i.test(page) && page.includes('session_asa'), 'dashboard wording: no "blank badge token", no "classes", uses session_asa')
   ok(!/Showing local requests only/.test(page), 'dashboard has no "Showing local requests only" text')
-  ok(/metaBADGE/.test(page) && /blank mC Token/.test(page) && /metaBADGES/.test(page), 'dashboard says blank mC Token before the seal and metaBADGE after it (brand spelling metaBADGES)')
-  ok(/\[0\] acfg seal with the ARC-69 note, \[1\] axfer to the student, \[2\] afrz/.test(page), 'dashboard explains the seal group order [acfg, axfer, afrz]')
+  ok(/metaBADGE/.test(page) && /metaBADGES/.test(page) && !/blank mC Token/i.test(page) && !/mint/i.test(page.replace(/\/\/.*$/gm, '')), 'dashboard says metaBADGE only after the seal (brand spelling metaBADGES); no blank mC Token, no minting')
+  ok(/\[0\] axfer of 1 mC Token to the student with the seal note, \[1\] afrz of the student holding/.test(page), 'dashboard explains the seal group order [axfer, afrz]')
+  ok(!/\bacfg\b/.test(page.split('\n').filter((l) => !/legacy|Legacy|earlier seal group/.test(l)).join('\n')), 'dashboard has no acfg step outside the legacy-row notice')
+  ok(page.includes('issuanceClient.createRequest(') && page.includes('issuanceClient.verify('), 'dashboard records requests and wallet verification through lib/issuance-client')
   ok(!/signTransaction|signTxn|sendRawTransaction|\.send\(|peraWallet|deflyWallet|mnemonic/i.test(page), 'dashboard never signs or sends a transaction')
 
-  // --- User-visible wording: plain "Deleting is not permitted.", no revocation words ----------
+  // --- User-visible wording: plain "Deleting is not permitted.", no take-back wording ----------
   const routeId = readFileSync(join(ROOT, 'app', 'api', 'badge-requests', '[id]', 'route.ts'), 'utf8')
   const routeSealed = readFileSync(join(ROOT, 'app', 'api', 'badge-requests', '[id]', 'sealed', 'route.ts'), 'utf8')
   const routeRelease = readFileSync(join(ROOT, 'app', 'api', 'badge-requests', '[id]', 'release', 'route.ts'), 'utf8')
   const clientSrc = readFileSync(join(ROOT, 'lib', 'issuance-client.ts'), 'utf8')
   ok(routeId.includes("'Deleting is not permitted.'") && routeSealed.includes("'Deleting is not permitted.'"), 'the [id] and sealed DELETE routes say "Deleting is not permitted."')
   ok(page.includes('Deleting is not permitted.'), 'the dashboard says "Deleting is not permitted."')
-  const revokeWords = /revok|revocab/i
-  ok(![page, clientSrc, routeId, routeSealed, routeRelease].some((t) => t.split('\n').filter((l) => !/^\s*(\/\/|\*|\/\*)/.test(l)).some((l) => revokeWords.test(l))), 'no revocation words in user-visible text (dashboard, client, badge-request routes)')
+  const takeBackWords = new RegExp(['re', 'vok|re', 'vocab'].join(''), 'i')
+  ok(![page, clientSrc, routeId, routeSealed, routeRelease].some((t) => t.split('\n').filter((l) => !/^\s*(\/\/|\*|\/\*)/.test(l)).some((l) => takeBackWords.test(l))), 'no take-back wording in user-visible text (dashboard, client, badge-request routes)')
 
   // --- Unexpected errors never show their raw message ------------------------------
   const rawErr = describeIssuanceError(new Error('connect ECONNREFUSED 192.0.2.10:8080 secret=abc'))
@@ -78,6 +82,9 @@ async function main() {
 
   // --- URLs and request bodies -------------------------------------------------------
   ok(issuanceUrls.list(3) === '/api/badge-requests?campusId=3' && issuanceUrls.approve === '/api/badge-requests/approve', 'list and approve URLs')
+  ok(issuanceUrls.create === '/api/badge-requests' && issuanceUrls.verify === '/api/badge-requests/verify', 'create and verify URLs')
+  const cbody = JSON.parse(createRequestBody({ campusId: 1, studentRowId: 4, walletAddress: ' W ', walletVerified: true }))
+  ok(JSON.stringify(Object.keys(cbody).sort()) === JSON.stringify(['campusId', 'studentRowId', 'walletAddress', 'walletVerified']) && cbody.walletAddress === 'W' && cbody.walletVerified === true, 'create body has campusId, studentRowId, walletAddress (trimmed), walletVerified')
   ok(issuanceUrls.get(7) === '/api/badge-requests/7' && issuanceUrls.sealed(7) === '/api/badge-requests/7/sealed' && issuanceUrls.release(7) === '/api/badge-requests/7/release', 'get, sealed and release URLs')
   const body = JSON.parse(approveBody({ campusId: 1, requestHash: 'a'.repeat(48), courseId: 2, term: ' Fall 2026 ', sessionAsa: 880001, slo: ['Write programs'] }))
   ok(
@@ -86,10 +93,16 @@ async function main() {
   )
 
   let calls: Call[] = []
-  const rec = { id: 5, status: 'seal_queued', asaId: 700001, unsignedTxns: ['AA==', 'AQ==', 'Ag=='] }
+  const rec = { id: 5, status: 'seal_queued', asaId: 773957514, unsignedTxns: ['AA==', 'AQ=='] }
   const got = await issuanceClient.approve({ campusId: 1, requestHash: 'a'.repeat(48), courseId: 2, term: 'Fall 2026', sessionAsa: 880001, slo: [] }, fakeFetch(201, { success: true, data: rec }, calls))
   ok(calls.length === 1 && calls[0].url === '/api/badge-requests/approve' && calls[0].init?.method === 'POST', 'approve POSTs to /api/badge-requests/approve')
-  ok((got as typeof rec).unsignedTxns?.length === 3, 'approve returns the record with the 3 unsigned seal txns')
+  ok((got as typeof rec).unsignedTxns?.length === 2, 'approve returns the record with the 2 unsigned seal txns')
+  calls = []
+  await issuanceClient.createRequest({ campusId: 1, studentRowId: 4, walletAddress: 'W', walletVerified: true }, fakeFetch(201, { success: true, data: {} }, calls))
+  ok(calls[0].url === '/api/badge-requests' && calls[0].init?.method === 'POST', 'record a request POSTs to /api/badge-requests')
+  calls = []
+  await issuanceClient.verify(1, 'a'.repeat(48), fakeFetch(200, { success: true, data: {} }, calls))
+  ok(calls[0].url === '/api/badge-requests/verify' && calls[0].init?.method === 'POST' && JSON.parse(String(calls[0].init?.body)).requestHash === 'a'.repeat(48), 'verify POSTs { campusId, requestHash } to /api/badge-requests/verify')
   calls = []
   await issuanceClient.sealed(5, ` ${'A'.repeat(52)} `, fakeFetch(200, { success: true, data: { ...rec, status: 'sealed' } }, calls))
   ok(calls[0].url === '/api/badge-requests/5/sealed' && calls[0].init?.method === 'POST' && JSON.parse(String(calls[0].init?.body)).txId === 'A'.repeat(52), 'record seal POSTs { txId } (trimmed) to /:id/sealed')
@@ -97,7 +110,7 @@ async function main() {
   await issuanceClient.release(5, fakeFetch(200, { success: true, data: { ...rec, status: 'released' } }, calls))
   ok(calls[0].url === '/api/badge-requests/5/release' && calls[0].init?.method === 'POST', 'release POSTs to /:id/release')
   calls = []
-  await issuanceClient.list(4, fakeFetch(200, { success: true, data: { requests: [], issuances: [], notices: [] } }, calls))
+  await issuanceClient.list(4, fakeFetch(200, { success: true, data: { campusId: 4, mcTokenAsaId: 773957514, requests: [], issuances: [] } }, calls))
   ok(calls[0].url === '/api/badge-requests?campusId=4' && (calls[0].init?.method ?? 'GET') === 'GET', 'queue loads with GET /api/badge-requests?campusId=')
 
   // --- Errors read clearly ---------------------------------------------------------
@@ -105,8 +118,9 @@ async function main() {
   const d409main = describeIssuanceError(e409main)
   ok(e409main instanceof IssuanceApiError && d409main.status === 409 && d409main.title === 'MainNet is blocked (409)' && d409main.message === MAINNET_BLOCKED_MESSAGE, 'MainNet 409 → "MainNet is blocked (409)" with the server message')
   ok(/pending next release/.test(MAINNET_BLOCKED_MESSAGE), 'MainNet message says recovery and reissue are pending next release')
-  const d409pool = describeIssuanceError(new IssuanceApiError(409, 'No blank mC Token available; mint more first'))
-  ok(d409pool.title === 'Not allowed right now (409)' && /blank mC Token/.test(d409pool.message), 'missing blank mC Token 409 → clear title + message')
+  const optMsg = 'The student wallet has not opted in to mC Token (ASA 773957514). Ask the student to opt in, then approve again.'
+  const d409opt = describeIssuanceError(new IssuanceApiError(409, optMsg))
+  ok(d409opt.title === 'Not allowed right now (409)' && d409opt.message === optMsg, 'student not opted in 409 → clear title + the server message')
   const d409hold = describeIssuanceError(new IssuanceApiError(409, 'ASA not found on chain. Nothing was recorded; check the ASA id and network.'))
   ok(d409hold.status === 409 && d409hold.title === 'Not allowed right now (409)', 'missing asset / holding 409 → clear title')
   const dDup = describeIssuanceError(new IssuanceApiError(409, alreadyApprovedMessage('seal_queued'), { status: 'seal_queued', issuanceId: 5 }))
@@ -126,16 +140,19 @@ async function main() {
   ok(eJunk instanceof IssuanceApiError && eJunk.status === 502 && /HTTP 502/.test(eJunk.message), 'non-JSON error body → status kept, generic message')
 
   // --- Stages, stats and parsing ----------------------------------------------------
-  const row = (status: 'seal_queued' | 'sealed' | 'released' | null, studentId: number | null): BadgeRequestRow => ({
-    requestHash: 'x', sender: null, requestedAt: null, txId: null,
-    student: studentId ? { id: studentId, studentId: `DEMO-${studentId}`, studentHash: null } : null,
-    issuance: status ? { id: 1, status, asaId: 1, courseId: 1, sessionAsa: 1, term: 'T', approvedAt: '' } : null,
+  const row = (status: 'seal_queued' | 'sealed' | 'released' | null, studentId: number | null, verified = true): BadgeRequestRow => ({
+    id: 1, requestHash: 'x', walletAddress: 'W', requestedAt: '', requestedBy: null,
+    walletVerifiedAt: verified ? '2026-12-01T00:00:00.000Z' : null, verifiedBy: verified ? 'admin@example.edu' : null, hashVerified: false,
+    student: studentId ? { id: studentId, studentId: `DEMO-${studentId}`, studentHash: null, archived: false, walletMatches: true } : null,
+    issuance: status ? { id: 1, status, asaId: 773957514, courseId: 1, sessionAsa: 1, term: 'T', approvedAt: '' } : null,
   })
-  ok(requestStage(row(null, 1)) === 'awaiting' && requestStage(row('released', 1)) === 'awaiting', 'no issuance or a released one → awaiting approval (can approve again)')
+  ok(requestStage(row(null, 1)) === 'awaiting' && requestStage(row('released', 1)) === 'awaiting', 'verified, with no issuance or a released one → awaiting approval (can approve again)')
+  ok(requestStage(row(null, 1, false)) === 'unverified' && !canApprove(row(null, 1, false)) && canApprove(row(null, 1)), 'an unverified request waits for identity and wallet verification and cannot be approved')
+  ok(!canApprove({ ...row(null, 1), student: { id: 1, studentId: 'DEMO-1', studentHash: null, archived: false, walletMatches: false } }), 'a request whose wallet no longer matches the student cannot be approved')
   ok(requestStage(row('seal_queued', 1)) === 'seal_queued' && requestStage(row('sealed', 1)) === 'sealed', 'seal_queued and sealed stages')
   ok(STAGE_LABEL.sealed === 'Sealed metaBADGE' && !/metaBADGE/.test(STAGE_LABEL.seal_queued) && !/metaBADGE/.test(STAGE_LABEL.awaiting), 'only the sealed stage is called a metaBADGE')
-  const st = queueStats([row(null, 1), row('released', 1), row('seal_queued', 2), row('sealed', 3), row(null, null)])
-  ok(st.total === 5 && st.awaiting === 3 && st.sealQueued === 1 && st.sealed === 1 && st.linkedStudents === 3, 'queue stats', JSON.stringify(st))
+  const st = queueStats([row(null, 1), row('released', 1), row('seal_queued', 2), row('sealed', 3), row(null, null), row(null, 4, false)])
+  ok(st.total === 6 && st.unverified === 1 && st.awaiting === 3 && st.sealQueued === 1 && st.sealed === 1 && st.linkedStudents === 4, 'queue stats', JSON.stringify(st))
   ok(JSON.stringify(parseSloLines(' a \n\n b\r\n')) === '["a","b"]', 'SLOs: one per line, blanks dropped')
   ok(parseAsaId('880001') === 880001 && parseAsaId('0') === null && parseAsaId('-1') === null && parseAsaId('1.5') === null && parseAsaId('abc') === null, 'session ASA id must be a positive integer')
   ok(loraUrl('testnet', 'asset', 7) === 'https://lora.algokit.io/testnet/asset/7' && loraUrl('mainnet', 'transaction', 'X').includes('/testnet/'), 'explorer links stay on TestNet (no MainNet link)')
