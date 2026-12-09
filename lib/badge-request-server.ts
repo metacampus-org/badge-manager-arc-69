@@ -126,6 +126,7 @@ export async function chainHoldingsReader(
   return {
     freeze: addr(p.freeze),
     clawback: addr(p.clawback),
+    decimals: typeof p.decimals === 'number' || typeof p.decimals === 'string' ? Number(p.decimals) : null,
     student: await holding(student),
     treasury: await holding(issuer),
   }

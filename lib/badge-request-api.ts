@@ -46,6 +46,8 @@ export interface McTokenHoldings {
   /** Asset roles. The Treasury must be the freeze and clawback account. */
   freeze: string | null
   clawback: string | null
+  /** Asset decimals; must be 0 so that 1 base unit is 1 mC Token. null when the node did not report it. */
+  decimals: number | null
   student: McTokenHolding
   treasury: McTokenHolding
 }
@@ -74,6 +76,10 @@ export function notOptedInMessage(assetId: number = MC_TOKEN_ASA_ID): string {
 
 export function treasuryEmptyMessage(assetId: number = MC_TOKEN_ASA_ID): string {
   return `The Treasury holds no mC Token (ASA ${assetId}) to send. Fund the Treasury, then approve again.`
+}
+
+export function decimalsMessage(assetId: number = MC_TOKEN_ASA_ID): string {
+  return `mC Token (ASA ${assetId}) must have 0 decimals so that 1 unit is 1 metaBADGE. Nothing was saved; check the network configuration.`
 }
 
 export const HOLDINGS_UNAVAILABLE_MESSAGE =
@@ -250,6 +256,8 @@ export async function createBadgeRequest(deps: BadgeRequestDeps, body: unknown, 
 export async function verifyBadgeRequestWallet(deps: BadgeRequestDeps, body: unknown, verifiedBy: string | null) {
   const o = requireObject(body)
   rejectUnknown(o, ['campusId', 'requestHash'])
+  // Same MainNet block as create and approve, before anything is stored.
+  assertNotMainnet(deps.network)
   const campusId = parseId(o.campusId, 'campusId')
   const requestHash = validateRequestHash(o.requestHash)
   await deps.catalog.getCampus(campusId)
@@ -338,6 +346,7 @@ export async function approveBadgeRequest(deps: BadgeRequestDeps, body: unknown,
   if (holdings.freeze !== issuer || holdings.clawback !== issuer) {
     throw new AcademicError(409, `mC Token (ASA ${assetId}) freeze and clawback accounts must be the Treasury for metaBADGE issuance.`)
   }
+  if (holdings.decimals !== 0) throw new AcademicError(409, decimalsMessage(assetId))
   if (!holdings.student.optedIn) throw new AcademicError(409, notOptedInMessage(assetId))
   if (!holdings.treasury.optedIn || BigInt(holdings.treasury.amount) < BigInt(1)) {
     throw new AcademicError(409, treasuryEmptyMessage(assetId))

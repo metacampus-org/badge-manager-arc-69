@@ -40,6 +40,7 @@ import {
   WALLET_NOT_VERIFIED_MESSAGE,
   approveBadgeRequest,
   createBadgeRequest,
+  decimalsMessage,
   listBadgeRequests,
   notOptedInMessage,
   treasuryEmptyMessage,
@@ -135,7 +136,7 @@ async function main() {
   const holdingOf = new Map<string, McTokenHolding>()
   const optIn = (addr: string, frozen = false, amount = 0) => holdingOf.set(addr, { optedIn: true, amount: BigInt(amount), frozen })
   optIn(issuer, false, 1000)
-  let roles = { freeze: issuer as string | null, clawback: issuer as string | null }
+  let roles = { freeze: issuer as string | null, clawback: issuer as string | null, decimals: 0 as number | null }
   let holdingReads = 0
   let paramsReads = 0
   const readHoldings = async (q: { assetId: number; issuer: string; student: string }): Promise<McTokenHoldings> => {
@@ -235,11 +236,17 @@ async function main() {
   holdingOf.delete(issuer)
   await rejects(() => approveBadgeRequest(deps(), body, null), 409, 'approve: Treasury not opted in → 409', treasuryEmptyMessage(MC_TOKEN_ASA_ID))
   optIn(issuer, false, 1000)
-  roles = { freeze: stranger, clawback: issuer }
+  roles = { freeze: stranger, clawback: issuer, decimals: 0 }
   await rejects(() => approveBadgeRequest(deps(), body, null), 409, 'approve: mC Token freeze account is not the Treasury → 409', /freeze and clawback accounts must be the Treasury/)
-  roles = { freeze: issuer, clawback: null }
+  roles = { freeze: issuer, clawback: null, decimals: 0 }
   await rejects(() => approveBadgeRequest(deps(), body, null), 409, 'approve: mC Token clawback account is not the Treasury → 409')
-  roles = { freeze: issuer, clawback: issuer }
+  roles = { freeze: issuer, clawback: issuer, decimals: 0 }
+  for (const d of [2, 6, null]) {
+    roles = { ...roles, decimals: d }
+    await rejects(() => approveBadgeRequest(deps(), body, null), 409, `approve: mC Token decimals ${d === null ? 'not reported' : d} → 409, not 0 decimals`, decimalsMessage(MC_TOKEN_ASA_ID))
+  }
+  roles = { ...roles, decimals: 0 }
+  ok((await issuanceCount()) === before && (await requests.get(rA.id)).issuanceId === null, 'decimals refusals store nothing and leave the request unclaimed')
   await rejects(() => approveBadgeRequest(deps({ readHoldings: async () => { throw new TypeError('fetch failed') } }), body, null), 503, 'approve: holdings unreadable (node down) → 503', HOLDINGS_UNAVAILABLE_MESSAGE)
   await rejects(() => approveBadgeRequest(deps({ readHoldings: async () => { throw new AcademicError(409, ASA_NOT_FOUND_MESSAGE) } }), body, null), 409, 'approve: mC Token not found on this network → 409', ASA_NOT_FOUND_MESSAGE)
   ok((await issuanceCount()) === before && (await requests.get(rA.id)).issuanceId === null, 'refused approvals store nothing and leave the request unclaimed')
@@ -327,6 +334,7 @@ async function main() {
     await rejects(() => recordSealedIssuance(sealedDeps(matchingGroup(rec, txId, tweak)), rec.id, txId, null), 409, `seal mismatch: ${label} → 409`)
   }
   await rejects(() => recordSealedIssuance(sealedDeps({ confirmed: false, txId, transactions: [], notFound: true }), rec.id, txId, null), 409, 'lagging indexer / txId not found → 409 "not indexed yet"', SEAL_NOT_INDEXED_MESSAGE)
+  await rejects(() => recordSealedIssuance(sealedDeps({ confirmed: false, txId, transactions: [] }), rec.id, txId, null), 409, 'empty indexer group is treated as not indexed yet, not recorded as unverified', SEAL_NOT_INDEXED_MESSAGE)
   ok((await issuances.get(rec.id)).status === 'seal_queued', 'mismatched or unindexed seals store nothing')
   const sealed = await recordSealedIssuance(sealedDeps(matchingGroup(rec)), rec.id, txId, by)
   ok(sealed.status === 'sealed' && sealed.sealTxId === txId && sealed.sealChainVerified === true, 'a matching confirmed group marks the metaBADGE sealed and chain-verified')
@@ -367,6 +375,8 @@ async function main() {
   const vB2again = await verifyBadgeRequestWallet(deps(), { campusId: north.id, requestHash: rB2.requestHash }, 'someone@example.edu')
   ok(vB2again.walletVerifiedAt === vB2.walletVerifiedAt && vB2again.verifiedBy === 'registrar@example.edu', 'verify is idempotent (first verification kept)')
   await rejects(() => verifyBadgeRequestWallet(deps(), { campusId: north.id, requestHash: 'e'.repeat(48) }, by), 404, 'verify: unknown request → 404')
+  await rejects(() => verifyBadgeRequestWallet(deps({ network: 'mainnet' }), { campusId: north.id, requestHash: rB2.requestHash }, by), 409, 'verify: MainNet configured → 409 (same block as create and approve)', MAINNET_BLOCKED_MESSAGE)
+  ok((await requests.get(rB2.id)).walletVerifiedAt === vB2.walletVerifiedAt, 'verify on MainNet stores nothing')
   const b1 = await approveBadgeRequest(deps(), { ...body, requestHash: rB1.requestHash }, by)
   const b2 = await approveBadgeRequest(deps(), { ...body, requestHash: rB2.requestHash, sessionAsa: 880003 }, by)
   ok(b1.seal.transferPath === 'axfer' && b2.seal.transferPath === 'clawback', 'two pending badges for one student: the first is a plain transfer, the second uses the clawback path (safe in either signing order once the first freezes)')
@@ -443,6 +453,7 @@ async function main() {
       return json({}, 500)
     }) as typeof fetch
   const h = await chainHoldingsReader(MC_TOKEN_ASA_ID, issuer, wallet, fakeFetch('ok'))
+  ok(h.decimals === 0, 'reader: asset decimals read from the asset params')
   ok(h.freeze === issuer && h.clawback === issuer && h.student.optedIn && !h.student.frozen && h.treasury.optedIn && BigInt(h.treasury.amount) === BigInt(500), 'reader: roles, student opted in and not frozen, Treasury balance')
   ok((await chainHoldingsReader(MC_TOKEN_ASA_ID, issuer, wallet, fakeFetch('frozen'))).student.frozen === true, 'reader: is-frozen → frozen holding')
   ok((await chainHoldingsReader(MC_TOKEN_ASA_ID, issuer, wallet, fakeFetch('studentMissing'))).student.optedIn === false, 'reader: reachable 404 for the student holding → not opted in')
@@ -519,6 +530,10 @@ async function main() {
   try {
     setEnv({ ALGORAND_NETWORK: 'testnet', NEXT_PUBLIC_NETWORK: 'mainnet', NEXT_PUBLIC_ALGORAND_NETWORK: 'mainnet' })
     ok(getConfiguredNetwork() === 'testnet', 'ALGORAND_NETWORK (server) is read before NEXT_PUBLIC_ names')
+    setEnv({ NEXT_PUBLIC_NETWORK: 'localnet', NEXT_PUBLIC_ALGORAND_NETWORK: 'testnet' })
+    ok(getConfiguredNetwork() === 'localnet', 'NEXT_PUBLIC_NETWORK is read before NEXT_PUBLIC_ALGORAND_NETWORK')
+    setEnv({ NEXT_PUBLIC_ALGORAND_NETWORK: 'testnet' })
+    ok(getConfiguredNetwork() === 'testnet', 'NEXT_PUBLIC_ALGORAND_NETWORK is used when it is the only name set')
     setEnv({ ALGORAND_NETWORK: 'mainnet' })
     ok(getConfiguredNetwork() === 'mainnet' && isMainnetLike(getConfiguredNetwork()), 'ALGORAND_NETWORK=mainnet is read and treated as MainNet (no MainNet config path)')
   } finally {

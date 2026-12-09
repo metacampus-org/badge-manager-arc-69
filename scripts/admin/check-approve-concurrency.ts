@@ -5,6 +5,8 @@
  * Second check: concurrent approves of DIFFERENT requests for the SAME student wallet must all
  * succeed, with exactly one plain transfer and every other group on the clawback path (the
  * Postgres wallet advisory lock makes them pick their paths one at a time).
+ * Third check: concurrent approves of DIFFERENT requests for a FRESH wallet (no issuance yet):
+ * all succeed and exactly one is a plain transfer; the rest use the clawback path.
  *
  *   node --import tsx scripts/admin/check-approve-concurrency.ts                  # SQLite
  *   TEST_DB=pglite node --import tsx scripts/admin/check-approve-concurrency.ts   # embedded Postgres
@@ -97,7 +99,7 @@ async function runLayer(layer: 'repo' | 'api') {
       catalog: cat, students, issuances: iss, requests,
       issuerForCampus: () => issuer, network: 'testnet', fetchParams: async () => TESTNET,
       readHoldings: async () => ({
-        freeze: issuer, clawback: issuer,
+        freeze: issuer, clawback: issuer, decimals: 0,
         student: { optedIn: true, amount: BigInt(0), frozen: false },
         treasury: { optedIn: true, amount: BigInt(100), frozen: false },
       }),
@@ -142,13 +144,30 @@ async function runLayer(layer: 'repo' | 'api') {
     // The first request above already holds a plain transfer, so every one of these must be clawback.
     const plain = okMany.filter((m) => m.value.seal.transferPath === 'axfer').length
     if (plain !== 0) problems.push(`${plain} extra plain transfers for one wallet`)
+    // Fresh wallet (no issuance yet): concurrent approves of different requests for that wallet.
+    // Exactly one must be a plain transfer (the first badge); every other one a clawback transfer.
+    const freshWallet = algosdk.encodeAddress(new Uint8Array(32).fill(160 + r))
+    const fresh = await students.createStudent({ campusId: camp.id, studentId: 'S2', studentHash: '0x' + 'cd'.repeat(32), walletAddress: freshWallet })
+    const freshHashes = Array.from({ length: n }, (_, k) => (0xa0 + k).toString(16).repeat(24))
+    for (const h of freshHashes) await requests.create({ campusId: camp.id, requestHash: h, studentRowId: fresh.id, walletAddress: freshWallet, hashVerified: false, walletVerified: true, requestedBy: null })
+    const freshMany = await Promise.allSettled(
+      freshHashes.map((h) =>
+        layer === 'api'
+          ? approveBadgeRequest(deps, { campusId: camp.id, requestHash: h, courseId: course.id, term: 'T', sessionAsa: 7 }, null)
+          : iss.approve({ campusId: camp.id, requestHash: h, studentRowId: fresh.id, courseId: course.id, sessionAsa: 7, walletAddress: freshWallet, issuerAddress: issuer, term: 'T', hashVerified: false, note, noteJson: json, network: 'testnet' })
+      )
+    )
+    const okFresh = freshMany.filter((m) => m.status === 'fulfilled') as PromiseFulfilledResult<{ seal: { transferPath: string } }>[]
+    if (okFresh.length !== n) problems.push(`${n - okFresh.length} of ${n} fresh-wallet approves failed`)
+    const freshPlain = okFresh.filter((m) => m.value.seal.transferPath === 'axfer').length
+    if (freshPlain !== 1) problems.push(`${freshPlain} plain transfers for a fresh wallet (expected exactly 1)`)
     if (problems.length) {
       bad++
       if (samples.length < 3) samples.push(`round ${r} (n=${n}): ${problems.join('; ')}`)
     }
   }
   console.log(`      ${layer} on ${label}: loser answers ${JSON.stringify(Object.fromEntries(histogram))}`)
-  ok(ROUNDS >= 100, `${layer}: ${ROUNDS} rounds of 5 to 10 concurrent approves of one request, then 5 to 10 of different requests for the same wallet`)
+  ok(ROUNDS >= 100, `${layer}: ${ROUNDS} rounds of 5 to 10 concurrent approves of one request, then 5 to 10 of different requests for the same wallet, then 5 to 10 for a fresh wallet (exactly one plain transfer)`)
   ok(bad === 0, `${layer}: ${bad} bad rounds out of ${ROUNDS} (${totalLosers} losers checked) on ${label}`, samples.join(' | '))
   await close()
 }
