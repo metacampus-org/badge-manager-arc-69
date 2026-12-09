@@ -110,12 +110,41 @@ export async function obtainWalletProofToken(
 ): Promise<string> {
   if (existingToken) return existingToken
   if (!signChallenge) throw new Error(WALLET_PROOF_NEEDED_MESSAGE)
-  const start = await call<{ nonce: string; message: string }>("/api/auth/challenge", { method: "GET" }, fetchImpl)
+  // /api/auth/challenge answers at the top level ({ success, nonce, message } and { success, token }),
+  // not inside a `data` field, so it is read directly instead of through call().
+  const start = await challengeJson<{ nonce?: string; message?: string }>(fetchImpl, "/api/auth/challenge", { method: "GET" })
+  if (typeof start.nonce !== "string" || typeof start.message !== "string") {
+    throw new Error("Could not start the wallet sign-in. Try again.")
+  }
   const signature = await signChallenge(start.message)
-  const done = await call<{ token: string }>(
-    "/api/auth/challenge",
-    { method: "POST", body: JSON.stringify({ address: walletAddress, nonce: start.nonce, signature }) },
-    fetchImpl
-  )
+  const done = await challengeJson<{ token?: string }>(fetchImpl, "/api/auth/challenge", {
+    method: "POST",
+    body: JSON.stringify({ address: walletAddress, nonce: start.nonce, signature }),
+  })
+  if (typeof done.token !== "string" || !done.token) {
+    throw new Error("The wallet sign-in was not accepted. Try again.")
+  }
   return done.token
+}
+
+async function challengeJson<T extends object>(
+  fetchImpl: FetchLike,
+  url: string,
+  init: RequestInit
+): Promise<T> {
+  let res: Response
+  try {
+    res = await fetchImpl(url, {
+      cache: "no-store",
+      ...init,
+      headers: { "Content-Type": "application/json", ...(init.headers || {}) },
+    })
+  } catch {
+    throw new Error("The server could not be reached. Check your connection and try again.")
+  }
+  const json = (await res.json().catch(() => ({}))) as T & { success?: boolean; error?: string }
+  if (!res.ok || json.success === false) {
+    throw new Error(typeof json.error === "string" && json.error ? json.error : `Request failed (HTTP ${res.status})`)
+  }
+  return json
 }

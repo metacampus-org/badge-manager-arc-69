@@ -575,8 +575,8 @@ async function main() {
 
   // --- Student portal: wallet proof on the route (GET and POST) and per-wallet / per-IP limits -----
   {
-    const { GET: studentGET, POST: studentPOST, WALLET_PROOF_REQUIRED_MESSAGE, WALLET_PROOF_MISMATCH_MESSAGE } =
-      await import('../../app/api/student/badge-requests/route')
+    const { GET: studentGET, POST: studentPOST } = await import('../../app/api/student/badge-requests/route')
+    const { WALLET_PROOF_REQUIRED_MESSAGE, WALLET_PROOF_MISMATCH_MESSAGE } = await import('../../lib/student-request-messages')
     const { GET: challengeGET, POST: challengePOST } = await import('../../app/api/auth/challenge/route')
     const call = async (handler: (r: NextRequest) => Promise<Response>, method: 'GET' | 'POST', path: string, token?: string, body?: unknown) => {
       const headers: Record<string, string> = { 'content-type': 'application/json' }
@@ -631,8 +631,21 @@ async function main() {
     ok(r.status === 200 && r.body?.data?.walletAddress === walletA, 'student route GET: valid wallet proof for this wallet → 200 with its own data', String(r.status))
     const campuses = (r.body?.data?.campuses ?? []) as Array<Record<string, unknown>>
     ok(campuses.every((c) => !('studentRowId' in c) && !('studentId' in c)) && !/studentRowId|"studentId"/.test(JSON.stringify(r.body)), 'student route GET: campuses list only campusId and campusName, never studentRowId or the campus studentId')
-    r = await call(studentPOST, 'POST', '/api/student/badge-requests', mine.token, { walletAddress: walletA })
-    ok(r.status === 404 || r.status === 201 || r.status === 409, 'student route POST: valid wallet proof passes the gate (then the usual link/open checks)', String(r.status))
+    // Offline: algod params (the genesis check) and account reads are mocked for this call.
+    const realFetch = globalThis.fetch
+    globalThis.fetch = (async (input: any) => {
+      const url = String(typeof input === 'string' ? input : input?.url ?? input)
+      if (url.includes('/v2/transactions/params')) {
+        return new Response(JSON.stringify({ 'genesis-id': 'testnet-v1.0', 'genesis-hash': '', 'last-round': 1, 'min-fee': 1000 }), { status: 200, headers: { 'content-type': 'application/json' } })
+      }
+      return new Response(JSON.stringify({ message: 'not found' }), { status: 404, headers: { 'content-type': 'application/json' } })
+    }) as typeof fetch
+    try {
+      r = await call(studentPOST, 'POST', '/api/student/badge-requests', mine.token, { walletAddress: walletA })
+    } finally {
+      globalThis.fetch = realFetch
+    }
+    ok(r.status === 404, 'student route POST: valid wallet proof passes the gate (then the usual link/open checks: 404, wallet not linked)', String(r.status))
     r = await call(studentPOST, 'POST', '/api/student/badge-requests', mine.token, {})
     ok(r.status === 403, 'student route POST: proof given but no walletAddress in the body → 403', String(r.status))
 
@@ -643,6 +656,63 @@ async function main() {
     const statuses: number[] = []
     for (let i = 0; i < 11; i++) statuses.push((await call(studentGET, 'GET', rlPath, rlTok.token)).status)
     ok(statuses.slice(0, 10).every((x) => x === 200) && statuses[10] === 429, 'student route: per-wallet limit, the 11th GET in a minute for one wallet → 429', statuses.join(','))
+    // obtainWalletProofToken against the real challenge handlers (Pera path).
+    const { obtainWalletProofToken } = await import('../../lib/student-request-client')
+    const peraAcct = algosdk.generateAccount()
+    const routeFetch = (async (url: any, init?: RequestInit) => {
+      const path = String(url)
+      const req = new NextRequest(`http://localhost${path}`, { method: init?.method ?? 'GET', headers: init?.headers as any, body: init?.body as any })
+      return (init?.method ?? 'GET') === 'GET' ? (challengeGET as any)(req) : challengePOST(req)
+    }) as typeof fetch
+    const toB64 = (b: Uint8Array) => Buffer.from(b).toString('base64')
+    const mxSigner = async (message: string) => toB64(algosdk.signBytes(new TextEncoder().encode(message), peraAcct.sk))
+    const naclMod = (await import('tweetnacl')).default
+    const rawSigner = async (message: string) => toB64(naclMod.sign.detached(new TextEncoder().encode(message), peraAcct.sk))
+    const proofMx = await obtainWalletProofToken(peraAcct.addr.toString(), null, mxSigner, routeFetch)
+    ok(typeof proofMx === 'string' && proofMx.includes('.'), 'obtainWalletProofToken: reads nonce, message and token from the top level of the real challenge responses (MX-prefixed signature)')
+    const proofRaw = await obtainWalletProofToken(peraAcct.addr.toString(), null, rawSigner, routeFetch)
+    ok(typeof proofRaw === 'string' && proofRaw.includes('.'), 'obtainWalletProofToken: a plain ed25519 signature over the challenge message (Pera signData form) is accepted')
+    r = await call(studentGET, 'GET', `/api/student/badge-requests?walletAddress=${peraAcct.addr.toString()}`, proofRaw)
+    ok(r.status === 200, 'student route GET: token from the Pera-style challenge flow is accepted', String(r.status))
+    const wrongKey = algosdk.generateAccount()
+    const rawWrong = async (message: string) => toB64(naclMod.sign.detached(new TextEncoder().encode(message), wrongKey.sk))
+    let wrongErr: unknown = null
+    try {
+      await obtainWalletProofToken(peraAcct.addr.toString(), null, rawWrong, routeFetch)
+    } catch (e) {
+      wrongErr = e
+    }
+    ok(wrongErr instanceof Error && /Invalid signature/.test(wrongErr.message), 'signed challenge: a plain ed25519 signature by another key is still refused', wrongErr instanceof Error ? wrongErr.message : '')
+    const otherMsg = async () => toB64(naclMod.sign.detached(new TextEncoder().encode('some other message'), peraAcct.sk))
+    let otherErr: unknown = null
+    try {
+      await obtainWalletProofToken(peraAcct.addr.toString(), null, otherMsg, routeFetch)
+    } catch (e) {
+      otherErr = e
+    }
+    ok(otherErr instanceof Error && /Invalid signature/.test(otherErr.message), 'signed challenge: a plain ed25519 signature over a different message is still refused')
+
+    // L3: production without AUTH_SESSION_SECRET fails closed with 503.
+    const savedEnvSecret = { a: process.env.AUTH_SESSION_SECRET, s: process.env.STORAGE_INTERNAL_KEY, n: process.env.NODE_ENV }
+    try {
+      delete process.env.AUTH_SESSION_SECRET
+      delete process.env.STORAGE_INTERNAL_KEY
+      ;(process.env as any).NODE_ENV = 'production'
+      r = await call(studentGET, 'GET', getPath, mine.token)
+      ok(r.status === 503 && /AUTH_SESSION_SECRET/.test(r.body?.error ?? ''), 'student route GET: production with no AUTH_SESSION_SECRET → 503 server-config message', String(r.status))
+      r = await call(studentPOST, 'POST', '/api/student/badge-requests', mine.token, { walletAddress: walletA })
+      ok(r.status === 503, 'student route POST: production with no AUTH_SESSION_SECRET → 503', String(r.status))
+      ;(process.env as any).NODE_ENV = savedEnvSecret.n ?? 'test'
+      r = await call(studentGET, 'GET', getPath, mine.token)
+      ok(r.status === 200, 'student route GET: outside production with no secret, the dev secret still works', String(r.status))
+    } finally {
+      if (savedEnvSecret.a === undefined) delete process.env.AUTH_SESSION_SECRET
+      else process.env.AUTH_SESSION_SECRET = savedEnvSecret.a
+      if (savedEnvSecret.s === undefined) delete process.env.STORAGE_INTERNAL_KEY
+      else process.env.STORAGE_INTERNAL_KEY = savedEnvSecret.s
+      ;(process.env as any).NODE_ENV = savedEnvSecret.n
+    }
+
     const ipStatuses: number[] = []
     for (let i = 0; i < 31; i++) ipStatuses.push((await call(studentGET, 'GET', getPath)).status)
     ok(ipStatuses.every((x) => x === 401), 'student route: without proof the answer stays 401 before any limit or lookup', [...new Set(ipStatuses)].join(','))
@@ -782,6 +852,25 @@ async function main() {
     await migrate()
     ok((await legacy.schemaVersion()) === (legacy.raw ? 6 : 8), `${backendLabel()} migration: once the duplicates are gone, the schema reaches v6 (SQLite) / v8 (Postgres)`)
     await legacy.close()
+  }
+
+  // --- Rate-limit client IP: rightmost X-Forwarded-For hop when proxy headers are trusted -------
+  {
+    const { trustedClientIp } = await import('../../lib/rate-limit')
+    const saved = { t: process.env.TRUST_PROXY_HEADERS, v: process.env.VERCEL }
+    try {
+      delete process.env.VERCEL
+      process.env.TRUST_PROXY_HEADERS = 'true'
+      const req = new Request('http://localhost/api/x', { headers: { 'x-forwarded-for': '203.0.113.9, 192.0.2.10' } })
+      ok(trustedClientIp(req) === '192.0.2.10', 'rate limit: TRUST_PROXY_HEADERS=true uses the rightmost X-Forwarded-For hop', trustedClientIp(req))
+      delete process.env.TRUST_PROXY_HEADERS
+      ok(trustedClientIp(req) === 'untrusted-shared', 'rate limit: without TRUST_PROXY_HEADERS every caller shares one bucket')
+    } finally {
+      if (saved.t === undefined) delete process.env.TRUST_PROXY_HEADERS
+      else process.env.TRUST_PROXY_HEADERS = saved.t
+      if (saved.v === undefined) delete process.env.VERCEL
+      else process.env.VERCEL = saved.v
+    }
   }
 
   // --- Wording -------------------------------------------------------------------------------

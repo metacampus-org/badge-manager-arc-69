@@ -4,6 +4,15 @@ All notable changes to the metaCAMPUS demo repository are listed here.
 
 ## Unreleased
 
+### Student wallet proof: Pera challenge flow, production secret, client IP
+
+- `obtainWalletProofToken` reads `nonce`, `message` and `token` from the top level of the `/api/auth/challenge` answers, so the Pera sign-in flow works.
+- The signed challenge accepts an MX-prefixed signature and a plain ed25519 signature over the exact challenge message. The Pera path still needs a real-wallet test.
+- The wallet-proof message constants moved out of the student route file into `lib/student-request-messages.ts`.
+- In production with no `AUTH_SESSION_SECRET` (or `STORAGE_INTERNAL_KEY`), the student route answers `503` with a server-config message instead of using the dev secret.
+- Rate limiting with `TRUST_PROXY_HEADERS=true` uses the rightmost `X-Forwarded-For` hop.
+- `recordSealed` writes the seal and closes the request in one transaction.
+
 ### Student route: wallet proof, one open student-filed request, limits
 
 - `GET` and `POST /api/student/badge-requests` now need proof that the caller controls the wallet: a Bearer token from the mC Wallet sign-in or from the signed challenge (`/api/auth/challenge`). No proof or an invalid token is `401`; proof for a different wallet is `403`. The student page sends the mC Wallet sign-in token, or asks Pera to sign the challenge.

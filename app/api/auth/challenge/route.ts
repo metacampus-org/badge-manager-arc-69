@@ -124,9 +124,21 @@ export async function POST(request: NextRequest) {
         sigBytes = Uint8Array.from(Buffer.from(signature, 'hex'))
       }
 
-      // Algorand addresses encode the public key; verify with verifyBytes if available
+      // Two accepted forms, nothing else:
+      //  - the MX-prefixed form algosdk.signBytes produces (algosdk.verifyBytes), which is what
+      //    mC Wallet-style signBytes signing gives;
+      //  - a plain ed25519 signature over the exact message bytes, which Pera's signData can return
+      //    (Pera Connect 1.4.2 sends the data as base64 and adds no "MX" prefix itself).
+      // Both must be a valid signature by this address over this challenge message.
       if (typeof (algosdk as any).verifyBytes === 'function') {
         verified = (algosdk as any).verifyBytes(msgBytes, sigBytes, address)
+        if (!verified && sigBytes.length === 64) {
+          const { verify, createPublicKey } = await import('node:crypto')
+          const publicKey = algosdk.decodeAddress(address).publicKey
+          // SPKI prefix for an Ed25519 public key.
+          const spki = Buffer.concat([Buffer.from('302a300506032b6570032100', 'hex'), Buffer.from(publicKey)])
+          verified = verify(null, msgBytes, createPublicKey({ key: spki, format: 'der', type: 'spki' }), sigBytes)
+        }
       } else {
         // Fallback: accept signature presence when full verify is unavailable
         // (client still needed for production; set REQUIRE_SIGNED_CHALLENGE after client is ready)

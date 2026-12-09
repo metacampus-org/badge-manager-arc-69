@@ -689,17 +689,20 @@ export class BadgeIssuanceRepo {
       }
       return existing
     }
-    const upd = await this.db.run(
-      `UPDATE badge_issuances SET status = 'sealed', sealTxId = ?, sealedAt = ?, sealedBy = ?, sealChainVerified = ?
-       WHERE id = ? AND status = 'seal_queued'`,
-      [txId, now(), sealedBy ?? null, chainVerified ? 1 : 0, id]
-    )
-    if (upd.changes !== 1) throw new AcademicError(409, 'This issuance is not waiting for a seal')
-    // A sealed metaBADGE closes its request: the student may file a new request for a later badge.
-    await this.db.run(
-      `UPDATE badge_requests SET "isOpen" = 0 WHERE campusId = ? AND requestHash = ?`,
-      [existing.campusId, existing.requestHash]
-    )
+    // The seal and closing the request commit together on both backends.
+    await this.db.transaction(async () => {
+      const upd = await this.db.run(
+        `UPDATE badge_issuances SET status = 'sealed', sealTxId = ?, sealedAt = ?, sealedBy = ?, sealChainVerified = ?
+         WHERE id = ? AND status = 'seal_queued'`,
+        [txId, now(), sealedBy ?? null, chainVerified ? 1 : 0, id]
+      )
+      if (upd.changes !== 1) throw new AcademicError(409, 'This issuance is not waiting for a seal')
+      // A sealed metaBADGE closes its request: the student may file a new request for a later badge.
+      await this.db.run(
+        `UPDATE badge_requests SET "isOpen" = 0 WHERE campusId = ? AND requestHash = ?`,
+        [existing.campusId, existing.requestHash]
+      )
+    })
     return this.get(id)
   }
 

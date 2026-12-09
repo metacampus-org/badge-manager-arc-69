@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server'
-import { extractClaimedAddress } from '@/lib/server-auth'
+import { authSecretMissingInProduction, extractClaimedAddress, AUTH_SECRET_MISSING_MESSAGE } from '@/lib/server-auth'
+import { WALLET_PROOF_REQUIRED_MESSAGE, WALLET_PROOF_MISMATCH_MESSAGE } from '@/lib/student-request-messages'
 import { AcademicError } from '@/lib/academic-structure'
 import { getBadgeIssuanceStore, getBadgeRequestStore, getCatalogStore, getStudentStore } from '@/lib/storage'
 import { getConfiguredNetwork } from '@/lib/algorand-network'
@@ -25,9 +26,6 @@ export const dynamic = 'force-dynamic'
  * campuses where the wallet is linked, and whether it has opted in to mC Token (null if unknown).
  * POST /api/student/badge-requests — body { walletAddress, campusId? }; files one request (201).
  */
-export const WALLET_PROOF_REQUIRED_MESSAGE =
-  'Sign in with your wallet to see or file your badge requests. The app checks the wallet sign-in issued by mC Wallet or the signed challenge (/api/auth/challenge).'
-export const WALLET_PROOF_MISMATCH_MESSAGE = 'This wallet sign-in is for a different wallet.'
 
 /** Cheap per-wallet and per-IP limits for this route, on top of the general /api limiter in middleware. */
 const STUDENT_WALLET_LIMIT = 10
@@ -49,6 +47,9 @@ function studentRateLimited(request: NextRequest, wallet: string | null, method:
 }
 
 async function requireWalletProof(request: NextRequest, wallet: string | null): Promise<NextResponse | null> {
+  if (authSecretMissingInProduction()) {
+    return NextResponse.json({ success: false, error: AUTH_SECRET_MISSING_MESSAGE }, { status: 503 })
+  }
   const proven = await extractClaimedAddress(request)
   if (!proven) return NextResponse.json({ success: false, error: WALLET_PROOF_REQUIRED_MESSAGE }, { status: 401 })
   if (!wallet || proven !== wallet.trim()) {

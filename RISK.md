@@ -122,3 +122,9 @@ See `SECURITY.md` for vulnerability reporting.
 
 - On chain, the campus Treasury keeps the clawback role of mC Token (ASA 773957514), for future account recovery (pending next release). Because of that role, the Treasury could technically move mC Token units out of a student holding.
 - Only the app and campus policy prevent that. The app has no code path that moves a sealed metaBADGE out of a student holding: clawback-authority transfers are built only to send a later metaBADGE **to** the student, from the Treasury's own holding (see `docs/second-badge-transfer.md`). The app never signs or holds keys.
+
+## Rate limiting: client IP
+
+- On Vercel (`VERCEL=1`) the limiter uses `x-real-ip`, which the platform sets.
+- Elsewhere, proxy headers are used only when `TRUST_PROXY_HEADERS=true`. Then the limiter uses the rightmost `X-Forwarded-For` hop, the one the trusted proxy added; entries to the left can be set by the caller.
+- When `TRUST_PROXY_HEADERS` is not `true` (and not on Vercel), every request shares one bucket (`untrusted-shared`). One caller can then use up the limit for everyone. This is safe for local dev, but a public deployment that is not on Vercel should run behind a trusted proxy and set `TRUST_PROXY_HEADERS=true`.

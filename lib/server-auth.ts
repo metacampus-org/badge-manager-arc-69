@@ -24,12 +24,19 @@ export type AdminSessionAuthResult =
   | { ok: true; session: AdminSessionPayload; email: string; isSuperAdmin: boolean }
   | { ok: false; response: NextResponse }
 
+/** Server-config error when production has no AUTH_SESSION_SECRET (or STORAGE_INTERNAL_KEY). */
+export const AUTH_SECRET_MISSING_MESSAGE =
+  'Server configuration error: AUTH_SESSION_SECRET is not set, so wallet sign-in cannot be checked. Nothing was read or saved.'
+
+export function authSecretMissingInProduction(): boolean {
+  return process.env.NODE_ENV === 'production' && !(process.env.AUTH_SESSION_SECRET || process.env.STORAGE_INTERNAL_KEY)
+}
+
 function getSessionSecret(): string {
-  return (
-    process.env.AUTH_SESSION_SECRET ||
-    process.env.STORAGE_INTERNAL_KEY ||
-    'dev-only-insecure-secret-change-me'
-  )
+  const secret = process.env.AUTH_SESSION_SECRET || process.env.STORAGE_INTERNAL_KEY
+  if (secret) return secret
+  // Production fails closed (callers answer 503 before verifying). Dev and test keep the dev secret.
+  return 'dev-only-insecure-secret-change-me'
 }
 
 /**
@@ -84,6 +91,7 @@ export async function requireAdminSession(
 export function verifySessionToken(
   token: string
 ): { ok: true; address: string } | { ok: false } {
+  if (authSecretMissingInProduction()) return { ok: false }
   try {
     const [payload, sig] = token.split('.')
     if (!payload || !sig) return { ok: false }

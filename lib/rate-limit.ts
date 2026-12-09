@@ -71,8 +71,10 @@ export function clientKey(request: Request): string {
  * Client IP for rate limiting that a caller cannot spoof.
  * On Vercel (VERCEL=1) the platform sets x-real-ip itself, so use only that.
  * Elsewhere, proxy headers are trusted only when TRUST_PROXY_HEADERS=true
- * (you run behind a proxy that overwrites them); otherwise every request
- * shares one bucket, which is safe for local dev.
+ * (you run behind a proxy that overwrites them). When TRUST_PROXY_HEADERS is not true,
+ * every request shares one bucket ('untrusted-shared'), so one caller can use up the limit
+ * for everyone; this is safe for local dev but not for a public deployment behind a proxy
+ * that is not Vercel.
  */
 export function trustedClientIp(request: Request): string {
   const realIp = request.headers.get('x-real-ip')?.trim();
@@ -81,7 +83,9 @@ export function trustedClientIp(request: Request): string {
   }
   if (process.env.TRUST_PROXY_HEADERS === 'true') {
     const forwarded = request.headers.get('x-forwarded-for');
-    return realIp || (forwarded ? forwarded.split(',')[0].trim() : '') || 'proxy-unknown';
+    // The rightmost hop is the one the trusted proxy added; earlier entries can be set by the caller.
+    const hops = forwarded ? forwarded.split(',').map((h) => h.trim()).filter(Boolean) : [];
+    return realIp || hops[hops.length - 1] || 'proxy-unknown';
   }
   return 'untrusted-shared';
 }
