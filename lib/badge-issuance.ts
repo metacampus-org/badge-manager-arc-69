@@ -695,6 +695,11 @@ export class BadgeIssuanceRepo {
       [txId, now(), sealedBy ?? null, chainVerified ? 1 : 0, id]
     )
     if (upd.changes !== 1) throw new AcademicError(409, 'This issuance is not waiting for a seal')
+    // A sealed metaBADGE closes its request: the student may file a new request for a later badge.
+    await this.db.run(
+      `UPDATE badge_requests SET "isOpen" = 0 WHERE campusId = ? AND requestHash = ?`,
+      [existing.campusId, existing.requestHash]
+    )
     return this.get(id)
   }
 
@@ -717,7 +722,7 @@ export class BadgeIssuanceRepo {
         [now(), releasedBy ?? null, id]
       )
       if (upd.changes !== 1) throw new AcademicError(409, 'This issuance is not waiting for a seal')
-      await this.db.run(`UPDATE badge_requests SET issuanceId = NULL WHERE issuanceId = ?`, [id])
+      await this.db.run(`UPDATE badge_requests SET issuanceId = NULL, "isOpen" = 1 WHERE issuanceId = ?`, [id])
     })
     return this.get(id)
   }

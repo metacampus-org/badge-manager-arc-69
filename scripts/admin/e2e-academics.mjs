@@ -351,7 +351,7 @@ try {
 // Migration result on the copy
 const after = snapshot(dbCopy)
 ok(["campuses", "departments", "courses", "students", "treasury_seeds", "badge_requests", "badge_issuances"].every((t) => after.tables.includes(t)), "copy gained catalog, students, treasury_seeds, badge_requests and badge_issuances tables")
-ok(after.version === 5, "PRAGMA user_version is 5 after migration", `${after.version}`)
+ok(after.version === 6, "PRAGMA user_version is 6 after migration", `${after.version}`)
 ok(JSON.stringify(after.transcripts) === JSON.stringify(before.transcripts) && after.transcripts.length >= 1, `existing transcripts row(s) unchanged (${after.transcripts.length})`)
 ok(JSON.stringify(after.signups) === JSON.stringify(before.signups) && after.signups.length >= 1, `existing university_signups row(s) unchanged (${after.signups.length})`)
 {
@@ -376,7 +376,7 @@ try {
   await stopServer(server)
 }
 const again = snapshot(dbCopy)
-ok(again.version === 5 && JSON.stringify(again.transcripts) === JSON.stringify(before.transcripts) && JSON.stringify(again.signups) === JSON.stringify(before.signups), "old rows still intact after second start")
+ok(again.version === 6 && JSON.stringify(again.transcripts) === JSON.stringify(before.transcripts) && JSON.stringify(again.signups) === JSON.stringify(before.signups), "old rows still intact after second start")
 
 // ---------------------------------------------------------------------------
 // Run 3: catalog writes stay open when DEMO_READ_ONLY=true

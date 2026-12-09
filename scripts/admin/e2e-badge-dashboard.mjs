@@ -211,27 +211,45 @@ try {
   const realList = await api("GET", `/api/badge-requests?campusId=${CID}`)
   ok(realList.status === 200 && realList.data.requests.length === 1 && realList.data.requests[0].walletVerifiedAt && realList.data.requests[0].verifiedBy === "admin@example.edu" && realList.data.mcTokenAsaId === MC, "real API: the request is stored off-chain with walletVerifiedAt and verifiedBy")
 
-  // --- 1b. Student portal (real API, no sign-in): the student files an off-chain request ---
-  const linkedJ = await api("POST", "/api/students", { campusId: CID, studentId: "DEMO-0002", studentHash: "f".repeat(64), walletAddress: JORDAN })
+  // --- 1b. Student portal (real API): needs proof the caller controls the wallet ---
+  // Throwaway key, generated in memory only, so this test can sign the challenge.
+  const jordanAcct = algosdk.generateAccount()
+  const JORDAN_S = jordanAcct.addr.toString()
+  const linkedJ = await api("POST", "/api/students", { campusId: CID, studentId: "DEMO-0002", studentHash: "f".repeat(64), walletAddress: JORDAN_S })
   ok(linkedJ.status === 201, "seed: linked student DEMO-0002", String(linkedJ.status))
-  const pub = async (method, url, body) => {
-    const r = await fetch(`${BASE}${url}`, { method, headers: body ? { "content-type": "application/json" } : {}, body: body ? JSON.stringify(body) : undefined })
+  // Same Bearer token format the signed challenge (/api/auth/challenge) issues after the wallet
+  // signs, built here with the server's random AUTH_SESSION_SECRET. The challenge endpoint sits on
+  // the privileged 20/min limit, which the dashboard page uses up, so the test does not call it.
+  const walletToken = (acct) => {
+    const payload = Buffer.from(JSON.stringify({ sub: acct.addr.toString(), exp: Math.floor(Date.now() / 1000) + 600 })).toString("base64url")
+    return `${payload}.${createHmac("sha256", SECRET).update(payload).digest("base64url")}`
+  }
+  const jordanToken = walletToken(jordanAcct)
+  const pub = async (method, url, body, token = jordanToken) => {
+    const headers = body ? { "content-type": "application/json" } : {}
+    if (token) headers.authorization = `Bearer ${token}`
+    const r = await fetch(`${BASE}${url}`, { method, headers, body: body ? JSON.stringify(body) : undefined })
     const json = await r.json().catch(() => ({}))
     return { status: r.status, data: json.data, json }
   }
-  const filed = await pub("POST", "/api/student/badge-requests", { walletAddress: JORDAN })
+  const filed = await pub("POST", "/api/student/badge-requests", { walletAddress: JORDAN_S })
   ok(filed.status === 201 && filed.data.stage === "pending_verification" && filed.data.filedBy === "student", "student portal: POST /api/student/badge-requests files a request (pending campus verification)", String(filed.status))
   const adminAfter = await api("GET", `/api/badge-requests?campusId=${CID}`)
   const adminRow = adminAfter.data.requests.find((r) => r.requestHash === filed.data.requestHash)
-  ok(!!adminRow && adminRow.walletAddress === JORDAN && adminRow.walletVerifiedAt === null && adminRow.student?.studentId === "DEMO-0002", "student portal: the student-filed request is in the admin queue, unverified")
-  const mine = await pub("GET", `/api/student/badge-requests?walletAddress=${JORDAN}`)
+  ok(!!adminRow && adminRow.walletAddress === JORDAN_S && adminRow.walletVerifiedAt === null && adminRow.student?.studentId === "DEMO-0002", "student portal: the student-filed request is in the admin queue, unverified")
+  const mine = await pub("GET", `/api/student/badge-requests?walletAddress=${JORDAN_S}`)
   ok(mine.status === 200 && mine.data.linked && mine.data.requests.some((r) => r.requestHash === filed.data.requestHash && r.stage === "pending_verification") && mine.data.mcTokenAsaId === MC, "student portal: GET lists the student's request as pending campus verification")
-  const again = await pub("POST", "/api/student/badge-requests", { walletAddress: JORDAN })
+  const again = await pub("POST", "/api/student/badge-requests", { walletAddress: JORDAN_S })
   ok(again.status === 409 && /already have a badge request/.test(again.json.error), "student portal: a second request while one is open → 409")
-  const unlinked = await pub("POST", "/api/student/badge-requests", { walletAddress: STRANGER_UNLINKED })
-  ok(unlinked.status === 404, "student portal: a wallet not linked to a student → 404", String(unlinked.status))
+  const noProof = await pub("POST", "/api/student/badge-requests", { walletAddress: JORDAN_S }, null)
+  ok(noProof.status === 401, "student portal: POST without wallet proof → 401", String(noProof.status))
+  const noProofGet = await pub("GET", `/api/student/badge-requests?walletAddress=${JORDAN_S}`, undefined, null)
+  ok(noProofGet.status === 401, "student portal: GET without wallet proof → 401", String(noProofGet.status))
+  const otherToken = walletToken(algosdk.generateAccount())
+  const wrongProof = await pub("GET", `/api/student/badge-requests?walletAddress=${JORDAN_S}`, undefined, otherToken)
+  ok(wrongProof.status === 403, "student portal: GET with proof for a different wallet → 403", String(wrongProof.status))
   const verifiedJ = await api("POST", "/api/badge-requests/verify", { campusId: CID, requestHash: filed.data.requestHash })
-  const mineV = await pub("GET", `/api/student/badge-requests?walletAddress=${JORDAN}`)
+  const mineV = await pub("GET", `/api/student/badge-requests?walletAddress=${JORDAN_S}`)
   ok(verifiedJ.status === 200 && mineV.data.requests.find((r) => r.requestHash === filed.data.requestHash)?.stage === "awaiting_approval", "student portal: after the campus verifies, the student sees awaiting approval")
 
   // --- 2. Stubbed issuance API (stateful) ----------------------------------------------

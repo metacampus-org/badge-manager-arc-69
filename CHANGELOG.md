@@ -4,6 +4,14 @@ All notable changes to the metaCAMPUS demo repository are listed here.
 
 ## Unreleased
 
+### Student route: wallet proof, one open student-filed request, limits
+
+- `GET` and `POST /api/student/badge-requests` now need proof that the caller controls the wallet: a Bearer token from the mC Wallet sign-in or from the signed challenge (`/api/auth/challenge`). No proof or an invalid token is `401`; proof for a different wallet is `403`. The student page sends the mC Wallet sign-in token, or asks Pera to sign the challenge.
+- The student GET lists linked campuses by campus id and name only; it never returns the student row id or the campus Student ID.
+- SQLite schema v6 / Postgres v8: `badge_requests.studentFiled` and `badge_requests.isOpen`, plus a partial unique index on `(campusId, walletAddress)` for open student-filed rows, so parallel student POSTs for one wallet create exactly one request. A unique violation answers the same `409` as the open-request check. If an older database has open student-filed duplicates, the migration fails and names only the row ids.
+- The student POST also runs approve's genesis check (MainNet `409`, algod unreachable `503`), and the route has a per-wallet limit (10 a minute) and a per-IP limit (30 a minute).
+- Approve checks that mC Token decimals is an integer 0; an empty string or other non-number from algod is no longer read as 0.
+
 ### Student portal files off-chain badge requests
 
 - `/student` files badge requests through `POST /api/student/badge-requests` into the app database (`badge_requests`), the same rows the University Admin queue reads. The on-chain request creation through the legacy badge app is removed from that page; the read-only legacy badge display stays.

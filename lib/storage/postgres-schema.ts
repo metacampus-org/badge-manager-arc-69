@@ -30,12 +30,20 @@
  * metaBADGE is now one unit of the same mC Token ASA. Safe for existing rows: a new table, a
  * dropped index and a new plain index. A v6 database keeps its old blank_mc_tokens table and rows
  * untouched; nothing reads or writes it any more, and a new database does not create it.
+ *
+ * Version 8 adds badge_requests.studentFiled (1 when the student filed the request from the student
+ * portal; existing rows are campus-filed, 0) and badge_requests.isOpen (1 while the request is open:
+ * no issuance, waiting for its seal group, or released, which the campus can approve again; 0 once a
+ * metaBADGE is sealed) and a partial unique index on (campusId, walletAddress) WHERE studentFiled = 1
+ * AND isOpen = 1, so concurrent student POSTs cannot create two open requests for one wallet. Requests
+ * the campus files are not limited by it. Existing rows are backfilled when isOpen is added. If open
+ * student-filed duplicates already exist, the migration throws (row ids only) and changes nothing.
  */
 import type { PgSqlDb } from './sql-db'
 import { assertNoPendingEmailDuplicates } from '../university-records'
 
 /** schema_version.version on Postgres: 4 = catalog, students, issuances; 5 adds sign-ups and transcripts; 6 adds the pending-email unique index; 7 adds badge_requests and drops the per-ASA issuance unique. */
-export const POSTGRES_SCHEMA_VERSION = 7
+export const POSTGRES_SCHEMA_VERSION = 8
 
 /** One statement per entry (PGlite and the extended query protocol run one statement at a time). */
 export const POSTGRES_SCHEMA_STATEMENTS: readonly string[] = [
@@ -165,6 +173,10 @@ export const POSTGRES_SCHEMA_STATEMENTS: readonly string[] = [
   )`,
   `CREATE UNIQUE INDEX IF NOT EXISTS ux_badge_requests_campus_hash ON badge_requests (campusId, requestHash)`,
   `CREATE INDEX IF NOT EXISTS idx_badge_requests_campus ON badge_requests(campusId)`,
+  // v8: one open student-filed request per wallet on a campus (checked for duplicates first).
+  `ALTER TABLE badge_requests ADD COLUMN IF NOT EXISTS "studentFiled" INTEGER NOT NULL DEFAULT 0`,
+  `ALTER TABLE badge_requests ADD COLUMN IF NOT EXISTS "isOpen" INTEGER NOT NULL DEFAULT 1`,
+  `CREATE UNIQUE INDEX IF NOT EXISTS ux_badge_requests_student_open_wallet ON badge_requests (campusId, walletAddress) WHERE "studentFiled" = 1 AND "isOpen" = 1`,
   // University sign-ups and transcripts (same columns as SQLite; courses and verificationDocuments are JSON text).
   `CREATE TABLE IF NOT EXISTS transcripts (
     id SERIAL PRIMARY KEY,
@@ -204,6 +216,46 @@ export const POSTGRES_SCHEMA_STATEMENTS: readonly string[] = [
 /** Arbitrary constant key for pg_advisory_xact_lock so concurrent cold starts migrate one at a time. */
 const SCHEMA_LOCK_KEY = 691_604
 
+async function badgeRequestsHasIsOpen(db: PgSqlDb): Promise<boolean> {
+  const r = await db.rawQuery(
+    `SELECT 1 AS one FROM information_schema.columns WHERE table_name = 'badge_requests' AND column_name = 'isOpen'`
+  )
+  return r.rows.length > 0
+}
+
+/** v8: add isOpen if missing and backfill it once from the sealed issuances. */
+async function prepareBadgeRequestsOpen(db: PgSqlDb): Promise<void> {
+  if (await badgeRequestsHasIsOpen(db)) return
+  await db.rawQuery(`ALTER TABLE badge_requests ADD COLUMN "isOpen" INTEGER NOT NULL DEFAULT 1`)
+  await db.rawQuery(`
+    UPDATE badge_requests SET "isOpen" = 0
+    WHERE EXISTS (
+      SELECT 1 FROM badge_issuances i
+      WHERE i.campusId = badge_requests.campusId AND i.requestHash = badge_requests.requestHash AND i.status = 'sealed'
+    )`)
+}
+
+/** Before the open-request unique index: throw if open duplicates exist. Row ids only. */
+async function assertNoOpenBadgeRequestDuplicates(db: PgSqlDb): Promise<void> {
+  const rows = (
+    await db.rawQuery(`
+      SELECT id, campusId, walletAddress FROM badge_requests WHERE "studentFiled" = 1 AND "isOpen" = 1 ORDER BY id`)
+  ).rows as Array<{ id: number; campusid: number; walletaddress: string }>
+  const groups = new Map<string, number[]>()
+  for (const r of rows) {
+    const k = `${r.campusid}|${r.walletaddress}`
+    groups.set(k, [...(groups.get(k) ?? []), Number(r.id)])
+  }
+  const sets = [...groups.values()].filter((ids) => ids.length > 1)
+  if (sets.length) {
+    throw new Error(
+      `Cannot add a unique index on open student badge requests: ${sets.length} duplicate set${sets.length === 1 ? '' : 's'} (ids ${sets
+        .map((ids) => ids.join(', '))
+        .join('; ')}). Resolve the duplicates first. No rows were changed.`
+    )
+  }
+}
+
 /** Create the schema if missing and record schema_version = POSTGRES_SCHEMA_VERSION (never lowers it). Idempotent. */
 export async function ensurePostgresSchema(db: PgSqlDb): Promise<void> {
   await db.transaction(
@@ -211,6 +263,8 @@ export async function ensurePostgresSchema(db: PgSqlDb): Promise<void> {
       await db.rawQuery('SELECT pg_advisory_xact_lock(?)', [SCHEMA_LOCK_KEY])
       for (const sql of POSTGRES_SCHEMA_STATEMENTS) {
         if (sql.includes('ux_signups_pending_email')) await assertNoPendingEmailDuplicates(db)
+        if (sql.startsWith('ALTER TABLE badge_requests ADD COLUMN IF NOT EXISTS "isOpen"')) await prepareBadgeRequestsOpen(db)
+        if (sql.includes('ux_badge_requests_student_open_wallet')) await assertNoOpenBadgeRequestDuplicates(db)
         await db.rawQuery(sql)
       }
       await db.rawQuery(

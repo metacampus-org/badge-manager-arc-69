@@ -38,9 +38,10 @@ import { isForeignKeyViolation, isUniqueViolation, toSqlDb, type SqlDb } from '.
 /**
  * PRAGMA user_version. 4: catalog, students, treasury seeds and badge issuances. 5: off-chain
  * badge_requests table, and the per-ASA issuance unique index is dropped (every metaBADGE is a
- * unit of the same mC Token ASA). Existing rows are kept as they are.
+ * unit of the same mC Token ASA). Existing rows are kept as they are. 6: badge_requests.studentFiled and
+ * a partial unique index that allows one open student-filed request per wallet on a campus.
  */
-export const ACADEMIC_SCHEMA_VERSION = 5
+export const ACADEMIC_SCHEMA_VERSION = 6
 
 const ACADEMIC_SCHEMA_SQL = `
   CREATE TABLE IF NOT EXISTS campuses (
@@ -152,6 +153,61 @@ function migrateBadgeIssuancesShape(db: Database.Database): void {
     CREATE INDEX IF NOT EXISTS idx_badge_issuances_campus ON badge_issuances(campusId);
     CREATE INDEX IF NOT EXISTS idx_badge_issuances_wallet_asa ON badge_issuances(walletAddress, asaId);
   `)
+}
+
+
+/**
+ * v6: badge_requests.studentFiled marks a request the student filed from the student portal
+ * (existing rows are campus-filed: 0), and badge_requests.isOpen marks a request that is still
+ * open: no issuance yet, waiting for its seal group, or released (the campus can approve a
+ * released request again). Only a sealed metaBADGE closes it (recordSealed clears isOpen, release
+ * sets it again). Existing rows are backfilled once from badge_issuances when isOpen is added.
+ * The partial unique index ux_badge_requests_student_open_wallet on (campusId, walletAddress)
+ * WHERE studentFiled = 1 AND isOpen = 1 allows one open student-filed request per (campus, wallet):
+ * two concurrent student POSTs cannot both create one. Requests the
+ * campus files are not limited by it (a campus may hold several requests for one wallet).
+ * If open student-filed duplicates already exist, the migration throws, names only the row ids,
+ * and changes nothing else.
+ */
+
+function migrateBadgeRequestsOpen(db: Database.Database): void {
+  const hasTable = db
+    .prepare(`SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'badge_requests'`)
+    .get() as { name?: string } | undefined
+  if (!hasTable) return
+  const run = db.transaction(() => {
+    if (!tableHasColumn(db, 'badge_requests', 'studentFiled')) {
+      db.exec(`ALTER TABLE badge_requests ADD COLUMN studentFiled INTEGER NOT NULL DEFAULT 0`)
+    }
+    if (!tableHasColumn(db, 'badge_requests', 'isOpen')) {
+      db.exec(`ALTER TABLE badge_requests ADD COLUMN isOpen INTEGER NOT NULL DEFAULT 1`)
+      db.exec(`
+        UPDATE badge_requests SET isOpen = 0
+        WHERE EXISTS (
+          SELECT 1 FROM badge_issuances i
+          WHERE i.campusId = badge_requests.campusId AND i.requestHash = badge_requests.requestHash AND i.status = 'sealed'
+        )`)
+    }
+    const dups = db
+      .prepare(`
+        SELECT GROUP_CONCAT(id) AS ids FROM badge_requests
+        WHERE studentFiled = 1 AND isOpen = 1
+        GROUP BY campusId, walletAddress HAVING COUNT(*) > 1 ORDER BY MIN(id)`)
+      .all() as Array<{ ids: string }>
+    if (dups.length) {
+      const sets = dups.map((d) => d.ids.split(',').map(Number).sort((a, b) => a - b))
+      throw new Error(
+        `Cannot add a unique index on open student badge requests: ${sets.length} duplicate set${sets.length === 1 ? '' : 's'} (ids ${sets
+          .map((ids) => ids.join(', '))
+          .join('; ')}). Resolve the duplicates first. No rows were changed.`
+      )
+    }
+    db.exec(`
+      CREATE UNIQUE INDEX IF NOT EXISTS ux_badge_requests_student_open_wallet
+        ON badge_requests(campusId, walletAddress)
+        WHERE studentFiled = 1 AND isOpen = 1`)
+  })
+  run()
 }
 
 /** Idempotent migration: creates the academic, student and badge-issuance tables, adds archivedAt, and sets user_version to ACADEMIC_SCHEMA_VERSION. */
@@ -270,6 +326,7 @@ export function ensureAcademicSchema(db: Database.Database): void {
       CREATE INDEX IF NOT EXISTS idx_badge_requests_campus ON badge_requests(campusId);
     `)
     migrateBadgeIssuancesShape(db)
+    migrateBadgeRequestsOpen(db)
     if (current < ACADEMIC_SCHEMA_VERSION) {
       db.pragma(`user_version = ${ACADEMIC_SCHEMA_VERSION}`)
     }

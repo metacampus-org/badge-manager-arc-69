@@ -184,12 +184,12 @@ async function main() {
     scalls.push({ url, init })
     return new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } })
   }) as FetchLike
-  await loadStudentBadgeRequests('W1', fake(200, { success: true, data: view() }))
+  await loadStudentBadgeRequests('W1', 'tok-1', fake(200, { success: true, data: view() }))
   ok(scalls[0].url === '/api/student/badge-requests?walletAddress=W1' && (scalls[0].init?.method ?? 'GET') === 'GET', 'student portal loads GET /api/student/badge-requests?walletAddress=')
-  await fileStudentBadgeRequest('W1', undefined, fake(201, { success: true, data: srow('pending_verification') }))
+  await fileStudentBadgeRequest('W1', 'tok-1', undefined, fake(201, { success: true, data: srow('pending_verification') }))
   ok(scalls[1].url === '/api/student/badge-requests' && scalls[1].init?.method === 'POST' && JSON.stringify(JSON.parse(String(scalls[1].init?.body))) === JSON.stringify({ walletAddress: 'W1' }), 'student portal files with POST /api/student/badge-requests { walletAddress }')
   try {
-    await fileStudentBadgeRequest('W1', undefined, fake(503, { success: false, readOnly: true, error: 'This is a read-only demo of metaCAMPUS. Saving and editing are turned off.' }))
+    await fileStudentBadgeRequest('W1', 'tok-1', undefined, fake(503, { success: false, readOnly: true, error: 'This is a read-only demo of metaCAMPUS. Saving and editing are turned off.' }))
     ok(false, 'student portal: read-only demo refusal is shown')
   } catch (e) {
     ok(e instanceof Error && /read-only demo/.test(e.message), 'student portal: read-only demo refusal is shown')

@@ -1,6 +1,6 @@
 "use client"
 
-import { useState, useEffect } from 'react'
+import { useState, useEffect, useRef } from 'react'
 import Link from 'next/link'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
 import { Button } from '@/components/ui/button'
@@ -20,6 +20,7 @@ import {
   loadStudentBadgeRequests,
   fileStudentBadgeRequest,
   optInHint,
+  obtainWalletProofToken,
   type StudentRequestsView,
 } from "@/lib/student-request-client"
 
@@ -43,7 +44,7 @@ export default function StudentPortalPage() {
   const [foundHash, setFoundHash] = useState("")
   
   const { toast } = useToast()
-  const { isConnected, accountAddress, walletProvider } = useWallet()
+  const { isConnected, accountAddress, walletProvider, sessionToken, signChallengeMessage } = useWallet()
 
   const configuredNetwork = getConfiguredNetwork() || "testnet"
   const portalNetworkLabel =
@@ -234,9 +235,19 @@ export default function StudentPortalPage() {
     }
   }
 
+  // Proof that this browser controls the connected wallet: the mC Wallet sign-in token, or a
+  // challenge signed in Pera. Kept in memory only.
+  const proofRef = useRef<{ wallet: string; token: string } | null>(null)
+  const walletProof = async (wallet: string) => {
+    if (proofRef.current && proofRef.current.wallet === wallet) return proofRef.current.token
+    const token = await obtainWalletProofToken(wallet, sessionToken, signChallengeMessage)
+    proofRef.current = { wallet, token }
+    return token
+  }
+
   const loadMyRequests = async (wallet: string) => {
     try {
-      setMyRequests(await loadStudentBadgeRequests(wallet))
+      setMyRequests(await loadStudentBadgeRequests(wallet, await walletProof(wallet)))
       setMyRequestsError("")
     } catch (error) {
       setMyRequestsError(error instanceof Error ? error.message : "Could not load your badge requests.")
@@ -256,7 +267,7 @@ export default function StudentPortalPage() {
     setIsRequestingBadge(true)
     try {
       const campusId = requestCampusId ? Number(requestCampusId) : undefined
-      await fileStudentBadgeRequest(accountAddress, campusId)
+      await fileStudentBadgeRequest(accountAddress, await walletProof(accountAddress), campusId)
       setJustFiled(true)
       toast({
         title: "Request filed",

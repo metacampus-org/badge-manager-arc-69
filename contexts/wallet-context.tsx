@@ -43,6 +43,11 @@ interface WalletContextType {
   isUniversity: () => boolean
   isSuperAdmin: () => boolean
   signTransactions: (txns: any[]) => Promise<Uint8Array[]>
+  /**
+   * Pera only: sign a sign-in challenge string with Pera's arbitrary-data signing and return the
+   * base64 signature. mC Wallet sign-in gives a token instead, so it does not use this.
+   */
+  signChallengeMessage: ((message: string) => Promise<string>) | null
 }
 
 const WalletContext = createContext<WalletContextType | undefined>(undefined)
@@ -323,6 +328,18 @@ export function WalletProvider({ children }: WalletProviderProps) {
     return process.env.NEXT_PUBLIC_SUPER_ADMIN_WALLET === accountAddress
   }
 
+  // Sign a challenge string in the browser (Pera only, arbitrary-data signing).
+  const signChallengeMessage =
+    walletProvider === 'pera' && peraWallet && accountAddress
+      ? async (message: string): Promise<string> => {
+          const signed = await peraWallet.signData(
+            [{ data: new TextEncoder().encode(message), message: 'Sign in to see and file your badge requests' }],
+            accountAddress
+          )
+          return btoa(Array.from(signed[0], (b) => String.fromCharCode(b)).join(''))
+        }
+      : null
+
   // Sign transactions in the browser (Pera only)
   const signTransactions = async (txns: any[]): Promise<Uint8Array[]> => {
     if (walletProvider !== 'pera' || !peraWallet) throw new Error(PERA_ONLY_MESSAGE)
@@ -354,6 +371,7 @@ export function WalletProvider({ children }: WalletProviderProps) {
         isUniversity,
         isSuperAdmin,
         signTransactions,
+        signChallengeMessage,
       }}
     >
       {children}

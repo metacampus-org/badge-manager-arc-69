@@ -74,6 +74,7 @@ export interface StudentStore {
   getStudent(id: number): Promise<StudentRecord>
   findStudentByCampusStudentId(campusId: number, studentId: string): Promise<StudentRecord | null>
   findActiveStudentByWallet(walletAddress: string, campusId?: number): Promise<StudentRecord | null>
+  listActiveStudentsByWallet(walletAddress: string): Promise<StudentRecord[]>
   createStudent(input: unknown): Promise<StudentRecord>
   importStudents(campusId: number, rows: unknown[]): Promise<StudentImportResult>
   linkStudent(id: number, input: unknown): Promise<StudentRecord>

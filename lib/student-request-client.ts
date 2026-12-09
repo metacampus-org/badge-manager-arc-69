@@ -23,8 +23,6 @@ export interface StudentRequestRow {
 export interface StudentCampusOption {
   campusId: number
   campusName: string
-  studentRowId: number
-  studentId: string
 }
 
 export interface StudentRequestsView {
@@ -70,22 +68,54 @@ async function call<T>(url: string, init: RequestInit, fetchImpl: FetchLike): Pr
   return json.data as T
 }
 
-export function loadStudentBadgeRequests(walletAddress: string, fetchImpl: FetchLike = fetch): Promise<StudentRequestsView> {
+const bearer = (token: string) => ({ Authorization: `Bearer ${token}` })
+
+export function loadStudentBadgeRequests(walletAddress: string, token: string, fetchImpl: FetchLike = fetch): Promise<StudentRequestsView> {
   return call<StudentRequestsView>(
     `/api/student/badge-requests?walletAddress=${encodeURIComponent(walletAddress)}`,
-    { method: "GET" },
+    { method: "GET", headers: bearer(token) },
     fetchImpl
   )
 }
 
 export function fileStudentBadgeRequest(
   walletAddress: string,
+  token: string,
   campusId?: number,
   fetchImpl: FetchLike = fetch
 ): Promise<StudentRequestRow> {
   return call<StudentRequestRow>(
     "/api/student/badge-requests",
-    { method: "POST", body: JSON.stringify(campusId ? { walletAddress, campusId } : { walletAddress }) },
+    { method: "POST", headers: bearer(token), body: JSON.stringify(campusId ? { walletAddress, campusId } : { walletAddress }) },
     fetchImpl
   )
+}
+
+/**
+ * Proof of wallet control for /api/student/badge-requests: a Bearer token issued after the wallet
+ * signed. mC Wallet sign-in already gives the browser one. A Pera-connected wallet signs the
+ * existing challenge (GET/POST /api/auth/challenge) with Pera's arbitrary-data signing; the app
+ * never signs and holds no keys.
+ */
+export type SignChallenge = (message: string) => Promise<string>
+
+export const WALLET_PROOF_NEEDED_MESSAGE =
+  "Sign in with mC Wallet to see or file your badge requests."
+
+export async function obtainWalletProofToken(
+  walletAddress: string,
+  existingToken: string | null,
+  signChallenge: SignChallenge | null,
+  fetchImpl: FetchLike = fetch
+): Promise<string> {
+  if (existingToken) return existingToken
+  if (!signChallenge) throw new Error(WALLET_PROOF_NEEDED_MESSAGE)
+  const start = await call<{ nonce: string; message: string }>("/api/auth/challenge", { method: "GET" }, fetchImpl)
+  const signature = await signChallenge(start.message)
+  const done = await call<{ token: string }>(
+    "/api/auth/challenge",
+    { method: "POST", body: JSON.stringify({ address: walletAddress, nonce: start.nonce, signature }) },
+    fetchImpl
+  )
+  return done.token
 }

@@ -14,10 +14,10 @@
 import { AcademicError } from './academic-structure'
 import type { CatalogStore } from './storage/types'
 import type { StudentStore, StudentRecord } from './storage/student-types'
-import type { BadgeRequestRepo, BadgeRequestRecord } from './badge-requests'
+import { isOpenWalletIndexViolation, type BadgeRequestRepo, type BadgeRequestRecord } from './badge-requests'
 import type { BadgeIssuanceRepo, IssuanceStatus } from './badge-issuance'
 import { MC_TOKEN_ASA_ID } from './badge-issuance'
-import { assertNotMainnet } from './issuance-network'
+import { assertNotMainnet, confirmNotMainnetParams, NETWORK_UNCONFIRMED_MESSAGE, type GenesisParams } from './issuance-network'
 import { randomBytes } from 'node:crypto'
 import algosdk from 'algosdk'
 
@@ -48,19 +48,19 @@ export interface StudentRequestView {
 export interface StudentCampusOption {
   campusId: number
   campusName: string
-  studentRowId: number
-  studentId: string
 }
 
 export interface StudentBadgeRequestDeps {
   catalog: Pick<CatalogStore, 'getCampus'>
-  students: Pick<StudentStore, 'listStudents'>
+  students: Required<Pick<StudentStore, 'listActiveStudentsByWallet'>>
   requests: BadgeRequestRepo
   issuances: BadgeIssuanceRepo
   network: string
   /** Read-only: true/false when algod answered, null when it could not be read. */
   readOptIn: (wallet: string, assetId: number) => Promise<boolean | null>
   mcTokenAsaId?: number
+  /** algod params, for the genesis-id/genesis-hash MainNet check (same as approve). */
+  fetchParams?: () => Promise<GenesisParams>
 }
 
 function validateWallet(raw: unknown): string {
@@ -71,8 +71,8 @@ function validateWallet(raw: unknown): string {
 }
 
 async function linkedStudents(deps: StudentBadgeRequestDeps, wallet: string): Promise<StudentRecord[]> {
-  const all = await deps.students.listStudents(undefined)
-  return all.filter((s) => !s.archivedAt && s.walletAddress === wallet && !!s.studentHash)
+  const rows = await deps.students.listActiveStudentsByWallet(wallet)
+  return rows.filter((s) => !s.archivedAt && s.walletAddress === wallet && !!s.studentHash)
 }
 
 async function campusNames(deps: StudentBadgeRequestDeps, ids: number[]): Promise<Map<number, string>> {
@@ -128,8 +128,6 @@ export async function getStudentBadgeRequests(deps: StudentBadgeRequestDeps, wal
   const campuses: StudentCampusOption[] = linked.map((s) => ({
     campusId: s.campusId,
     campusName: names.get(s.campusId) ?? `Campus ${s.campusId}`,
-    studentRowId: s.id,
-    studentId: s.studentId,
   }))
   let optedIn: boolean | null = null
   try {
@@ -161,6 +159,9 @@ export async function fileStudentBadgeRequest(deps: StudentBadgeRequestDeps, bod
   const unknown = Object.keys(o).filter((k) => k !== 'walletAddress' && k !== 'campusId')
   if (unknown.length) throw new AcademicError(400, `Unknown field(s): ${unknown.join(', ')}`)
   assertNotMainnet(deps.network)
+  // Student filing is a write: confirm with algod that the network is not MainNet, like approve.
+  if (!deps.fetchParams) throw new AcademicError(503, NETWORK_UNCONFIRMED_MESSAGE)
+  await confirmNotMainnetParams(deps.fetchParams)
   const wallet = validateWallet(o.walletAddress)
   let campusId: number | null = null
   if (o.campusId !== undefined && o.campusId !== null) {
@@ -193,6 +194,12 @@ export async function fileStudentBadgeRequest(deps: StudentBadgeRequestDeps, bod
     hashVerified: false,
     requestedBy: null,
     walletVerified: false,
+    studentFiled: true,
+  }).catch((e: unknown) => {
+    if (e instanceof AcademicError && e.status === 409 && isOpenWalletIndexViolation(e)) {
+      throw new AcademicError(409, STUDENT_REQUEST_OPEN_MESSAGE)
+    }
+    throw e
   })
   return {
     id: created.id,

@@ -65,14 +65,16 @@ export class BadgeRequestRepo {
     hashVerified: boolean
     requestedBy?: string | null
     walletVerified: boolean
+    /** True when the student filed it from the student portal (one open student-filed request per wallet and campus). */
+    studentFiled?: boolean
   }): Promise<BadgeRequestRecord> {
     const at = new Date().toISOString()
     let id: number
     try {
       id = await this.db.insert(
         `INSERT INTO badge_requests
-          (campusId, requestHash, studentRowId, walletAddress, hashVerified, requestedAt, requestedBy, walletVerifiedAt, verifiedBy)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          (campusId, requestHash, studentRowId, walletAddress, hashVerified, requestedAt, requestedBy, walletVerifiedAt, verifiedBy, "studentFiled")
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         [
           input.campusId,
           input.requestHash,
@@ -83,9 +85,13 @@ export class BadgeRequestRepo {
           input.requestedBy ?? null,
           input.walletVerified ? at : null,
           input.walletVerified ? input.requestedBy ?? null : null,
+          input.studentFiled ? 1 : 0,
         ]
       )
     } catch (e) {
+      if (isUniqueViolation(e) && isOpenWalletIndexViolation(e)) {
+        throw new AcademicError(409, 'You already have a badge request waiting with your campus. It is shown under My Badge Requests.')
+      }
       if (isUniqueViolation(e)) throw new AcademicError(409, 'A badge request with that hash already exists on this campus')
       throw e
     }
@@ -100,4 +106,14 @@ export class BadgeRequestRepo {
     )
     return this.get(id)
   }
+}
+
+/** True when the unique violation is the partial index that allows one open student-filed request per (campus, wallet). */
+export function isOpenWalletIndexViolation(e: unknown): boolean {
+  const err = e as { message?: string; constraint?: string } | null
+  const text = `${err?.message ?? ''} ${err?.constraint ?? ''}`
+  if (text.includes('ux_badge_requests_student_open_wallet')) return true
+  // SQLite names the columns, not the index: "UNIQUE constraint failed: badge_requests.campusId, badge_requests.walletAddress".
+  // The only other unique index on badge_requests is (campusId, requestHash).
+  return /badge_requests\.campusId,\s*badge_requests\.walletAddress/.test(text)
 }

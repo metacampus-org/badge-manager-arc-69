@@ -210,6 +210,12 @@ export class StudentRecordsRepo implements StudentStore {
     return row || null
   }
 
+  /** Every active student row linked to this wallet (one per campus), looked up by wallet directly. */
+  async listActiveStudentsByWallet(walletAddress: string): Promise<StudentRecord[]> {
+    if (!walletAddress) return []
+    return this.db.all<StudentRecord>(`${STUDENT_SELECT} WHERE s.archivedAt IS NULL AND s.walletAddress = ?`, [walletAddress])
+  }
+
   private async requireCampus(id: number): Promise<{ id: number; code: string; name: string; archivedAt: string | null }> {
     const row = await this.db.get<{ id: number; code: string; name: string; archivedAt: string | null }>(
       'SELECT id, code, name, archivedAt FROM campuses WHERE id = ?',

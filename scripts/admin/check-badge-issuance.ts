@@ -10,9 +10,13 @@
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { randomBytes } from 'node:crypto'
 import algosdk from 'algosdk'
+import { NextRequest } from 'next/server'
 import { AcademicError, AcademicStructureRepo, ACADEMIC_SCHEMA_VERSION, ensureAcademicSchema } from '../../lib/academic-structure'
 import { backendLabel, openTestDb, EXPECTED_SCHEMA_VERSION } from './test-db'
+import { ensurePostgresSchema } from '../../lib/storage/postgres-schema'
+import type { PgSqlDb, SqlParam } from '../../lib/storage/sql-db'
 import { StudentRecordsRepo } from '../../lib/student-records'
 import {
   BadgeIssuanceRepo,
@@ -101,8 +105,8 @@ async function main() {
   const t = await openTestDb(work)
   const db = t.db
   ok(
-    (await t.schemaVersion()) === EXPECTED_SCHEMA_VERSION && ACADEMIC_SCHEMA_VERSION === 5,
-    `schema is v${EXPECTED_SCHEMA_VERSION} on this backend (SQLite v5, Postgres v7)`
+    (await t.schemaVersion()) === EXPECTED_SCHEMA_VERSION && ACADEMIC_SCHEMA_VERSION === 6,
+    `schema is v${EXPECTED_SCHEMA_VERSION} on this backend (SQLite v6, Postgres v8)`
   )
   const tables = await t.tables()
   ok(tables.includes('badge_issuances') && tables.includes('badge_requests'), 'badge_requests and badge_issuances tables exist')
@@ -346,6 +350,10 @@ async function main() {
   ok((await issuances.get(rec.id)).status === 'seal_queued', 'mismatched or unindexed seals store nothing')
   const sealed = await recordSealedIssuance(sealedDeps(matchingGroup(rec)), rec.id, txId, by)
   ok(sealed.status === 'sealed' && sealed.sealTxId === txId && sealed.sealChainVerified === true, 'a matching confirmed group marks the metaBADGE sealed and chain-verified')
+  ok(
+    Number((await db.all<{ io: number }>(`SELECT "isOpen" AS io FROM badge_requests WHERE campusId = ? AND requestHash = ?`, [sealed.campusId, sealed.requestHash]))[0].io) === 0,
+    'open flag: a sealed metaBADGE closes its request'
+  )
   ok((await recordSealedIssuance(sealedDeps(matchingGroup(rec)), rec.id, txId, null)).status === 'sealed', 'recording the same transaction id again is idempotent')
   await rejects(() => recordSealedIssuance(sealedDeps(matchingGroup(rec, 'B'.repeat(52))), rec.id, 'B'.repeat(52), null), 409, 'changing a recorded transaction id → 409')
   await rejects(() => issuances.release(rec.id, null), 409, 'releasing a sealed issuance → 409 "A sealed metaBADGE cannot be released"', 'A sealed metaBADGE cannot be released')
@@ -441,7 +449,7 @@ async function main() {
   ok((await issuances.release(legacyId, by)).status === 'released', 'an earlier-format issuance can be released')
 
   // --- Real holdings reader (fetch mocked; reachable 404 is definitive, unreachable is not) ------
-  type Mode = 'ok' | 'frozen' | 'studentMissing' | 'asset404' | '503' | 'network'
+  type Mode = 'ok' | 'frozen' | 'studentMissing' | 'asset404' | '503' | 'network' | 'emptyDecimals' | 'stringDecimals'
   const fakeFetch = (mode: Mode): typeof fetch =>
     (async (input: string | URL | Request) => {
       const url = String(input)
@@ -456,6 +464,8 @@ async function main() {
       }
       if (/\/v2\/assets\/\d+$/.test(url)) {
         if (mode === 'asset404') return json({ message: 'asset does not exist' }, 404)
+        if (mode === 'emptyDecimals') return json({ index: MC_TOKEN_ASA_ID, params: { creator: issuer, manager: issuer, freeze: issuer, clawback: issuer, total: 10_000_000, decimals: '' } })
+        if (mode === 'stringDecimals') return json({ index: MC_TOKEN_ASA_ID, params: { creator: issuer, manager: issuer, freeze: issuer, clawback: issuer, total: 10_000_000, decimals: '0' } })
         return json({ index: MC_TOKEN_ASA_ID, params: { creator: issuer, manager: issuer, freeze: issuer, clawback: issuer, total: 10_000_000, decimals: 0 } })
       }
       return json({}, 500)
@@ -463,6 +473,8 @@ async function main() {
   const h = await chainHoldingsReader(MC_TOKEN_ASA_ID, issuer, wallet, fakeFetch('ok'))
   ok(h.decimals === 0, 'reader: asset decimals read from the asset params')
   ok(h.freeze === issuer && h.clawback === issuer && h.student.optedIn && !h.student.frozen && h.treasury.optedIn && BigInt(h.treasury.amount) === BigInt(500), 'reader: roles, student opted in and not frozen, Treasury balance')
+  ok((await chainHoldingsReader(MC_TOKEN_ASA_ID, issuer, wallet, fakeFetch('emptyDecimals'))).decimals === null, 'reader: decimals "" is not read as 0 (reported as not known, so approve refuses)')
+  ok((await chainHoldingsReader(MC_TOKEN_ASA_ID, issuer, wallet, fakeFetch('stringDecimals'))).decimals === null, 'reader: decimals given as a string is not accepted')
   ok((await chainHoldingsReader(MC_TOKEN_ASA_ID, issuer, wallet, fakeFetch('frozen'))).student.frozen === true, 'reader: is-frozen → frozen holding')
   ok((await chainHoldingsReader(MC_TOKEN_ASA_ID, issuer, wallet, fakeFetch('studentMissing'))).student.optedIn === false, 'reader: reachable 404 for the student holding → not opted in')
   await rejects(() => chainHoldingsReader(MC_TOKEN_ASA_ID, issuer, wallet, fakeFetch('asset404')), 409, 'reader: reachable 404 for the asset → 409', ASA_NOT_FOUND_MESSAGE)
@@ -511,18 +523,18 @@ async function main() {
     ensureAcademicSchema(old)
     const idx = (old.prepare(`SELECT name FROM sqlite_master WHERE type = 'index'`).all() as Array<{ name: string }>).map((r) => r.name)
     const oldTables = (old.prepare(`SELECT name FROM sqlite_master WHERE type = 'table'`).all() as Array<{ name: string }>).map((r) => r.name)
-    ok(Number(old.pragma('user_version', { simple: true })) === 5, 'SQLite migration: user_version 4 → 5')
+    ok(Number(old.pragma('user_version', { simple: true })) === 6, 'SQLite migration: user_version 4 → 6')
     ok(!idx.includes('ux_badge_issuances_asa') && idx.includes('ux_badge_issuances_campus_request') && oldTables.includes('badge_requests'), 'SQLite migration: per-ASA unique dropped, badge_requests added, request unique kept')
     ok((old.prepare(`SELECT COUNT(*) AS n FROM badge_issuances`).get() as { n: number }).n === 1 && (old.prepare(`SELECT COUNT(*) AS n FROM blank_mc_tokens`).get() as { n: number }).n === 1, 'SQLite migration: existing issuance and old pool rows are kept untouched')
     ensureAcademicSchema(old)
-    ok(Number(old.pragma('user_version', { simple: true })) === 5, 'SQLite migration is idempotent')
+    ok(Number(old.pragma('user_version', { simple: true })) === 6, 'SQLite migration is idempotent')
     old.close()
   }
 
   // --- Student portal: off-chain requests filed by the student -----------------------------
   {
     const sdeps = (over: Partial<StudentBadgeRequestDeps> = {}): StudentBadgeRequestDeps => ({
-      catalog, students, requests, issuances, network: 'testnet', readOptIn: async () => false, ...over,
+      catalog, students, requests, issuances, network: 'testnet', readOptIn: async () => false, fetchParams: async () => ({ genesisID: 'testnet-v1.0' }), ...over,
     })
     const walletS = algosdk.generateAccount().addr.toString()
     const sS = await students.createStudent({ campusId: south.id, studentId: 'DEMO-0005' })
@@ -559,6 +571,217 @@ async function main() {
     await rejects(() => fileStudentBadgeRequest(sdeps(), { walletAddress: walletS }), 409, 'student portal: linked on two campuses, no campusId → 409 pick a campus', STUDENT_PICK_CAMPUS_MESSAGE)
     const filedNorth = await fileStudentBadgeRequest(sdeps(), { walletAddress: walletS, campusId: north.id })
     ok(filedNorth.campusId === north.id && filedNorth.stage === 'pending_verification', 'student portal: with campusId the request is filed on that campus')
+  }
+
+  // --- Student portal: wallet proof on the route (GET and POST) and per-wallet / per-IP limits -----
+  {
+    const { GET: studentGET, POST: studentPOST, WALLET_PROOF_REQUIRED_MESSAGE, WALLET_PROOF_MISMATCH_MESSAGE } =
+      await import('../../app/api/student/badge-requests/route')
+    const { GET: challengeGET, POST: challengePOST } = await import('../../app/api/auth/challenge/route')
+    const call = async (handler: (r: NextRequest) => Promise<Response>, method: 'GET' | 'POST', path: string, token?: string, body?: unknown) => {
+      const headers: Record<string, string> = { 'content-type': 'application/json' }
+      if (token) headers.authorization = `Bearer ${token}`
+      const req = new NextRequest(`http://localhost${path}`, { method, headers, body: body === undefined ? undefined : JSON.stringify(body) })
+      const res = await handler(req)
+      return { status: res.status, body: (await res.json().catch(() => null)) as any }
+    }
+    const acctS = algosdk.generateAccount()
+    const other = algosdk.generateAccount()
+    // Throwaway keys, generated in memory only and never written anywhere.
+    const challengeToken = async (acct: algosdk.Account) => {
+      const start = await call(challengeGET as any, 'GET', '/api/auth/challenge')
+      const signature = Buffer.from(algosdk.signBytes(new TextEncoder().encode(start.body.message), acct.sk)).toString('base64')
+      const done = await call(challengePOST, 'POST', '/api/auth/challenge', undefined, { address: acct.addr.toString(), nonce: start.body.nonce, signature })
+      return { token: done.body?.token as string | undefined, status: done.status, nonce: start.body.nonce as string, signature }
+    }
+    const walletA = acctS.addr.toString()
+    const getPath = `/api/student/badge-requests?walletAddress=${encodeURIComponent(walletA)}`
+    let r = await call(studentGET, 'GET', getPath)
+    ok(r.status === 401 && r.body?.error === WALLET_PROOF_REQUIRED_MESSAGE, 'student route GET: no wallet proof → 401', String(r.status))
+    r = await call(studentPOST, 'POST', '/api/student/badge-requests', undefined, { walletAddress: walletA })
+    ok(r.status === 401 && r.body?.error === WALLET_PROOF_REQUIRED_MESSAGE, 'student route POST: no wallet proof → 401', String(r.status))
+    r = await call(studentGET, 'GET', getPath, 'not-a-token')
+    ok(r.status === 401, 'student route GET: an invalid Bearer token → 401', String(r.status))
+    const otherTok = await challengeToken(other)
+    ok(!!otherTok.token, 'signed challenge: a wallet signature over the challenge gives a session token')
+    r = await call(studentGET, 'GET', getPath, otherTok.token)
+    ok(r.status === 403 && r.body?.error === WALLET_PROOF_MISMATCH_MESSAGE && !JSON.stringify(r.body).includes('linked'), 'student route GET: proof for a different wallet → 403, says nothing about links', String(r.status))
+    r = await call(studentPOST, 'POST', '/api/student/badge-requests', otherTok.token, { walletAddress: walletA })
+    ok(r.status === 403, 'student route POST: proof for a different wallet → 403', String(r.status))
+    const reused = await call(challengePOST, 'POST', '/api/auth/challenge', undefined, { address: other.addr.toString(), nonce: otherTok.nonce, signature: otherTok.signature })
+    ok(reused.status === 401 && !reused.body?.token, 'signed challenge: a reused nonce is refused (one-time use)', String(reused.status))
+    const startExp = await call(challengeGET as any, 'GET', '/api/auth/challenge')
+    const realNow = Date.now
+    let expired
+    try {
+      Date.now = () => realNow() + 6 * 60 * 1000
+      const signature = Buffer.from(algosdk.signBytes(new TextEncoder().encode(startExp.body.message), other.sk)).toString('base64')
+      expired = await call(challengePOST, 'POST', '/api/auth/challenge', undefined, { address: other.addr.toString(), nonce: startExp.body.nonce, signature })
+    } finally {
+      Date.now = realNow
+    }
+    ok(expired.status === 401 && !expired.body?.token, 'signed challenge: an expired nonce is refused', String(expired.status))
+    const startBad = await call(challengeGET as any, 'GET', '/api/auth/challenge')
+    const forged = Buffer.from(algosdk.signBytes(new TextEncoder().encode(startBad.body.message), acctS.sk)).toString('base64')
+    const badSig = await call(challengePOST, 'POST', '/api/auth/challenge', undefined, { address: other.addr.toString(), nonce: startBad.body.nonce, signature: forged })
+    ok(badSig.status === 401 && !badSig.body?.token, 'signed challenge: a signature from another key is refused', String(badSig.status))
+
+    const mine = await challengeToken(acctS)
+    r = await call(studentGET, 'GET', getPath, mine.token)
+    ok(r.status === 200 && r.body?.data?.walletAddress === walletA, 'student route GET: valid wallet proof for this wallet → 200 with its own data', String(r.status))
+    const campuses = (r.body?.data?.campuses ?? []) as Array<Record<string, unknown>>
+    ok(campuses.every((c) => !('studentRowId' in c) && !('studentId' in c)) && !/studentRowId|"studentId"/.test(JSON.stringify(r.body)), 'student route GET: campuses list only campusId and campusName, never studentRowId or the campus studentId')
+    r = await call(studentPOST, 'POST', '/api/student/badge-requests', mine.token, { walletAddress: walletA })
+    ok(r.status === 404 || r.status === 201 || r.status === 409, 'student route POST: valid wallet proof passes the gate (then the usual link/open checks)', String(r.status))
+    r = await call(studentPOST, 'POST', '/api/student/badge-requests', mine.token, {})
+    ok(r.status === 403, 'student route POST: proof given but no walletAddress in the body → 403', String(r.status))
+
+    // Per-wallet limit (10 a minute): a fresh wallet with its own proof.
+    const rl = algosdk.generateAccount()
+    const rlTok = await challengeToken(rl)
+    const rlPath = `/api/student/badge-requests?walletAddress=${encodeURIComponent(rl.addr.toString())}`
+    const statuses: number[] = []
+    for (let i = 0; i < 11; i++) statuses.push((await call(studentGET, 'GET', rlPath, rlTok.token)).status)
+    ok(statuses.slice(0, 10).every((x) => x === 200) && statuses[10] === 429, 'student route: per-wallet limit, the 11th GET in a minute for one wallet → 429', statuses.join(','))
+    const ipStatuses: number[] = []
+    for (let i = 0; i < 31; i++) ipStatuses.push((await call(studentGET, 'GET', getPath)).status)
+    ok(ipStatuses.every((x) => x === 401), 'student route: without proof the answer stays 401 before any limit or lookup', [...new Set(ipStatuses)].join(','))
+  }
+
+  // --- One open student-filed request per (campus, wallet): DB-level guard -------------------
+  {
+    const sdeps = (over: Partial<StudentBadgeRequestDeps> = {}): StudentBadgeRequestDeps => ({
+      catalog, students, requests, issuances, network: 'testnet', readOptIn: async () => false, fetchParams: async () => ({ genesisID: 'testnet-v1.0' }), ...over,
+    })
+    const q = (sql: string, params: SqlParam[] = []) => db.all<Record<string, unknown>>(sql, params)
+    const flags = async (id: number) => (await q(`SELECT "studentFiled" AS sf, "isOpen" AS io FROM badge_requests WHERE id = ?`, [id]))[0]
+    const newLinked = async (campusId: number, sid: string) => {
+      const w = algosdk.generateAccount().addr.toString()
+      const h = randomBytes(32).toString('hex')
+      const st = await students.createStudent({ campusId, studentId: sid })
+      await students.linkStudent(st.id, { studentHash: '0x' + h, walletAddress: w })
+      return w
+    }
+
+    const wC = await newLinked(south.id, 'DEMO-0007')
+    const N = 8
+    const results = await Promise.allSettled(Array.from({ length: N }, () => fileStudentBadgeRequest(sdeps(), { walletAddress: wC })))
+    const created = results.filter((r) => r.status === 'fulfilled').length
+    const refused = results.filter((r) => r.status === 'rejected' && (r.reason as AcademicError)?.status === 409 && (r.reason as Error).message === STUDENT_REQUEST_OPEN_MESSAGE).length
+    const rows = (await q(`SELECT id FROM badge_requests WHERE walletAddress = ? AND "studentFiled" = 1`, [wC])).length
+    const reasons = results.filter((r) => r.status === 'rejected' && ((r.reason as AcademicError)?.status !== 409 || (r.reason as Error).message !== STUDENT_REQUEST_OPEN_MESSAGE)).map((r) => String((r as PromiseRejectedResult).reason?.message ?? (r as PromiseRejectedResult).reason))
+    if (reasons.length) console.log('parallel reasons:', [...new Set(reasons)])
+    ok(created === 1 && refused === N - 1 && rows === 1, `${backendLabel()}: ${N} parallel student POSTs for one wallet → exactly 1 created, the rest 409 (one open request)`, `created ${created}, 409 ${refused}, rows ${rows}`)
+
+    // The campus may still hold several open requests for one wallet (not limited by the student index).
+    const campusFiled = await requests.create({ campusId: south.id, requestHash: '7'.repeat(48), studentRowId: (await students.listActiveStudentsByWallet(wC))[0].id, walletAddress: wC, hashVerified: false, walletVerified: false })
+    ok(!!campusFiled.id, 'campus-filed requests for the same wallet are not limited by the student open-request index')
+    await rejects(() => fileStudentBadgeRequest(sdeps(), { walletAddress: wC }), 409, 'student portal: a campus-filed open request also counts as open for the student → 409', STUDENT_REQUEST_OPEN_MESSAGE)
+
+    // L3: approve's genesis check on the student route.
+    const wG = await newLinked(south.id, 'DEMO-0008')
+    const before = (await q(`SELECT id FROM badge_requests WHERE walletAddress = ?`, [wG])).length
+    await rejects(() => fileStudentBadgeRequest(sdeps({ fetchParams: async () => ({ genesisID: 'mainnet-v1.0' }) }), { walletAddress: wG }), 409, 'student portal: algod reports MainNet genesis id → 409', MAINNET_BLOCKED_MESSAGE)
+    await rejects(
+      () => fileStudentBadgeRequest(sdeps({ fetchParams: async () => ({ genesisHash: MAINNET_GENESIS_HASH_B64 }) }), { walletAddress: wG }),
+      409,
+      'student portal: algod reports the MainNet genesis hash → 409',
+      MAINNET_BLOCKED_MESSAGE
+    )
+    await rejects(
+      () => fileStudentBadgeRequest(sdeps({ fetchParams: async () => { throw new Error('algod down') } }), { walletAddress: wG }),
+      503,
+      'student portal: algod unreachable → 503, nothing stored (fails closed)'
+    )
+    ok((await q(`SELECT id FROM badge_requests WHERE walletAddress = ?`, [wG])).length === before, 'student portal: genesis refusals store nothing')
+    const g = await fileStudentBadgeRequest(sdeps({ fetchParams: async () => ({ genesisID: 'testnet-v1.0' }) }), { walletAddress: wG })
+    ok(g.stage === 'pending_verification', 'student portal: TestNet genesis → request filed')
+  }
+
+  // --- isOpen follows seal and release; migration fails loudly on open student-filed duplicates ---
+  {
+    const q = (sql: string, params: SqlParam[] = []) => db.all<Record<string, unknown>>(sql, params)
+    const isOpenOf = async (id: number) => Number((await q(`SELECT "isOpen" AS io FROM badge_requests WHERE id = ?`, [id]))[0].io)
+    const wO = algosdk.generateAccount().addr.toString()
+    const stO = await students.createStudent({ campusId: south.id, studentId: 'DEMO-0010' })
+    await students.linkStudent(stO.id, { studentHash: '0x' + randomBytes(32).toString('hex'), walletAddress: wO })
+    const sdeps: StudentBadgeRequestDeps = { catalog, students, requests, issuances, network: 'testnet', readOptIn: async () => false, fetchParams: async () => ({ genesisID: 'testnet-v1.0' }) }
+    const r1 = await fileStudentBadgeRequest(sdeps, { walletAddress: wO })
+    ok((await isOpenOf(r1.id)) === 1, 'open flag: a newly filed request is open')
+    optIn(wO)
+    optIn(issuer, false, 1000)
+    await verifyBadgeRequestWallet(deps(), { campusId: south.id, requestHash: r1.requestHash }, by)
+    const i1 = await approveBadgeRequest(deps(), { campusId: south.id, requestHash: r1.requestHash, courseId: southCourse.id, term: 'T', sessionAsa: 7 }, by)
+    ok(i1.status === 'seal_queued' && (await isOpenOf(r1.id)) === 1, 'open flag: waiting for its seal group is still open')
+    await rejects(() => fileStudentBadgeRequest(sdeps, { walletAddress: wO }), 409, 'student portal: while the seal group is waiting the request is open → 409', STUDENT_REQUEST_OPEN_MESSAGE)
+    const i1r = await issuances.release(i1.id, by)
+    ok(i1r.status === 'released' && (await isOpenOf(r1.id)) === 1, 'open flag: a released request stays open (the campus can approve it again)')
+    await rejects(() => fileStudentBadgeRequest(sdeps, { walletAddress: wO }), 409, 'student portal: a released request counts as open → 409', STUDENT_REQUEST_OPEN_MESSAGE)
+  }
+
+  // --- Migration: existing open student-filed duplicates → loud failure naming only row ids ------
+  {
+    const legacy = await openTestDb(work, 'legacy-student-open.db')
+    const L = legacy.db
+    const w1 = algosdk.generateAccount().addr.toString()
+    await L.run(`INSERT INTO campuses (name, code, createdAt, updatedAt) VALUES ('Legacy', 'LGC', 'now', 'now')`)
+    await L.run(`INSERT INTO students (campusId, studentId, source, createdAt, updatedAt) VALUES (1, 'DEMO-0011', 'single', 'now', 'now')`)
+    await L.run(`DROP INDEX IF EXISTS ux_badge_requests_student_open_wallet`)
+    for (const h of ['a1', 'b2', 'c3']) {
+      await L.run(
+        `INSERT INTO badge_requests (campusId, requestHash, studentRowId, walletAddress, requestedAt) VALUES (1, ?, 1, ?, 'now')`,
+        [h.repeat(24), w1]
+      )
+    }
+    // Go back to the pre-v6 shape: drop the two new columns, and (Postgres) record version 7.
+    for (const col of ['"studentFiled"', '"isOpen"']) {
+      try {
+        await L.run(`DROP INDEX IF EXISTS ux_badge_requests_student_open_wallet`)
+        await L.run(`ALTER TABLE badge_requests DROP COLUMN ${col}`)
+      } catch (e) {
+        console.log('drop column', col, String((e as Error).message))
+      }
+    }
+    if (legacy.raw) legacy.raw.pragma('user_version = 5')
+    else await L.run(`UPDATE schema_version SET version = 7`)
+    const migrate = async () => {
+      if (legacy.raw) ensureAcademicSchema(legacy.raw)
+      else await ensurePostgresSchema(L as PgSqlDb)
+    }
+    const hasIndex = async () =>
+      (await L.all<Record<string, unknown>>(
+        legacy.raw
+          ? `SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'ux_badge_requests_student_open_wallet'`
+          : `SELECT indexname FROM pg_indexes WHERE indexname = 'ux_badge_requests_student_open_wallet'`
+      )).length > 0
+    let err: Error | null = null
+    try {
+      await migrate()
+    } catch (e) {
+      err = e as Error
+    }
+    const ids = (await L.all<{ id: number }>(`SELECT id FROM badge_requests ORDER BY id`)).map((r) => Number(r.id))
+    ok(!err && (await hasIndex()) && (await legacy.schemaVersion()) === (legacy.raw ? 6 : 8), `${backendLabel()} migration: several open campus-filed requests for one wallet are not duplicates; the schema migrates`, err?.message ?? '')
+    // The same open rows, now student-filed, with the index gone again (as before v6 / v8).
+    await L.run(`DROP INDEX IF EXISTS ux_badge_requests_student_open_wallet`)
+    await L.run(`UPDATE badge_requests SET "studentFiled" = 1`)
+    if (legacy.raw) legacy.raw.pragma('user_version = 5')
+    else await L.run(`UPDATE schema_version SET version = 7`)
+    try {
+      await migrate()
+    } catch (e) {
+      err = e as Error
+    }
+    ok(
+      !!err && err.message.includes(`ids ${ids.join(', ')}`) && /Resolve the duplicates first\. No rows were changed\./.test(err.message) && !err.message.includes(w1),
+      `${backendLabel()} migration: open student-filed duplicates → loud failure naming only the row ids`,
+      err?.message ?? 'no error'
+    )
+    ok(!(await hasIndex()) && (await legacy.schemaVersion()) === (legacy.raw ? 5 : 7), `${backendLabel()} migration: the failed migration creates no index and keeps the old version`)
+    await L.run(`DELETE FROM badge_requests WHERE id != ?`, [ids[0]])
+    await migrate()
+    ok((await legacy.schemaVersion()) === (legacy.raw ? 6 : 8), `${backendLabel()} migration: once the duplicates are gone, the schema reaches v6 (SQLite) / v8 (Postgres)`)
+    await legacy.close()
   }
 
   // --- Wording -------------------------------------------------------------------------------
