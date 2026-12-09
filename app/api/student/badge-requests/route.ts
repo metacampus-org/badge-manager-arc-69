@@ -18,7 +18,7 @@ export const dynamic = 'force-dynamic'
 
 /**
  * Student portal. Both GET and POST need proof that the caller controls the wallet: a Bearer
- * token from the wallet sign-in (mC Wallet) or from the signed challenge (/api/auth/challenge).
+ * token from the mC Wallet sign-in.
  * Missing or invalid proof is 401; proof for a different wallet is 403. Requests are off-chain rows in badge_requests, the same rows the
  * University Admin queue reads. A student-filed request is always unverified.
  *

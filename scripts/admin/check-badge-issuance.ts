@@ -656,41 +656,15 @@ async function main() {
     const statuses: number[] = []
     for (let i = 0; i < 11; i++) statuses.push((await call(studentGET, 'GET', rlPath, rlTok.token)).status)
     ok(statuses.slice(0, 10).every((x) => x === 200) && statuses[10] === 429, 'student route: per-wallet limit, the 11th GET in a minute for one wallet → 429', statuses.join(','))
-    // obtainWalletProofToken against the real challenge handlers (Pera path).
-    const { obtainWalletProofToken } = await import('../../lib/student-request-client')
-    const peraAcct = algosdk.generateAccount()
-    const routeFetch = (async (url: any, init?: RequestInit) => {
-      const path = String(url)
-      const req = new NextRequest(`http://localhost${path}`, { method: init?.method ?? 'GET', headers: init?.headers as any, body: init?.body as any })
-      return (init?.method ?? 'GET') === 'GET' ? (challengeGET as any)(req) : challengePOST(req)
-    }) as typeof fetch
-    const toB64 = (b: Uint8Array) => Buffer.from(b).toString('base64')
-    const mxSigner = async (message: string) => toB64(algosdk.signBytes(new TextEncoder().encode(message), peraAcct.sk))
-    const naclMod = (await import('tweetnacl')).default
-    const rawSigner = async (message: string) => toB64(naclMod.sign.detached(new TextEncoder().encode(message), peraAcct.sk))
-    const proofMx = await obtainWalletProofToken(peraAcct.addr.toString(), null, mxSigner, routeFetch)
-    ok(typeof proofMx === 'string' && proofMx.includes('.'), 'obtainWalletProofToken: reads nonce, message and token from the top level of the real challenge responses (MX-prefixed signature)')
-    const proofRaw = await obtainWalletProofToken(peraAcct.addr.toString(), null, rawSigner, routeFetch)
-    ok(typeof proofRaw === 'string' && proofRaw.includes('.'), 'obtainWalletProofToken: a plain ed25519 signature over the challenge message (Pera signData form) is accepted')
-    r = await call(studentGET, 'GET', `/api/student/badge-requests?walletAddress=${peraAcct.addr.toString()}`, proofRaw)
-    ok(r.status === 200, 'student route GET: token from the Pera-style challenge flow is accepted', String(r.status))
-    const wrongKey = algosdk.generateAccount()
-    const rawWrong = async (message: string) => toB64(naclMod.sign.detached(new TextEncoder().encode(message), wrongKey.sk))
-    let wrongErr: unknown = null
-    try {
-      await obtainWalletProofToken(peraAcct.addr.toString(), null, rawWrong, routeFetch)
-    } catch (e) {
-      wrongErr = e
-    }
-    ok(wrongErr instanceof Error && /Invalid signature/.test(wrongErr.message), 'signed challenge: a plain ed25519 signature by another key is still refused', wrongErr instanceof Error ? wrongErr.message : '')
-    const otherMsg = async () => toB64(naclMod.sign.detached(new TextEncoder().encode('some other message'), peraAcct.sk))
-    let otherErr: unknown = null
-    try {
-      await obtainWalletProofToken(peraAcct.addr.toString(), null, otherMsg, routeFetch)
-    } catch (e) {
-      otherErr = e
-    }
-    ok(otherErr instanceof Error && /Invalid signature/.test(otherErr.message), 'signed challenge: a plain ed25519 signature over a different message is still refused')
+    // Student page proof: mC Wallet sign-in token only.
+    const { mcWalletProofToken, MC_WALLET_SIGN_IN_MESSAGE } = await import('../../lib/student-request-client')
+    ok(mcWalletProofToken('mc-wallet', 'tok-mc') === 'tok-mc', 'student page: mC Wallet with a sign-in token uses that token')
+    ok(mcWalletProofToken('pera', 'tok-mc') === null && mcWalletProofToken('mc-wallet', null) === null && mcWalletProofToken(null, null) === null, 'student page: a non-mC wallet, or mC Wallet without a token, has no proof')
+    ok(MC_WALLET_SIGN_IN_MESSAGE === 'Sign in with mC Wallet to file or view your metaBADGE requests.', 'student page: the sign-in message names mC Wallet')
+    const studentPageSrc = readFileSync(join(ROOT, 'app/student/page.tsx'), 'utf8')
+    ok(!/signChallengeMessage|obtainWalletProofToken|\/api\/auth\/challenge/.test(studentPageSrc) && studentPageSrc.includes('mcWalletProofToken(walletProvider, sessionToken)'), 'student page: no Pera challenge signing; the proof is the mC Wallet sign-in token')
+    const ctxSrc = readFileSync(join(ROOT, 'contexts/wallet-context.tsx'), 'utf8')
+    ok(!ctxSrc.includes('signChallengeMessage'), 'wallet context: signChallengeMessage (Pera challenge signing) is removed')
 
     // L3: production without AUTH_SESSION_SECRET fails closed with 503.
     const savedEnvSecret = { a: process.env.AUTH_SESSION_SECRET, s: process.env.STORAGE_INTERNAL_KEY, n: process.env.NODE_ENV }

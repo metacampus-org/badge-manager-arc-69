@@ -1,6 +1,6 @@
 "use client"
 
-import { useState, useEffect, useRef } from 'react'
+import { useState, useEffect } from 'react'
 import Link from 'next/link'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
 import { Button } from '@/components/ui/button'
@@ -20,7 +20,8 @@ import {
   loadStudentBadgeRequests,
   fileStudentBadgeRequest,
   optInHint,
-  obtainWalletProofToken,
+  mcWalletProofToken,
+  MC_WALLET_SIGN_IN_MESSAGE,
   type StudentRequestsView,
 } from "@/lib/student-request-client"
 
@@ -44,7 +45,7 @@ export default function StudentPortalPage() {
   const [foundHash, setFoundHash] = useState("")
   
   const { toast } = useToast()
-  const { isConnected, accountAddress, walletProvider, sessionToken, signChallengeMessage } = useWallet()
+  const { isConnected, accountAddress, walletProvider, sessionToken } = useWallet()
 
   const configuredNetwork = getConfiguredNetwork() || "testnet"
   const portalNetworkLabel =
@@ -63,6 +64,10 @@ export default function StudentPortalPage() {
         studentProfile.approvedBadges > 0)
   )
 
+  // Proof that this browser controls the connected wallet: the mC Wallet sign-in token only.
+  const proofToken = mcWalletProofToken(walletProvider, sessionToken)
+  const needsMcWalletSignIn = isConnected && !!accountAddress && !proofToken
+
   // Load student profile when wallet is connected
   useEffect(() => {
     if (isConnected && accountAddress) {
@@ -74,7 +79,7 @@ export default function StudentPortalPage() {
       setMyRequests(null)
       setJustFiled(false)
     }
-  }, [isConnected, accountAddress])
+  }, [isConnected, accountAddress, proofToken])
 
   const loadStudentProfile = async () => {
     if (!accountAddress) return
@@ -235,19 +240,14 @@ export default function StudentPortalPage() {
     }
   }
 
-  // Proof that this browser controls the connected wallet: the mC Wallet sign-in token, or a
-  // challenge signed in Pera. Kept in memory only.
-  const proofRef = useRef<{ wallet: string; token: string } | null>(null)
-  const walletProof = async (wallet: string) => {
-    if (proofRef.current && proofRef.current.wallet === wallet) return proofRef.current.token
-    const token = await obtainWalletProofToken(wallet, sessionToken, signChallengeMessage)
-    proofRef.current = { wallet, token }
-    return token
-  }
-
   const loadMyRequests = async (wallet: string) => {
+    if (!proofToken) {
+      setMyRequests(null)
+      setMyRequestsError(MC_WALLET_SIGN_IN_MESSAGE)
+      return
+    }
     try {
-      setMyRequests(await loadStudentBadgeRequests(wallet, await walletProof(wallet)))
+      setMyRequests(await loadStudentBadgeRequests(wallet, proofToken))
       setMyRequestsError("")
     } catch (error) {
       setMyRequestsError(error instanceof Error ? error.message : "Could not load your badge requests.")
@@ -264,10 +264,19 @@ export default function StudentPortalPage() {
       return
     }
 
+    if (!proofToken) {
+      toast({
+        title: "mC Wallet sign-in required",
+        description: MC_WALLET_SIGN_IN_MESSAGE,
+        variant: "destructive"
+      })
+      return
+    }
+
     setIsRequestingBadge(true)
     try {
       const campusId = requestCampusId ? Number(requestCampusId) : undefined
-      await fileStudentBadgeRequest(accountAddress, await walletProof(accountAddress), campusId)
+      await fileStudentBadgeRequest(accountAddress, proofToken, campusId)
       setJustFiled(true)
       toast({
         title: "Request filed",
@@ -476,7 +485,11 @@ export default function StudentPortalPage() {
               </CardDescription>
             </CardHeader>
             <CardContent className="space-y-4">
-              {myRequestsError && <p className="text-sm text-destructive" data-testid="my-requests-error">{myRequestsError}</p>}
+              {needsMcWalletSignIn ? (
+                <p className="text-sm text-muted-foreground" data-testid="mc-wallet-sign-in-needed">{MC_WALLET_SIGN_IN_MESSAGE}</p>
+              ) : (
+                myRequestsError && <p className="text-sm text-destructive" data-testid="my-requests-error">{myRequestsError}</p>
+              )}
               {myRequests && myRequests.optedIn === false && (
                 <div className="bg-amber-50 border border-amber-200 rounded-lg p-4 text-sm text-amber-800" data-testid="opt-in-hint">
                   {optInHint(myRequests.mcTokenAsaId)}

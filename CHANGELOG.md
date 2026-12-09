@@ -4,22 +4,13 @@ All notable changes to the metaCAMPUS demo repository are listed here.
 
 ## Unreleased
 
-### Student wallet proof: Pera challenge flow, production secret, client IP
+### Student wallet proof: mC Wallet sign-in only, production secret, client IP
 
-- `obtainWalletProofToken` reads `nonce`, `message` and `token` from the top level of the `/api/auth/challenge` answers, so the Pera sign-in flow works.
-- The signed challenge accepts an MX-prefixed signature and a plain ed25519 signature over the exact challenge message. The Pera path still needs a real-wallet test.
+- The student page uses only the mC Wallet sign-in Bearer token as proof. The Pera challenge-signing path (`signChallengeMessage`, `obtainWalletProofToken`) is removed. If the connected wallet is not mC Wallet, or has no token, the page shows "Sign in with mC Wallet to file or view your metaBADGE requests." and sends no request.
 - The wallet-proof message constants moved out of the student route file into `lib/student-request-messages.ts`.
 - In production with no `AUTH_SESSION_SECRET` (or `STORAGE_INTERNAL_KEY`), the student route answers `503` with a server-config message instead of using the dev secret.
 - Rate limiting with `TRUST_PROXY_HEADERS=true` uses the rightmost `X-Forwarded-For` hop.
 - `recordSealed` writes the seal and closes the request in one transaction.
-
-### Student route: wallet proof, one open student-filed request, limits
-
-- `GET` and `POST /api/student/badge-requests` now need proof that the caller controls the wallet: a Bearer token from the mC Wallet sign-in or from the signed challenge (`/api/auth/challenge`). No proof or an invalid token is `401`; proof for a different wallet is `403`. The student page sends the mC Wallet sign-in token, or asks Pera to sign the challenge.
-- The student GET lists linked campuses by campus id and name only; it never returns the student row id or the campus Student ID.
-- SQLite schema v6 / Postgres v8: `badge_requests.studentFiled` and `badge_requests.isOpen`, plus a partial unique index on `(campusId, walletAddress)` for open student-filed rows, so parallel student POSTs for one wallet create exactly one request. A unique violation answers the same `409` as the open-request check. If an older database has open student-filed duplicates, the migration fails and names only the row ids.
-- The student POST also runs approve's genesis check (MainNet `409`, algod unreachable `503`), and the route has a per-wallet limit (10 a minute) and a per-IP limit (30 a minute).
-- Approve checks that mC Token decimals is an integer 0; an empty string or other non-number from algod is no longer read as 0.
 
 ### Student portal files off-chain badge requests
 
