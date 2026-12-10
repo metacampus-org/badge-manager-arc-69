@@ -522,37 +522,37 @@ async function main() {
     // Plain ASCII at exactly 200: kept whole.
     {
       const { d, json } = noteDescription('y'.repeat(182))
-      ok(d.length === 200 && d === 'metaBADGE: CS 101 ' + 'y'.repeat(182), 'description cut: ASCII at exactly 200 UTF-16 units is kept whole', d.length)
+      ok(d.length === 200 && d === 'metaBADGE: CS 101 ' + 'y'.repeat(182), 'description cut: ASCII at exactly 200 UTF-16 units is kept whole', String(d.length))
       ok(!loneSurrogate.test(d) && !loneSurrogate.test(json) && !escapedLoneSurrogate.test(json), 'description cut: ASCII at 200 has no lone surrogate')
     }
     // Plain ASCII over 200: cut at 200.
     {
       const { d } = noteDescription('x'.repeat(250))
-      ok(d.length === 200 && d === 'metaBADGE: CS 101 ' + 'x'.repeat(182) && !d.endsWith('...'), 'description cut: ASCII over 200 is cut at 200, no ellipsis', d.length)
+      ok(d.length === 200 && d === 'metaBADGE: CS 101 ' + 'x'.repeat(182) && !d.endsWith('...'), 'description cut: ASCII over 200 is cut at 200, no ellipsis', String(d.length))
     }
     // Emoji U+1F393 (🎓, 2 UTF-16 units) straddling the 200 boundary: dropped whole, 199 units.
     {
       const { d, json } = noteDescription('x'.repeat(181) + '🎓')
       ok(('metaBADGE: CS 101 ' + 'x'.repeat(181) + '🎓').length === 201, 'description cut: the straddling emoji case is 201 UTF-16 units uncut')
-      ok(d.length === 199 && d === 'metaBADGE: CS 101 ' + 'x'.repeat(181) && !d.includes('🎓'), 'description cut: an emoji straddling 200 is dropped whole (199 UTF-16 units)', d.length)
+      ok(d.length === 199 && d === 'metaBADGE: CS 101 ' + 'x'.repeat(181) && !d.includes('🎓'), 'description cut: an emoji straddling 200 is dropped whole (199 UTF-16 units)', String(d.length))
       ok(!loneSurrogate.test(d) && !loneSurrogate.test(json) && !escapedLoneSurrogate.test(json), 'description cut: emoji straddling 200 leaves no lone surrogate')
     }
     // Emoji ending exactly at 200: the pair fits and is kept.
     {
       const { d, json } = noteDescription('x'.repeat(180) + '🎓')
-      ok(d.length === 200 && d.endsWith('🎓') && !loneSurrogate.test(json), 'description cut: an emoji ending exactly at 200 is kept', d.length)
+      ok(d.length === 200 && d.endsWith('🎓') && !loneSurrogate.test(json), 'description cut: an emoji ending exactly at 200 is kept', String(d.length))
     }
     // Combining sequence "e" + U+0301 (é, 2 UTF-16 units, both BMP) straddling 200.
     // The cut is by UTF-16 units, not grapheme clusters, so the base "e" is kept and the combining mark dropped.
     {
       const { d, json } = noteDescription('z'.repeat(181) + 'e\u0301')
-      ok(d.length === 200 && d === 'metaBADGE: CS 101 ' + 'z'.repeat(181) + 'e', 'description cut: a combining e + U+0301 straddling 200 keeps the base, drops the mark (200 UTF-16 units, like iOS)', d.length)
+      ok(d.length === 200 && d === 'metaBADGE: CS 101 ' + 'z'.repeat(181) + 'e', 'description cut: a combining e + U+0301 straddling 200 keeps the base, drops the mark (200 UTF-16 units, like iOS)', String(d.length))
       ok(!loneSurrogate.test(d) && !loneSurrogate.test(json) && !escapedLoneSurrogate.test(json), 'description cut: combining sequence straddling 200 leaves no lone surrogate')
     }
     // Combining sequence ending exactly at 200: kept whole.
     {
       const { d } = noteDescription('z'.repeat(180) + 'e\u0301')
-      ok(d.length === 200 && d.endsWith('e\u0301'), 'description cut: a combining e + U+0301 ending exactly at 200 is kept', d.length)
+      ok(d.length === 200 && d.endsWith('e\u0301'), 'description cut: a combining e + U+0301 ending exactly at 200 is kept', String(d.length))
     }
     // Direct helper: a lone high surrogate already in the input (shorter than 200) is not rewritten.
     ok(truncateArc69Description('short') === 'short', 'description cut: short input is unchanged')
