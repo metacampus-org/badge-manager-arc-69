@@ -3,7 +3,7 @@
  * the seal note, then a freeze of the student's holding).
  *
  * TESTNET ONLY. The Treasury keeps manager, freeze and clawback on mC Token. Clawback is used
- * only as the Treasury's transfer mechanism for a student's later metaBADGEs (see
+ * only as the Treasury's transfer mechanism for a student's later metaBADGES (see
  * docs/second-badge-transfer.md). Account recovery is pending next release.
  *
  * MainNet stays BLOCKED in code ("MainNet is not supported in this release"): a configured

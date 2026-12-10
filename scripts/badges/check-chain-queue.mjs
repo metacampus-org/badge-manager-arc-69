@@ -292,7 +292,7 @@ function simulateOffline({ b }) {
   const issuer = fakeAddr(21)
   const student = fakeAddr(22)
   const assetId = b.MC_TOKEN_ASA_ID
-  ok(assetId === 773957514, "simulate: metaBADGEs are units of mC Token (ASA 773957514)")
+  ok(assetId === 773957514, "simulate: metaBADGES are units of mC Token (ASA 773957514)")
   for (const path of ["axfer", "clawback"]) {
     const { json, group } = sampleSeal(b, { issuer, student, assetId, requestHash: "a".repeat(48), path })
     ok(group.atomic === true && group.signed === false && group.network === "testnet" && group.transferPath === path, `simulate (${path}): seal group is one unsigned atomic TestNet group`)

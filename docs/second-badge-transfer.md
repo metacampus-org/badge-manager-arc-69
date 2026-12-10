@@ -1,4 +1,4 @@
-# Second and later metaBADGEs: how the mC Token unit reaches a frozen holding
+# Second and later metaBADGES: how the mC Token unit reaches a frozen holding
 
 A metaBADGE is 1 unit of the TestNet mC Token ASA `773957514`, sent from the campus Treasury. The seal group freezes the student's mC Token holding after the transfer. A frozen holding cannot receive a normal asset transfer, so a student's second (or later) metaBADGE needs a different transfer.
 
@@ -39,13 +39,13 @@ If the student's (or the Treasury's) holding is frozen, the clawback path is use
 
 If algod cannot be reached, approve returns `503` and stores nothing.
 
-### Two pending metaBADGEs for one student
+### Two pending metaBADGES for one student
 
 The first queued group is a plain transfer and the second is a clawback transfer. Signing them in approval order works. If the second one is signed first, the student's holding becomes frozen and the first (plain) group then fails on chain as a whole, with no partial effect. In that case release the first issuance and approve its request again; the new group uses the clawback path.
 
 ## What clawback is used for
 
-Only as the Treasury's transfer mechanism for a student's later metaBADGEs. The app has no screen, route or wording for moving a sealed metaBADGE away from a student. metaBADGEs are not taken back, a sealed metaBADGE cannot be released, and deleting is not permitted. Account recovery is pending next release. Issuance is TestNet only; MainNet is not supported in this release.
+Only as the Treasury's transfer mechanism for a student's later metaBADGES. The app has no screen, route or wording for moving a sealed metaBADGE away from a student. metaBADGES are not taken back, a sealed metaBADGE cannot be released, and deleting is not permitted. Account recovery is pending next release. Issuance is TestNet only; MainNet is not supported in this release.
 
 ## Requests recorded before this change
 

@@ -30,7 +30,7 @@
  *      metaBADGE cannot be released.
  *
  * TestNet only (see issuance-network.ts). The Treasury keeps manager, freeze and clawback on
- * mC Token; clawback is used only as the transfer mechanism for later metaBADGEs. Account
+ * mC Token; clawback is used only as the transfer mechanism for later metaBADGES. Account
  * recovery is pending next release.
  *
  * Terminology: a course is taught as one or more sessions per term. The per-session SLO text
