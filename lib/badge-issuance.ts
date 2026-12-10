@@ -239,6 +239,24 @@ export function validateTxId(raw: unknown): string {
   return raw.trim()
 }
 
+/** ARC-69 `description` is at most 200 UTF-16 code units. */
+export const MAX_ARC69_DESCRIPTION_UTF16_UNITS = 200
+
+/**
+ * Cut an ARC-69 description to at most 200 UTF-16 code units, like `String.prototype.slice(0, 200)`,
+ * except that a surrogate pair straddling the cut is dropped whole, so the result never ends in a
+ * lone high surrogate (for example half of an emoji). Same rule as `Arc69Note.truncateDescription`
+ * in the mC Badge Manager iOS app. The cut is by UTF-16 units, not by grapheme clusters: a
+ * combining mark (for example U+0301 after "e") can be separated from its base. No ellipsis.
+ */
+export function truncateArc69Description(raw: string): string {
+  if (raw.length <= MAX_ARC69_DESCRIPTION_UTF16_UNITS) return raw
+  let end = MAX_ARC69_DESCRIPTION_UTF16_UNITS
+  const last = raw.charCodeAt(end - 1)
+  if (last >= 0xd800 && last <= 0xdbff) end -= 1
+  return raw.slice(0, end)
+}
+
 export function buildArc69Note(input: {
   institutionId: string
   courseCode: string
@@ -252,7 +270,7 @@ export function buildArc69Note(input: {
 }): { note: Arc69Note; json: string; bytes: number } {
   const note: Arc69Note = {
     standard: 'arc69',
-    description: `metaBADGE: ${input.courseCode} ${input.courseName}`.slice(0, 200),
+    description: truncateArc69Description(`metaBADGE: ${input.courseCode} ${input.courseName}`),
     ...(input.externalUrl ? { external_url: input.externalUrl } : {}),
     properties: {
       schema: BADGE_NOTE_SCHEMA,
