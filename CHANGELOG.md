@@ -4,6 +4,12 @@ All notable changes to the metaCAMPUS demo repository are listed here.
 
 ## Unreleased
 
+## 0.1.7 (2026-12-10)
+
+### Configuration docs
+
+- `.env.example` now documents `MC_WALLET_CALLBACK_BASE_URL`, the mC Wallet sign-in QR callback origin.
+
 ### Student wallet proof: mC Wallet sign-in only, production secret, client IP
 
 - The student page uses only the mC Wallet sign-in Bearer token as proof. The Pera challenge-signing path (`signChallengeMessage`, `obtainWalletProofToken`) is removed. If the connected wallet is not mC Wallet, or has no token, the page shows "Sign in with mC Wallet to file or view your metaBADGE requests." and sends no request.
