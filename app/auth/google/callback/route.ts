@@ -86,7 +86,9 @@ export async function GET(request: NextRequest) {
     },
     secret
   );
-  const res = redirectTo(sanitizeReturnTo(stored.r));
+  // Optional, skippable next step: campus Treasury sign-in with Badge Manager iOS (needed only for
+  // Approve and Record seal), then on to the page the admin asked for.
+  const res = redirectTo('/auth/treasury?next=' + encodeURIComponent(sanitizeReturnTo(stored.r)));
   clearCookie(res, OAUTH_STATE_COOKIE, OAUTH_STATE_PATH);
   res.cookies.set(ADMIN_COOKIE_NAME, token, cookieOptions('/', sessionTtlSec()));
   return res;

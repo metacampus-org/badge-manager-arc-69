@@ -4,6 +4,15 @@ All notable changes to the metaCAMPUS demo repository are listed here.
 
 ## Unreleased
 
+### Campus Treasury sign-in with Badge Manager iOS for Approve and Record seal
+
+- Approve (build and queue the unsigned seal group, plain or clawback path) and Record seal (attest the confirmed txId) now need a campus Treasury sign-in from Badge Manager iOS, for every admin role, on top of the Google admin session and campus scope. No admin session is `401`; an admin session without a valid `mc_treasury_auth` cookie for the request's campus is `403` "Sign in with Badge Manager iOS as the campus Treasury"; a campus with no Treasury is `409`. Protocol: treasury-auth-protocol-v1.
+- New endpoints: `POST /api/auth/treasury/challenge` (`{ campusId }` → sid, nonce, deep link and QR; 5 minutes, single use), `POST /api/auth/treasury/callback` (from Badge Manager iOS: `{ v: 1, sid, nonce, address, signature }`, ed25519 over "MX" + the sign-in message, checked with `algosdk.verifyBytes` against the campus Treasury) and `GET /api/auth/treasury/status?sid=` (the browser polls; on verified it sets the httpOnly `mc_treasury_auth` cookie for 15 minutes). The cookie is valid only for the same Google session, the same campus and while the campus Treasury address is unchanged.
+- `GET /api/badge-requests` adds `treasuryAuth` (`authorized`, `treasury`, `message`). `GET /api/badge-requests/:id` still shows an issuance with Google only, but returns the fresh unsigned seal group only with a Treasury sign-in (otherwise `unsignedTxns: null`, `treasuryAuthRequired: true` and the prompt).
+- Dashboard: without a Treasury sign-in, **Approve…**, **Approve and queue seal group** and **Record seal** are disabled with the prompt, and **Sign in as campus Treasury** opens a dialog (campus picker when the admin sees more than one campus, QR and deep link, status polling) that enables them once verified. After Google sign-in, an optional, skippable step (`/auth/treasury`) offers the same sign-in.
+- Google-only access is unchanged for campuses, courses (no deletes), and viewing, recording and verifying badge requests. The super-admin wallet sign-up approval on auth app `777397044` is unchanged. TestNet only; MainNet stays blocked. The web never holds keys, signs or submits.
+- The Treasury sign-in status poll (`GET /api/auth/treasury/status`) is on the general rate limit, like the mC Wallet sign-in poll.
+
 ### Campus Treasury address set by the super admin in Campuses
 
 - Each campus can store its Treasury address in the database (`campuses.treasuryAddress`). SQLite moves to `user_version` 7 and Postgres to `schema_version` 9; both add the column (NULL for existing campuses) and a `campus_treasury_history` audit table. A migration error throws and leaves the version unchanged.
@@ -11,6 +20,10 @@ All notable changes to the metaCAMPUS demo repository are listed here.
 - The Treasury address resolves from the campus first, then `CAMPUS_TREASURY_ADDRESSES`, then `NEXT_PUBLIC_CAMPUS_TREASURY_ADDRESS` (the env variables are now fallbacks). Campus API rows carry a `treasury` summary, and `GET /api/treasury` adds `treasurySource` and `treasuryMessage`.
 - A missing Treasury now reads "Treasury not configured — super admin can set it in Campuses" on approve and seed (`409`), on the Campuses page and on the Campus Treasury page.
 - The app stores the address only. It never signs, holds keys or submits transactions.
+- Read-only demo: with `DEMO_READ_ONLY=true`, `PUT` and `PATCH /api/admin/campuses/:id/treasury` return `503` (middleware rule and a guard in the route); `GET` stays readable and the **Set Treasury** control is hidden.
+- Concurrent saves: the current address is read inside the same transaction as the update (SQLite `BEGIN IMMEDIATE`, Postgres `SELECT … FOR UPDATE`), so each audit row records the address it actually replaced.
+- The all-zero address (`AAAA…Y5HFKQ`) is refused with `400`.
+- Only canonical addresses are accepted (`400` otherwise): the address must round-trip through `algosdk.decodeAddress` / `encodeAddress`. This is stricter than `algosdk.isValidAddress`, which accepts a final base32 character with non-zero padding bits that Badge Manager iOS rejects.
 
 ## 0.1.7 (2026-12-10)
 

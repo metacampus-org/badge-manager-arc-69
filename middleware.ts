@@ -94,8 +94,9 @@ export async function middleware(request: NextRequest) {
       pathname.startsWith('/api/blockchain/approve-badge') ||
       pathname.startsWith('/api/blockchain/mint-badge') ||
       (pathname.startsWith('/api/auth/') &&
-        // The browser polls mC Wallet sign-in status every few seconds; keep it on the general limit.
-        !(pathname === '/api/auth/mc-wallet/session' && request.method === 'GET'))
+        // The browser polls mC Wallet and Treasury sign-in status every few seconds; keep those on the general limit.
+        !(pathname === '/api/auth/mc-wallet/session' && request.method === 'GET') &&
+        !(pathname === '/api/auth/treasury/status' && request.method === 'GET'))
 
     const limit = isPrivileged ? 20 : 60
     const result = rateLimit(key, limit, 60_000)

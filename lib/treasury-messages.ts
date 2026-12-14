@@ -14,3 +14,12 @@ export const TREASURY_SOURCE_LABEL: Record<TreasurySource, string> = {
   'env-map': 'Env fallback (CAMPUS_TREASURY_ADDRESSES)',
   'env-default': 'Env fallback (NEXT_PUBLIC_CAMPUS_TREASURY_ADDRESS)',
 }
+
+/** 403 on Approve and Record seal without a valid Treasury sign-in for the request's campus. */
+export const TREASURY_AUTH_REQUIRED_MESSAGE = 'Sign in with Badge Manager iOS as the campus Treasury'
+
+/** 403 when the address that signed the Treasury sign-in is not the campus Treasury. */
+export const SIGNER_NOT_TREASURY_MESSAGE = "Signer is not this campus's Treasury"
+
+/** Name of the browser cookie that carries a verified Treasury sign-in (treasury-auth-protocol-v1 section 5). */
+export const TREASURY_AUTH_COOKIE = 'mc_treasury_auth'

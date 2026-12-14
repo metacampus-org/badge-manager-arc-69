@@ -433,6 +433,9 @@ export interface AcademicCourse {
 }
 
 /** Error carrying the HTTP status the API should return. */
+/** The all-zero Algorand address (AAAA…Y5HFKQ): never a usable campus Treasury. */
+export const ZERO_ALGORAND_ADDRESS = algosdk.encodeAddress(new Uint8Array(32))
+
 export class AcademicError extends Error {
   constructor(public status: number, message: string, public details?: Record<string, unknown>) {
     super(message)
@@ -667,21 +670,37 @@ export class AcademicStructureRepo {
     if (!algosdk.isValidAddress(address)) {
       throw new AcademicError(400, 'treasuryAddress must be a valid Algorand address')
     }
-    const existing = await this.getCampus(id)
-    if (existing.archivedAt) {
-      throw new AcademicError(409, 'Cannot edit an archived campus; unarchive it first')
+    // Canonical form only: the address must round-trip through decode/encode. algosdk.isValidAddress
+    // accepts a final base32 character with non-zero padding bits; Badge Manager iOS rejects those,
+    // so the web refuses them here rather than store an address the phone cannot match.
+    if (algosdk.encodeAddress(algosdk.decodeAddress(address).publicKey) !== address) {
+      throw new AcademicError(400, 'treasuryAddress must be a canonical Algorand address')
     }
-    const oldAddress = existing.treasuryAddress ?? null
-    if (oldAddress === address) return { campus: existing, change: null }
-    const ts = now()
+    if (address === ZERO_ALGORAND_ADDRESS) {
+      throw new AcademicError(400, 'treasuryAddress cannot be the all-zero address')
+    }
+    // Read the current address inside the same transaction as the update, so concurrent saves
+    // each log the address they actually replaced. SQLite: BEGIN IMMEDIATE holds the write lock.
+    // Postgres: SELECT ... FOR UPDATE locks the campus row until COMMIT.
+    const lock = this.db.dialect === 'postgres' ? ' FOR UPDATE' : ''
     const changeId = await this.db.transaction(async () => {
+      const row = await this.db.get<{ archivedAt: string | null; treasuryAddress: string | null }>(
+        'SELECT archivedAt, treasuryAddress FROM campuses WHERE id = ?' + lock,
+        [id]
+      )
+      if (!row) throw new AcademicError(404, `Campus ${id} not found`)
+      if (row.archivedAt) throw new AcademicError(409, 'Cannot edit an archived campus; unarchive it first')
+      const oldAddress = row.treasuryAddress ?? null
+      if (oldAddress === address) return null
+      const ts = now()
       await this.db.run('UPDATE campuses SET treasuryAddress = ?, updatedAt = ? WHERE id = ?', [address, ts, id])
       return this.db.insert(
         'INSERT INTO campus_treasury_history (campusId, oldAddress, newAddress, changedBy, changedAt, network) VALUES (?, ?, ?, ?, ?, ?)',
         [id, oldAddress, address, actor, ts, network]
       )
     })
-    const change = await this.db.get<CampusTreasuryChange>('SELECT * FROM campus_treasury_history WHERE id = ?', [changeId])
+    const change =
+      changeId === null ? undefined : await this.db.get<CampusTreasuryChange>('SELECT * FROM campus_treasury_history WHERE id = ?', [changeId])
     return { campus: await this.getCampus(id), change: change ?? null }
   }
 

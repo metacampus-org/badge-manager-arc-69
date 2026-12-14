@@ -33,6 +33,8 @@ interface Campus {
   archivedAt: string | null
   treasuryAddress?: string | null
   treasury?: { address: string | null; source: TreasurySource | null; message: string | null }
+  /** True in the read-only demo: the Treasury address can be viewed but not set. */
+  treasuryReadOnly?: boolean
 }
 interface TreasuryChange {
   id: number
@@ -48,6 +50,7 @@ interface CampusTreasuryView {
   canEdit: boolean
   network: string
   history: TreasuryChange[]
+  readOnly?: boolean
 }
 interface Department {
   id: number
@@ -273,7 +276,7 @@ export default function AcademicStructurePage() {
           <span className="text-xs text-amber-600 dark:text-amber-400">{t?.message || TREASURY_NOT_CONFIGURED_MESSAGE}</span>
         )}
         <Button variant="link" size="sm" className="h-auto p-0 text-xs" onClick={() => openTreasury(c)} aria-label={`Treasury for ${c.name}`}>
-          <Wallet className="h-3 w-3" /> {canSetTreasury && !c.archivedAt ? (c.treasuryAddress ? "Change Treasury" : "Set Treasury") : "View Treasury"}
+          <Wallet className="h-3 w-3" /> {canSetTreasury && !c.archivedAt && !c.treasuryReadOnly ? (c.treasuryAddress ? "Change Treasury" : "Set Treasury") : "View Treasury"}
         </Button>
       </div>
     )
@@ -586,7 +589,7 @@ export default function AcademicStructurePage() {
             <form
               onSubmit={(e) => {
                 e.preventDefault()
-                if (canSetTreasury && !treasuryCampus.archivedAt) saveTreasury()
+                if (canSetTreasury && !treasuryCampus.archivedAt && !treasuryCampus.treasuryReadOnly && treasuryView?.readOnly !== true) saveTreasury()
               }}
               className="space-y-4"
             >
@@ -612,7 +615,7 @@ export default function AcademicStructurePage() {
                 )}
               </div>
 
-              {canSetTreasury && !treasuryCampus.archivedAt ? (
+              {canSetTreasury && !treasuryCampus.archivedAt && !treasuryCampus.treasuryReadOnly && treasuryView?.readOnly !== true ? (
                 <div className="space-y-2">
                   <Label htmlFor="ac-treasury">Treasury address (TestNet)</Label>
                   <Input id="ac-treasury" value={treasuryInput} maxLength={58} required spellCheck={false}
@@ -624,7 +627,9 @@ export default function AcademicStructurePage() {
                 </div>
               ) : (
                 <p className="text-xs text-muted-foreground">
-                  {treasuryCampus.archivedAt
+                  {treasuryCampus.treasuryReadOnly || treasuryView?.readOnly
+                    ? "Read-only demo: the campus Treasury address cannot be changed here."
+                    : treasuryCampus.archivedAt
                     ? "Archived campus: unarchive it first to change the Treasury."
                     : "Read-only. Only a super admin can set or change the campus Treasury address."}
                 </p>
@@ -646,7 +651,7 @@ export default function AcademicStructurePage() {
 
               <DialogFooter>
                 <Button type="button" variant="outline" onClick={() => setTreasuryCampus(null)}>Close</Button>
-                {canSetTreasury && !treasuryCampus.archivedAt && (
+                {canSetTreasury && !treasuryCampus.archivedAt && !treasuryCampus.treasuryReadOnly && treasuryView?.readOnly !== true && (
                   <Button type="submit" disabled={treasurySaving || !treasuryInput.trim()}>
                     {treasurySaving ? "Saving…" : "Save Treasury"}
                   </Button>

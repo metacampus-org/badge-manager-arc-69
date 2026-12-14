@@ -4,19 +4,23 @@ import { parseId } from '@/lib/academic-structure'
 import { assertCampusIdAccess, studentMethodNotAllowed, studentRoute } from '@/lib/student-api'
 import { createBadgeRequest, listBadgeRequests } from '@/lib/badge-request-api'
 import { badgeRequestDeps } from '@/lib/badge-request-server'
+import { treasuryAuthStateForCampusId } from '@/lib/treasury-auth'
 
 export const runtime = 'nodejs'
 export const dynamic = 'force-dynamic'
 
 /**
  * GET /api/badge-requests?campusId= — off-chain badge requests for this campus with the linked
- * student and any active issuance. Reads no chain and writes nothing.
+ * student and any active issuance, plus treasuryAuth: whether this browser holds a Treasury sign-in
+ * for the campus (Approve and Record seal need one). Reads no chain and writes nothing.
  */
 export async function GET(request: NextRequest) {
   return studentRoute(request, async (_store, session) => {
     const campusId = parseId(request.nextUrl.searchParams.get('campusId'), 'campusId')
     await assertCampusIdAccess(session, campusId)
-    return listBadgeRequests(badgeRequestDeps(), campusId)
+    const list = await listBadgeRequests(badgeRequestDeps(), campusId)
+    const auth = await treasuryAuthStateForCampusId(request, campusId)
+    return { ...list, treasuryAuth: { authorized: auth.authorized, treasury: auth.treasury, message: auth.message } }
   })
 }
 

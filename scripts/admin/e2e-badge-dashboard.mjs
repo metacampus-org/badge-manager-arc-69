@@ -14,6 +14,10 @@
  *     the old local-storage / approve_badge_request flow is never called
  *   - 409 (MainNet, wallet not opted in to mC Token, Treasury holds none, duplicate approve) and
  *     503 (algod outage) shown as clear alerts
+ *   - campus Treasury sign-in (real API): Approve and Record seal disabled with the prompt until
+ *     the Treasury signs in with Badge Manager iOS; the dialog shows the QR and deep link, this
+ *     test signs the challenge with a throwaway key (algosdk.generateAccount, memory only) and POSTs
+ *     the callback, and the dialog's status poll sets the cookie and enables the buttons
  * Nothing is signed or sent. Fake data only (Demo University, DEMO-0001, admin@example.edu).
  *
  *   npm run build
@@ -86,6 +90,9 @@ async function startServer() {
       NEXT_PUBLIC_BADGE_APP_ID: "",
       NEXT_PUBLIC_ALGORAND_APP_ID: "",
       MC_LIVE_TESTNET: "",
+      MC_WALLET_CALLBACK_BASE_URL: BASE,
+      CAMPUS_TREASURY_ADDRESSES: "",
+      NEXT_PUBLIC_CAMPUS_TREASURY_ADDRESS: "",
     },
     stdio: ["ignore", "pipe", "pipe"],
   })
@@ -211,6 +218,59 @@ try {
   const realList = await api("GET", `/api/badge-requests?campusId=${CID}`)
   ok(realList.status === 200 && realList.data.requests.length === 1 && realList.data.requests[0].walletVerifiedAt && realList.data.requests[0].verifiedBy === "admin@example.edu" && realList.data.mcTokenAsaId === MC, "real API: the request is stored off-chain with walletVerifiedAt and verifiedBy")
 
+  // --- 1a. Campus Treasury sign-in with Badge Manager iOS (real API, no chain) ---------------
+  const PROMPT = "Sign in with Badge Manager iOS as the campus Treasury"
+  ok(realList.data.treasuryAuth && realList.data.treasuryAuth.authorized === false && /Treasury not configured/.test(realList.data.treasuryAuth.message), "treasury auth: campus without a Treasury → not authorized, not-configured message")
+  // Throwaway Treasury key, generated in memory only, so this test can play Badge Manager iOS.
+  const treasuryAcct = algosdk.generateAccount()
+  const T_ADDR = treasuryAcct.addr.toString()
+  const setT = await api("PUT", `/api/admin/campuses/${CID}/treasury`, { treasuryAddress: T_ADDR })
+  ok(setT.status === 200, "treasury auth: super admin sets the campus Treasury", String(setT.status))
+  const approveNoAuth = await api("POST", "/api/badge-requests/approve", { campusId: CID, requestHash: realList.data.requests[0].requestHash, courseId: course.data.id, term: "Fall 2026", sessionAsa: 880001 })
+  ok(approveNoAuth.status === 403 && approveNoAuth.json.error === PROMPT, "treasury auth: real approve without a Treasury sign-in → 403 with the prompt", String(approveNoAuth.status))
+  // Refresh reloads only the queue (a full reload would call /api/auth/admin-session again, which sits
+  // on the privileged 20/min limit this page already uses up).
+  ok((await page.getByTestId("treasury-auth-prompt").innerText()).includes("Treasury not configured"), "treasury auth: before the Treasury is set, the dashboard says it is not configured")
+  await page.getByRole("button", { name: "Refresh" }).click()
+  await page.getByTestId("treasury-auth-prompt").filter({ hasText: PROMPT }).waitFor({ timeout: 30000 })
+  ok((await page.getByTestId("treasury-auth-prompt").innerText()).includes(PROMPT), "treasury auth: the dashboard shows the prompt")
+  const realApproveBtn = page.getByTestId("badge-request").first().getByRole("button", { name: "Approve…" })
+  ok(await realApproveBtn.isDisabled(), "treasury auth: Approve is disabled without a Treasury sign-in")
+  await page.getByRole("button", { name: "Sign in as campus Treasury" }).click()
+  const deepLinkEl = page.getByTestId("treasury-deep-link")
+  // The challenge POST is on the same privileged 20/min limit; if it answers 429, wait and use Try again.
+  for (let attempt = 0; ; attempt++) {
+    await Promise.race([
+      deepLinkEl.waitFor({ state: "attached", timeout: 15000 }),
+      page.getByTestId("treasury-error").waitFor({ timeout: 15000 }),
+    ])
+    if ((await deepLinkEl.count()) > 0) break
+    if (attempt >= 4) throw new Error("Treasury challenge kept failing: " + (await page.getByTestId("treasury-error").innerText()))
+    console.log("      (Treasury challenge rate limited, waiting 20s)")
+    await new Promise((r) => setTimeout(r, 20000))
+    await page.getByRole("button", { name: "Try again" }).click()
+  }
+  ok((await page.locator('[data-testid="treasury-sign-in-panel"] svg').count()) >= 1, "treasury auth: the dialog shows a QR code")
+  const deepLink = (await deepLinkEl.textContent()).trim()
+  const dl = new URL(deepLink)
+  ok(deepLink.startsWith("mcbadgemanager://treasury-auth?v=1&sid=") && dl.searchParams.get("campus") === String(CID) && dl.searchParams.get("treasury") === T_ADDR && dl.searchParams.get("network") === "testnet" && dl.searchParams.get("callback") === `${BASE}/api/auth/treasury/callback`, "treasury auth: deep link carries sid, nonce, campus, Treasury, testnet and the callback")
+  const message = ["metaCAMPUS Treasury sign-in v1", `origin: ${BASE}`, `campus: ${CID}`, `treasury: ${T_ADDR}`, "network: testnet", `session: ${dl.searchParams.get("sid")}`, `nonce: ${dl.searchParams.get("nonce")}`].join("\n")
+  const signature = Buffer.from(algosdk.signBytes(new TextEncoder().encode(message), treasuryAcct.sk)).toString("base64")
+  const cbRes = await fetch(dl.searchParams.get("callback"), {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ v: 1, sid: dl.searchParams.get("sid"), nonce: dl.searchParams.get("nonce"), address: T_ADDR, signature }),
+  })
+  const cbJson = await cbRes.json().catch(() => ({}))
+  ok(cbRes.status === 200 && cbJson.ok === true, "treasury auth: Badge Manager iOS callback (signed challenge) → 200 { ok: true }", String(cbRes.status))
+  await page.getByTestId("treasury-verified").waitFor({ timeout: 15000 })
+  await page.getByTestId("treasury-auth-ok").waitFor({ timeout: 15000 })
+  ok(!(await realApproveBtn.isDisabled()), "treasury auth: after the status poll the dialog closes and Approve is enabled")
+  const tCookie = (await context.cookies()).find((c) => c.name === "mc_treasury_auth")
+  ok(!!tCookie && tCookie.httpOnly && tCookie.sameSite === "Lax", "treasury auth: the browser holds the httpOnly mc_treasury_auth cookie")
+  const otherSession = await fetch(`${BASE}/api/badge-requests?campusId=${CID}`, { headers: { "x-metacampus-admin-token": sign({ name: "Demo Admin (new sign-in)" }), cookie: `mc_treasury_auth=${tCookie?.value}` } }).then((r) => r.json())
+  ok(otherSession.data?.treasuryAuth?.authorized === false, "treasury auth: the cookie does not carry over to a different Google session")
+
   // --- 1b. Student portal (real API): needs proof the caller controls the wallet ---
   // Throwaway key, generated in memory only, so this test can sign the challenge.
   const jordanAcct = algosdk.generateAccount()
@@ -260,6 +320,7 @@ try {
     ],
     nextApprove: null, // { status, body } to force an error answer
     posts: [],
+    treasuryAuth: { authorized: false, treasury: T_ADDR, message: PROMPT },
   }
   const student = (id, sid, walletMatches = true) => ({ id, studentId: sid, studentHash: "e".repeat(64), archived: false, walletMatches })
   const rowsNow = () => {
@@ -287,7 +348,7 @@ try {
     const u = new URL(req.url())
     const p = u.pathname
     if (req.method() === "GET" && p === "/api/badge-requests") {
-      return reply(route, 200, { success: true, data: { campusId: CID, mcTokenAsaId: MC, requests: rowsNow(), issuances: state.issuances } })
+      return reply(route, 200, { success: true, data: { campusId: CID, mcTokenAsaId: MC, requests: rowsNow(), issuances: state.issuances, treasuryAuth: state.treasuryAuth } })
     }
     const body = req.postData() ? JSON.parse(req.postData()) : null
     state.posts.push({ method: req.method(), path: p, body })
@@ -330,6 +391,15 @@ try {
   ok(await card(H_RILEY).getByRole("button", { name: /Approve/ }).isDisabled(), "approve is disabled when the student's linked wallet changed since the request")
   ok((await card(H_SAM).getAttribute("data-stage")) === "unverified" && (await card(H_SAM).getByRole("button", { name: /Approve/ }).count()) === 0 && (await card(H_SAM).getByRole("button", { name: "Verify identity and wallet" }).count()) === 1, "an unverified request shows Verify, not Approve")
   ok((await card(H_SEALED).getByRole("button", { name: /Approve/ }).count()) === 0, "a sealed metaBADGE has no approve, release or delete action")
+
+  // Without a Treasury sign-in, Approve and Record seal are disabled with the prompt; Verify is not.
+  ok(await card(H_ALEX).getByRole("button", { name: "Approve…" }).isDisabled() && (await card(H_ALEX).getByRole("button", { name: "Approve…" }).getAttribute("title")) === PROMPT, "stub: no Treasury sign-in → Approve disabled, prompt on hover")
+  ok(await card(H_JORDAN).getByRole("button", { name: "Record seal" }).isDisabled() && (await card(H_JORDAN).getByTestId("seal-treasury-prompt").innerText()).includes(PROMPT), "stub: no Treasury sign-in → Record seal disabled with the prompt")
+  ok(!(await card(H_SAM).getByRole("button", { name: "Verify identity and wallet" }).isDisabled()), "stub: Verify identity and wallet stays available with Google only")
+  state.treasuryAuth = { authorized: true, treasury: T_ADDR, message: null }
+  await page.getByRole("button", { name: "Refresh" }).click()
+  await page.getByTestId("treasury-auth-ok").waitFor()
+  ok(!(await card(H_JORDAN).getByRole("button", { name: "Record seal" }).isDisabled()) && (await card(H_JORDAN).getByTestId("seal-treasury-prompt").count()) === 0, "stub: with a Treasury sign-in Record seal is enabled")
 
   // Approve: validation, then MainNet 409, not opted in 409, Treasury empty 409, algod 503, duplicate 409, success.
   const alex = card(H_ALEX)

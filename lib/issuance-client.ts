@@ -8,6 +8,11 @@
  *   GET  /api/badge-requests/:id              one issuance, with fresh unsigned txns while seal_queued
  *   POST /api/badge-requests/:id/sealed       record the txId of the human-signed seal group
  *   POST /api/badge-requests/:id/release      set aside an unsigned seal group so the request can be approved again
+ *   POST /api/auth/treasury/challenge         start a campus Treasury sign-in with Badge Manager iOS (QR + deep link)
+ *   GET  /api/auth/treasury/status?sid=       poll it; sets the mc_treasury_auth cookie once verified
+ *
+ * Approve and Record seal need a Treasury sign-in for the campus (any admin role); without one the
+ * server answers 403 "Sign in with Badge Manager iOS as the campus Treasury".
  *
  * The seal group is [0] axfer of 1 mC Token to the student with the seal note (a clawback-authority
  * transfer when the student's holding is already frozen), [1] afrz of the student's holding.
@@ -56,6 +61,8 @@ export interface IssuanceRecordView {
   /** Base64 msgpack unsigned txns in group order, or null when algod could not be reached. */
   unsignedTxns?: string[] | null
   notice?: string
+  /** True when the unsigned group is withheld until a Treasury sign-in for the campus. */
+  treasuryAuthRequired?: boolean
 }
 
 export interface BadgeRequestRow {
@@ -71,11 +78,20 @@ export interface BadgeRequestRow {
   issuance: { id: number; status: IssuanceStatus; asaId: number; courseId: number; sessionAsa: number; term: string; approvedAt: string } | null
 }
 
+export interface TreasuryAuthView {
+  /** True when this browser holds a valid Treasury sign-in for the campus. */
+  authorized: boolean
+  treasury: string | null
+  /** Why Approve and Record seal are disabled, or null when authorized. */
+  message: string | null
+}
+
 export interface BadgeRequestList {
   campusId: number
   mcTokenAsaId: number
   requests: BadgeRequestRow[]
   issuances: IssuanceRecordView[]
+  treasuryAuth?: TreasuryAuthView
 }
 
 export const issuanceUrls = {
@@ -86,6 +102,8 @@ export const issuanceUrls = {
   get: (id: number) => `/api/badge-requests/${id}`,
   sealed: (id: number) => `/api/badge-requests/${id}/sealed`,
   release: (id: number) => `/api/badge-requests/${id}/release`,
+  treasuryChallenge: "/api/auth/treasury/challenge",
+  treasuryStatus: (sid: string) => `/api/auth/treasury/status?sid=${encodeURIComponent(sid)}`,
 } as const
 
 export const GENERIC_ERROR_MESSAGE = "Something went wrong. Try again."
@@ -217,7 +235,7 @@ export function describeIssuanceError(error: unknown): { status: number | null; 
       title = "Sign in required (401)"
       break
     case 403:
-      title = "No write access to this campus (403)"
+      title = details.treasuryAuthRequired === true ? "Treasury sign-in required (403)" : "No write access to this campus (403)"
       break
     case 404:
       title = "Not found (404)"

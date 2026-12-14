@@ -1,6 +1,7 @@
 import { NextRequest } from 'next/server'
 import { academicMethodNotAllowed, academicRoute, optionalQueryFlag, readJson } from '@/lib/academic-api'
 import { describeCampusTreasury } from '@/lib/treasury'
+import { isDemoReadOnly } from '@/lib/demo-mode'
 
 export const runtime = 'nodejs'
 export const dynamic = 'force-dynamic'
@@ -12,7 +13,8 @@ export const dynamic = 'force-dynamic'
 export async function GET(request: NextRequest) {
   return academicRoute(request, async (repo) => {
     const campuses = await repo.listCampuses({ includeArchived: optionalQueryFlag(request, 'includeArchived') })
-    return campuses.map((c) => ({ ...c, treasury: describeCampusTreasury(c) }))
+    const treasuryReadOnly = isDemoReadOnly()
+    return campuses.map((c) => ({ ...c, treasury: describeCampusTreasury(c), treasuryReadOnly }))
   })
 }
 

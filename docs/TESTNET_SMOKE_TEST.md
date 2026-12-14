@@ -63,6 +63,10 @@ Requirements on Mac: macOS 14+ and Xcode 16+ (iOS 17 SDK; `mC Badge Manager` als
    - **Queue (mock mode):** open a request → **Record identity and wallet verified** → **Approve…** → confirm the two-step unsigned seal group (`[0] axfer` + `[1] afrz`) → test **Release unsigned seal group** or **Record seal** (once sealed, confirm release is no longer allowed).
    - **Settings:** note that mock data is the default until Institutional SSO lands; toggling **Use mock data** off with `MC_API_BASE_URL` set will hit the live API and receive `401` until SSO is available.
 
+4. **Treasury sign-in (needed before Approve and Record seal on the web):** Badge Manager iOS must hold the campus Treasury account on the phone. In the web dashboard, **Approve…** and **Record seal** stay disabled with "Sign in with Badge Manager iOS as the campus Treasury" until it signs in. You can do it right after Google sign-in (optional step, **Skip for now** to do it later) or from **Sign in as campus Treasury** on `/university-admin`: pick the campus if you see more than one, scan the QR with Badge Manager iOS (or open the deep link on the same phone), and approve. The browser enables the buttons once the status poll reports verified; the sign-in lasts 15 minutes, for this Google session and campus only, and ends early if the campus Treasury address changes. The phone signs only the sign-in message, never a transaction from the web. For a local Debug build the callback may be `http://192.0.2.10:3000` (or localhost); hosted runs use `https`.
+
+Google-only access (no Treasury sign-in) still covers campuses, courses, and viewing, recording and verifying badge requests.
+
 Use the `/university-admin` web dashboard (with your live admin session) for the live TestNet campus actions in Steps 4–6 below.
 
 ---
@@ -95,13 +99,14 @@ Use the `/university-admin` web dashboard (with your live admin session) for the
 In `badge-manager-arc-69` (`/university-admin`), signed in as an admin for that campus:
 
 1. Open the **Badge Requests** queue and locate the student's request.
-2. Click **Verify identity and wallet**.
-3. Click **Approve…**, choose an active course, enter a term (e.g. `2026-Fall`), a positive integer **Session ASA** id, and one or more SLO lines (keep concise so the ARC-69 JSON note stays within 1024 bytes), then click **Approve and queue seal group**.
-4. Click **Copy unsigned group** to copy the two base64 msgpack transactions:
+2. Click **Verify identity and wallet** (Google sign-in is enough).
+3. If the dashboard shows "Sign in with Badge Manager iOS as the campus Treasury", click **Sign in as campus Treasury** and complete the sign-in with Badge Manager iOS (Step 2b.4). Expected: the prompt is replaced by "Signed in as the campus Treasury" and **Approve…** and **Record seal** are enabled. Without it, approve and record seal answer `403`.
+4. Click **Approve…**, choose an active course, enter a term (e.g. `2026-Fall`), a positive integer **Session ASA** id, and one or more SLO lines (keep concise so the ARC-69 JSON note stays within 1024 bytes), then click **Approve and queue seal group**.
+5. Click **Copy unsigned group** to copy the two base64 msgpack transactions:
    - `[0]` plain `axfer`: 1 unit of ASA `773957514` from Treasury → student, carrying the `arc69` / `metabadge/1` seal note.
    - `[1]` `afrz`: freezes the student's ASA `773957514` holding (`frozen = true`).
-5. Sign and submit that atomic group on TestNet using the campus Treasury wallet (outside the app) and note the confirmed transaction id (`txId`).
-6. Back in `/university-admin`, paste the `txId` and click **Record seal**.
+6. Sign and submit that atomic group on TestNet using the campus Treasury wallet (outside the app) and note the confirmed transaction id (`txId`).
+7. Back in `/university-admin`, paste the `txId` and click **Record seal** (needs the Treasury sign-in; if 15 minutes have passed, sign in again).
    - Expected: status becomes `sealed` (if the indexer is still catching up, retry after a few seconds if you see `409` "not indexed yet").
    - Confirm the sealed metaBADGE cannot be released (`409`).
 

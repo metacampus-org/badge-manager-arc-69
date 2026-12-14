@@ -20,6 +20,12 @@ const blocked = [
   ['POST', '/api/badge-requests'],
   ['POST', '/api/badge-requests/verify'],
   ['POST', '/api/student/badge-requests'],
+  // Campus Treasury address: readable, never set in the demo.
+  ['PUT', '/api/admin/campuses/1/treasury'],
+  ['PATCH', '/api/admin/campuses/1/treasury'],
+  // Approve and Record seal stay blocked (Treasury sign-in or not).
+  ['POST', '/api/badge-requests/approve'],
+  ['POST', '/api/badge-requests/1/sealed'],
 ];
 const open = [
   ['GET', '/api/student/badge-requests'],
@@ -38,6 +44,11 @@ const open = [
   ['POST', '/api/students'],
   ['POST', '/api/students/import'],
   ['POST', '/api/treasury/seeds'],
+  ['GET', '/api/admin/campuses/1/treasury'],
+  // Treasury sign-in with Badge Manager iOS stays usable (in-memory sessions, no writes to storage).
+  ['POST', '/api/auth/treasury/challenge'],
+  ['POST', '/api/auth/treasury/callback'],
+  ['GET', '/api/auth/treasury/status'],
   // Google admin sign-in lives outside /api, so it needs no exemption.
   // GET /auth/logout is the confirm page; POST /auth/logout is the real sign-out.
   ['GET', '/auth/unauthorized'],

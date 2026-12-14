@@ -29,6 +29,7 @@ import {
   treasuryAddressForCampus,
 } from '../../lib/treasury'
 import { backendLabel, openTestDb, EXPECTED_SCHEMA_VERSION } from './test-db'
+import { isBlockedInReadOnly } from '../../lib/demo-mode'
 
 let failures = 0
 const ok = (cond: boolean, label: string, extra = '') => {
@@ -118,6 +119,28 @@ async function main() {
 
   const second = await repo.setCampusTreasury(north.id, { treasuryAddress: A2 }, 'other-admin@example.edu', 'testnet')
   ok(second.campus.treasuryAddress === A2 && second.change?.oldAddress === A1 && second.change?.newAddress === A2 && second.change?.changedBy === 'other-admin@example.edu', 'change writes an audit row with the old and new address and the actor')
+
+  // All-zero address (AAAA…Y5HFKQ) is a valid encoding but never a usable Treasury.
+  const ZERO = algosdk.encodeAddress(new Uint8Array(32))
+  await rejects(() => repo.setCampusTreasury(north.id, { treasuryAddress: ZERO }, 'admin@example.edu', 'testnet'), 400, 'the all-zero address → 400', 'treasuryAddress cannot be the all-zero address')
+  ok((await repo.getCampus(north.id)).treasuryAddress === A2, 'the all-zero refusal stored nothing')
+
+  // Non-canonical final character: algosdk.isValidAddress accepts it, the round-trip does not.
+  const B32 = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567'
+  const nonCanonical = A1.slice(0, -1) + B32[B32.indexOf(A1.slice(-1)) ^ 1]
+  ok(algosdk.encodeAddress(algosdk.decodeAddress(nonCanonical).publicKey) !== nonCanonical, 'fixture: the edited address does not round-trip', 'isValidAddress=' + algosdk.isValidAddress(nonCanonical))
+  await rejects(() => repo.setCampusTreasury(north.id, { treasuryAddress: nonCanonical }, 'admin@example.edu', 'testnet'), 400, 'a non-canonical address (final base32 character) → 400', /canonical|valid Algorand address/)
+  ok((await repo.getCampus(north.id)).treasuryAddress === A2 && (await repo.listCampusTreasuryHistory(north.id)).length === 2, 'the non-canonical refusal stored nothing')
+
+  // Concurrent saves: each audit row records the address it actually replaced (read inside the transaction).
+  {
+    const conc = await repo.createCampus({ name: 'Concurrent Campus', code: 'CNC' })
+    const addrs = [addr(51), addr(52), addr(53), addr(54), addr(55), addr(56)]
+    await Promise.all(addrs.map((a, i) => repo.setCampusTreasury(conc.id, { treasuryAddress: a }, 'admin' + i + '@example.edu', 'testnet')))
+    const hist = (await repo.listCampusTreasuryHistory(conc.id)).slice().reverse()
+    const chained = hist.length === addrs.length && hist[0].oldAddress === null && hist.every((h, i) => i === 0 || h.oldAddress === hist[i - 1].newAddress)
+    ok(chained && (await repo.getCampus(conc.id)).treasuryAddress === hist[hist.length - 1].newAddress, 'concurrent saves: six rows, each old address is the previous new address, and the last one is in use', hist.map((h) => (h.oldAddress ?? 'null').slice(0, 4) + '>' + h.newAddress.slice(0, 4)).join(' '))
+  }
   const hist = await repo.listCampusTreasuryHistory(north.id)
   ok(hist.length === 2 && hist[0].newAddress === A2 && hist[1].newAddress === A1, 'history lists both changes, newest first')
   ok(typeof hist[0].id === 'number' && typeof hist[0].campusId === 'number', 'history ids are numbers on this backend')
@@ -311,6 +334,25 @@ async function routeChecks() {
     ok(r.status === 405, 'route: DELETE Treasury → 405 (deleting is not permitted)', String(r.status))
     r = await call(DELETE as any, 'DELETE', id, null)
     ok(r.status === 401, 'route: DELETE Treasury without a session → 401', String(r.status))
+
+    // Read-only demo: the Treasury address stays readable but cannot be set (route guard + middleware rule).
+    ok(isBlockedInReadOnly('/api/admin/campuses/' + id + '/treasury', 'PUT') && isBlockedInReadOnly('/api/admin/campuses/' + id + '/treasury/', 'PATCH'), 'demo mode: middleware blocks PUT and PATCH on /api/admin/campuses/:id/treasury')
+    ok(!isBlockedInReadOnly('/api/admin/campuses/' + id + '/treasury', 'GET') && !isBlockedInReadOnly('/api/admin/campuses/' + id, 'PATCH') && !isBlockedInReadOnly('/api/admin/campuses', 'POST'), 'demo mode: Treasury GET and the rest of the campus catalog stay open')
+    ok(!isBlockedInReadOnly('/api/auth/treasury/challenge', 'POST') && !isBlockedInReadOnly('/api/auth/treasury/callback', 'POST') && isBlockedInReadOnly('/api/badge-requests/approve', 'POST') && isBlockedInReadOnly('/api/badge-requests/1/sealed', 'POST'), 'demo mode: Treasury sign-in stays open; Approve and Record seal stay blocked')
+    process.env.DEMO_READ_ONLY = 'true'
+    try {
+      r = await call(PUT as Handler, 'PUT', id, SUPER, { treasuryAddress: A2 })
+      ok(r.status === 503 && r.body.readOnly === true, 'route: PUT in the read-only demo → 503 readOnly (route guard)', String(r.status))
+      r = await call(PUT as Handler, 'PATCH', id, SUPER, { treasuryAddress: A2 })
+      ok(r.status === 503 && r.body.readOnly === true, 'route: PATCH in the read-only demo → 503 readOnly (route guard)', String(r.status))
+      r = await call(GET as Handler, 'GET', id, SUPER)
+      ok(r.status === 200 && r.body.data.address === A1 && r.body.data.canEdit === false && r.body.data.readOnly === true && r.body.data.history.length === 1, 'route: GET in the read-only demo → 200, canEdit false, readOnly true, no audit row added', String(r.status))
+    } finally {
+      delete process.env.DEMO_READ_ONLY
+    }
+
+    r = await call(PUT as Handler, 'PUT', id, SUPER, { treasuryAddress: algosdk.encodeAddress(new Uint8Array(32)) })
+    ok(r.status === 400 && /all-zero/.test(r.body.error ?? ''), 'route: PUT the all-zero address → 400', String(r.status))
 
     process.env.ALGORAND_NETWORK = 'mainnet'
     r = await call(PUT as Handler, 'PUT', id, SUPER, { treasuryAddress: A2 })

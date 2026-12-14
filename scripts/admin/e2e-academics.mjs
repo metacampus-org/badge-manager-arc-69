@@ -103,6 +103,9 @@ async function startServer(extraEnv = {}) {
       SUPER_ADMIN_EMAIL_ALLOWLIST: "admin@example.edu",
       ADMIN_CAMPUS_SCOPES: "advisor@example.edu:NTH",
       DEMO_READ_ONLY: "",
+      MC_WALLET_CALLBACK_BASE_URL: BASE,
+      CAMPUS_TREASURY_ADDRESSES: "",
+      NEXT_PUBLIC_CAMPUS_TREASURY_ADDRESS: "",
       ...extraEnv,
     },
     stdio: ["ignore", "pipe", "pipe"],
@@ -162,7 +165,7 @@ async function call(method, url, { body, token = TOKEN, cookie, raw } = {}) {
     const text = await r.text()
     let json = {}
     try { json = text ? JSON.parse(text) : {} } catch { json = { text } }
-    return { status: r.status, json, data: json.data }
+    return { status: r.status, json, data: json.data, headers: r.headers }
   }
 }
 
@@ -307,7 +310,8 @@ try {
   ok((await call("POST", "/api/badge-requests/approve", { token: null, body: {} })).status === 401, "POST /api/badge-requests/approve without session → 401")
   ok((await call("DELETE", "/api/badge-requests")).status === 405, "DELETE /api/badge-requests → 405")
   ok((await call("DELETE", "/api/badge-requests/1")).status === 405, "DELETE /api/badge-requests/:id → 405")
-  ok((await call("POST", "/api/badge-requests/approve", { body: { campusId: 1, requestHash: "bad" } })).status === 400, "approve with a bad hash → 400")
+  const approveNoTreasury = await call("POST", "/api/badge-requests/approve", { body: { campusId: north.data.id, requestHash: "bad" } })
+  ok(approveNoTreasury.status === 409 && approveNoTreasury.json.error === "Treasury not configured — super admin can set it in Campuses", "approve before the campus has a Treasury → 409 not configured (the 400 for a bad hash is checked below with a Treasury sign-in)", String(approveNoTreasury.status))
   ok((await call("POST", "/api/badge-requests/1/sealed", { token: null, body: {} })).status === 401, "POST /api/badge-requests/:id/sealed without session → 401")
   ok((await call("DELETE", "/api/badge-requests/1/sealed")).status === 405, "DELETE /api/badge-requests/:id/sealed → 405")
   ok((await call("POST", "/api/badge-requests/1/sealed", { body: { txId: "x" } })).status === 404, "sealed on an unknown issuance → 404")
@@ -358,6 +362,34 @@ try {
   ok((await call("GET", `/api/admin/campuses/${south.data.id}/treasury`, { token: ADVISOR })).status === 403, "university admin GET another campus Treasury → 403")
   ok((await call("DELETE", tPath)).status === 405, "DELETE campus Treasury → 405")
   ok((await call("PATCH", `/api/admin/campuses/${north.data.id}`, { body: { treasuryAddress: TREASURY_A } })).status === 400, "campus PATCH cannot carry treasuryAddress → 400")
+  ok((await call("PUT", tPath, { body: { treasuryAddress: algosdk.encodeAddress(new Uint8Array(32)) } })).status === 400, "super admin PUT the all-zero Treasury address → 400")
+
+  // Campus Treasury sign-in with Badge Manager iOS gates Approve and Record seal (any admin role).
+  const PROMPT = "Sign in with Badge Manager iOS as the campus Treasury"
+  const approveNoAuth = await call("POST", "/api/badge-requests/approve", { body: { campusId: north.data.id, requestHash: "bad" } })
+  ok(approveNoAuth.status === 403 && approveNoAuth.json.error === PROMPT && approveNoAuth.json.treasuryAuthRequired === true, "approve without a Treasury sign-in → 403 with the prompt", String(approveNoAuth.status))
+  const advisorNoAuth = await call("POST", "/api/badge-requests/approve", { token: ADVISOR, body: { campusId: north.data.id, requestHash: "bad" } })
+  ok(advisorNoAuth.status === 403 && advisorNoAuth.json.error === PROMPT, "university admin approve without a Treasury sign-in → 403 with the prompt", String(advisorNoAuth.status))
+  ok((await call("POST", "/api/auth/treasury/challenge", { token: null, body: { campusId: north.data.id } })).status === 401, "Treasury challenge without session → 401")
+  const southChallenge = await call("POST", "/api/auth/treasury/challenge", { body: { campusId: south.data.id } })
+  ok(southChallenge.status === 409 && southChallenge.json.error === "Treasury not configured — super admin can set it in Campuses", "Treasury challenge for a campus with no Treasury → 409 not configured", String(southChallenge.status))
+  ok((await call("GET", "/api/auth/treasury/status?sid=x", { token: null })).status === 401, "Treasury status without session → 401")
+  ok((await call("POST", "/api/auth/treasury/callback", { token: null, raw: "not json" })).status === 400, "Treasury callback with a bad body → 400")
+  // Throwaway Treasury key, generated in memory only, so this test can play Badge Manager iOS.
+  const tAcct = algosdk.generateAccount()
+  const T_ADDR = tAcct.addr.toString()
+  ok((await call("PUT", tPath, { body: { treasuryAddress: T_ADDR } })).status === 200, "super admin sets a new campus Treasury for the sign-in check")
+  const ch = await call("POST", "/api/auth/treasury/challenge", { body: { campusId: north.data.id } })
+  ok(ch.status === 200 && /^[0-9a-f]{32}$/.test(ch.json.sid) && /^[0-9a-f]{48}$/.test(ch.json.nonce) && ch.json.treasury === T_ADDR && ch.json.deepLink.startsWith("mcbadgemanager://treasury-auth?v=1&"), "Treasury challenge → 200 with sid, nonce and the deep link", String(ch.status))
+  const tMessage = ["metaCAMPUS Treasury sign-in v1", `origin: ${BASE}`, `campus: ${north.data.id}`, `treasury: ${T_ADDR}`, "network: testnet", `session: ${ch.json.sid}`, `nonce: ${ch.json.nonce}`].join(String.fromCharCode(10))
+  const tSig = Buffer.from(algosdk.signBytes(new TextEncoder().encode(tMessage), tAcct.sk)).toString("base64")
+  const cb = await call("POST", "/api/auth/treasury/callback", { token: null, body: { v: 1, sid: ch.json.sid, nonce: ch.json.nonce, address: T_ADDR, signature: tSig } })
+  ok(cb.status === 200 && cb.json.ok === true, "Treasury callback with the signed challenge → 200 { ok: true }", String(cb.status))
+  const tStatus = await call("GET", `/api/auth/treasury/status?sid=${ch.json.sid}`)
+  const tCookie = ((tStatus.headers.get("set-cookie") || "").match(/mc_treasury_auth=[^;]+/) || [])[0]
+  ok(tStatus.status === 200 && tStatus.json.status === "verified" && !!tCookie, "Treasury status → verified and sets mc_treasury_auth")
+  ok((await call("POST", "/api/badge-requests/approve", { cookie: tCookie, body: { campusId: north.data.id, requestHash: "bad" } })).status === 400, "approve with a Treasury sign-in and a bad hash → 400")
+  ok((await call("POST", "/api/badge-requests/approve", { token: ADVISOR, cookie: tCookie, body: { campusId: north.data.id, requestHash: "bad" } })).status === 403, "another admin's Treasury cookie → 403")
 
   run1Counts = {
     campuses: (await call("GET", "/api/admin/campuses")).data.length,
@@ -423,6 +455,21 @@ try {
   ok(blockedMint.status === 503 && blockedMint.json.readOnly === true, "DEMO_READ_ONLY=true still blocks POST /api/blockchain/mint-badge → 503")
   const blockedSave = await call("POST", "/api/storage/save", { body: {} })
   ok(blockedSave.status === 503 && blockedSave.json.readOnly === true, "DEMO_READ_ONLY=true still blocks POST /api/storage/save → 503")
+  const roTPath = `/api/admin/campuses/1/treasury`
+  const roHistBefore = (await call("GET", roTPath)).data?.history?.length
+  const roPut = await call("PUT", roTPath, { body: { treasuryAddress: algosdk.encodeAddress(new Uint8Array(32).fill(9)) } })
+  ok(roPut.status === 503 && roPut.json.readOnly === true, "DEMO_READ_ONLY=true blocks PUT campus Treasury → 503", String(roPut.status))
+  const roPatch = await call("PATCH", roTPath, { body: { treasuryAddress: algosdk.encodeAddress(new Uint8Array(32).fill(9)) } })
+  ok(roPatch.status === 503 && roPatch.json.readOnly === true, "DEMO_READ_ONLY=true blocks PATCH campus Treasury → 503", String(roPatch.status))
+  const roGet = await call("GET", roTPath)
+  ok(roGet.status === 200 && roGet.data.canEdit === false && roGet.data.readOnly === true && roGet.data.history.length === roHistBefore, "DEMO_READ_ONLY=true keeps GET campus Treasury readable (canEdit false), no audit row added", String(roGet.status))
+  ok((await call("GET", "/api/admin/campuses")).data.every((c) => c.treasuryReadOnly === true), "DEMO_READ_ONLY=true: campus rows say the Treasury is read-only (the Set Treasury control is hidden)")
+  const roChallenge = await call("POST", "/api/auth/treasury/challenge", { body: { campusId: 1 } })
+  ok(roChallenge.status === 200 && !roChallenge.json.readOnly, "DEMO_READ_ONLY=true keeps the Treasury sign-in challenge usable", String(roChallenge.status))
+  const roStatus = await call("GET", `/api/auth/treasury/status?sid=${roChallenge.json.sid}`)
+  ok(roStatus.status === 200 && roStatus.json.status === "pending", "DEMO_READ_ONLY=true keeps the Treasury sign-in status usable")
+  const roCb = await call("POST", "/api/auth/treasury/callback", { token: null, body: { v: 1, sid: roChallenge.json.sid, nonce: "0", address: "x", signature: "x" } })
+  ok(roCb.status === 401 && !roCb.json.readOnly, "DEMO_READ_ONLY=true keeps the Treasury sign-in callback usable (nonce mismatch → 401, not 503)", String(roCb.status))
 } finally {
   await stopServer(server)
 }

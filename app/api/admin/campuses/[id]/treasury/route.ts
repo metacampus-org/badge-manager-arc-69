@@ -1,10 +1,11 @@
-import { NextRequest } from 'next/server'
+import { NextRequest, NextResponse } from 'next/server'
 import { academicMethodNotAllowed, academicRoute, readJson } from '@/lib/academic-api'
 import { AcademicError, parseId } from '@/lib/academic-structure'
 import { CAMPUS_TREASURY_SUPER_ADMIN_ONLY } from '@/lib/admin-campus-scope'
 import { getConfiguredNetwork } from '@/lib/algorand-network'
 import { assertNotMainnet } from '@/lib/issuance-network'
 import { describeCampusTreasury } from '@/lib/treasury'
+import { DEMO_READ_ONLY_MESSAGE, isDemoReadOnly } from '@/lib/demo-mode'
 
 export const runtime = 'nodejs'
 export const dynamic = 'force-dynamic'
@@ -25,7 +26,8 @@ export async function GET(request: NextRequest, { params }: Ctx) {
       campusId: campus.id,
       storedAddress: campus.treasuryAddress ?? null,
       ...describeCampusTreasury(campus),
-      canEdit: session.isSuperAdmin === true,
+      canEdit: session.isSuperAdmin === true && !isDemoReadOnly(),
+      readOnly: isDemoReadOnly(),
       network: getConfiguredNetwork() || 'testnet',
       history: await repo.listCampusTreasuryHistory(campus.id),
     }
@@ -37,8 +39,15 @@ export async function GET(request: NextRequest, { params }: Ctx) {
  * 401 without an admin session, 403 for a university admin, 400 for an invalid address,
  * 409 on MainNet or an archived campus. Each set or change writes one audit row (old and new
  * address, actor). Stores the address only; the app never signs, holds keys or submits.
+ * DEMO_READ_ONLY=true → 503 (middleware blocks it too; this guard keeps it blocked on its own).
  */
 export async function PUT(request: NextRequest, { params }: Ctx) {
+  if (isDemoReadOnly()) {
+    return NextResponse.json(
+      { success: false, readOnly: true, error: DEMO_READ_ONLY_MESSAGE },
+      { status: 503, headers: { 'Retry-After': '86400' } }
+    )
+  }
   const { id } = await params
   return academicRoute(request, async (repo, session) => {
     if (session.isSuperAdmin !== true) throw new AcademicError(403, CAMPUS_TREASURY_SUPER_ADMIN_ONLY)

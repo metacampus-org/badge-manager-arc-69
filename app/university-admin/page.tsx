@@ -11,6 +11,8 @@ import { Textarea } from "@/components/ui/textarea"
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert"
 import { AlertTriangle, Award, BookOpen, CheckCircle, Clock, Copy, Hash, Landmark, Lock, Plus, RefreshCw, Search, ShieldCheck, Undo2, Users } from "lucide-react"
 import { useToast } from "@/hooks/use-toast"
+import { TreasurySignInDialog } from "@/components/treasury-sign-in"
+import { TREASURY_AUTH_REQUIRED_MESSAGE } from "@/lib/treasury-messages"
 import {
   type BadgeRequestList,
   type BadgeRequestRow,
@@ -133,6 +135,7 @@ export default function AdminDashboard() {
   const [students, setStudents] = useState<StudentOpt[]>([])
   const [newRequest, setNewRequest] = useState<NewRequestDraft>(EMPTY_NEW_REQUEST)
   const [newRequestError, setNewRequestError] = useState<ErrorView | null>(null)
+  const [treasuryDialogOpen, setTreasuryDialogOpen] = useState(false)
 
   const setError = (key: string, e: unknown) => {
     const view = e === null ? undefined : describeIssuanceError(e)
@@ -157,6 +160,19 @@ export default function AdminDashboard() {
       setLoading(false)
     }
   }, [])
+
+  // Approve and Record seal need a Treasury sign-in (Badge Manager iOS) for this campus; the server enforces it.
+  const treasuryAuthorized = queue?.treasuryAuth?.authorized === true
+  const treasuryPrompt = queue?.treasuryAuth?.message || TREASURY_AUTH_REQUIRED_MESSAGE
+  const onTreasuryVerified = (id: number) => {
+    setTimeout(() => {
+      setTreasuryDialogOpen(false)
+      setCampusId(id)
+      setErrors({})
+      setDetails({})
+      void loadQueue(id)
+    }, 900)
+  }
 
   useEffect(() => {
     if (!adminSession.authenticated) return
@@ -440,6 +456,32 @@ export default function AdminDashboard() {
           </Button>
         </div>
 
+        {queue && !treasuryAuthorized && (
+          <Alert className="mb-6" data-testid="treasury-auth-prompt">
+            <Landmark className="h-4 w-4" />
+            <AlertTitle>Treasury sign-in needed to Approve and Record seal</AlertTitle>
+            <AlertDescription className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
+              <span>{treasuryPrompt}. Viewing and verifying requests needs only Google sign-in.</span>
+              <Button size="sm" onClick={() => setTreasuryDialogOpen(true)} disabled={!adminSession.authenticated}>
+                <ShieldCheck className="mr-2 h-4 w-4" /> Sign in as campus Treasury
+              </Button>
+            </AlertDescription>
+          </Alert>
+        )}
+        {queue && treasuryAuthorized && (
+          <p className="mb-6 flex items-center gap-2 text-sm text-green-700" data-testid="treasury-auth-ok">
+            <ShieldCheck className="h-4 w-4" /> Signed in as the campus Treasury
+            {queue.treasuryAuth?.treasury ? <span className="font-mono"> {short(queue.treasuryAuth.treasury)}</span> : null}
+          </p>
+        )}
+        <TreasurySignInDialog
+          open={treasuryDialogOpen}
+          onOpenChange={setTreasuryDialogOpen}
+          campuses={campuses.map((c) => ({ id: c.id, name: c.name, code: c.code }))}
+          initialCampusId={campusId}
+          onVerified={onTreasuryVerified}
+        />
+
         <div className="grid md:grid-cols-2 lg:grid-cols-4 gap-6 mb-8">
           {[
             { label: "Awaiting approval", value: stats.awaiting, icon: Clock, id: "awaiting" },
@@ -641,8 +683,14 @@ export default function AdminDashboard() {
                           {stage === "awaiting" && (
                             <Button
                               onClick={() => setOpenForm(openForm === row.requestHash ? null : row.requestHash)}
-                              disabled={isBusy || !adminSession.authenticated || !canApprove(row)}
-                              title={canApprove(row) ? undefined : "The student must be active and still linked to this wallet"}
+                              disabled={isBusy || !adminSession.authenticated || !canApprove(row) || !treasuryAuthorized}
+                              title={
+                                !treasuryAuthorized
+                                  ? treasuryPrompt
+                                  : canApprove(row)
+                                    ? undefined
+                                    : "The student must be active and still linked to this wallet"
+                              }
                             >
                               {openForm === row.requestHash ? "Cancel" : "Approve…"}
                             </Button>
@@ -704,7 +752,7 @@ export default function AdminDashboard() {
                             <Textarea aria-label="SLOs" value={d.slo} onChange={(e) => updateDraft(row.requestHash, { slo: e.target.value })} />
                           </label>
                           <div className="flex items-end">
-                            <Button type="submit" disabled={isBusy}>
+                            <Button type="submit" disabled={isBusy || !treasuryAuthorized} title={treasuryAuthorized ? undefined : treasuryPrompt}>
                               {isBusy ? "Approving…" : "Approve and queue seal group"}
                             </Button>
                           </div>
@@ -729,10 +777,15 @@ export default function AdminDashboard() {
                               value={sealInputs[row.requestHash] ?? ""}
                               onChange={(e) => setSealInputs((prev) => ({ ...prev, [row.requestHash]: e.target.value }))}
                             />
-                            <Button type="submit" disabled={isBusy}>
+                            <Button type="submit" disabled={isBusy || !treasuryAuthorized} title={treasuryAuthorized ? undefined : treasuryPrompt}>
                               Record seal
                             </Button>
                           </form>
+                          {!treasuryAuthorized && (
+                            <p className="text-xs text-amber-700" data-testid="seal-treasury-prompt">
+                              {treasuryPrompt} to Record seal.
+                            </p>
+                          )}
                         </div>
                       )}
 

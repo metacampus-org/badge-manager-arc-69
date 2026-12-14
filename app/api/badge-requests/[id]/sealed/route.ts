@@ -5,6 +5,7 @@ import { assertCampusIdAccess, studentMethodNotAllowed, studentRoute } from '@/l
 import { getBadgeIssuanceStore } from '@/lib/storage'
 import { recordSealedIssuance } from '@/lib/badge-issuance'
 import { chainSealGroupReader } from '@/lib/badge-request-server'
+import { requireTreasuryAuthForCampusId } from '@/lib/treasury-auth'
 
 export const runtime = 'nodejs'
 export const dynamic = 'force-dynamic'
@@ -17,7 +18,8 @@ type Ctx = { params: Promise<{ id: string }> }
  * When the indexer is reachable, the txId must be a confirmed group of
  * [axfer 1 mC Token from the issuer to the student with the seal note, afrz frozen].
  * A mismatch is 409. If the node is unreachable, the seal is recorded as not chain-verified,
- * with a notice. Idempotent for the same txId, 409 for a different one. Does not sign or send.
+ * with a notice. Requires a Treasury sign-in from Badge Manager iOS for the issuance's campus, for
+ * every admin role (403 without it). Idempotent for the same txId, 409 for a different one. Does not sign or send.
  */
 export async function POST(request: NextRequest, { params }: Ctx) {
   const { id } = await params
@@ -25,6 +27,7 @@ export async function POST(request: NextRequest, { params }: Ctx) {
     const repo = getBadgeIssuanceStore()
     const existing = await repo.get(parseId(id))
     await assertCampusIdAccess(session, existing.campusId, 'write access')
+    await requireTreasuryAuthForCampusId(request, existing.campusId)
     const body = await readJson(request)
     if (!body || typeof body !== 'object' || Array.isArray(body)) {
       throw new AcademicError(400, 'Request body must be a JSON object')

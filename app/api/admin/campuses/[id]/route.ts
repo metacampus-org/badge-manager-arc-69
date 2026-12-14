@@ -2,6 +2,7 @@ import { NextRequest } from 'next/server'
 import { academicMethodNotAllowed, academicRoute, readJson } from '@/lib/academic-api'
 import { parseId } from '@/lib/academic-structure'
 import { describeCampusTreasury } from '@/lib/treasury'
+import { isDemoReadOnly } from '@/lib/demo-mode'
 
 export const runtime = 'nodejs'
 export const dynamic = 'force-dynamic'
@@ -13,7 +14,7 @@ export async function GET(request: NextRequest, { params }: Ctx) {
   const { id } = await params
   return academicRoute(request, async (repo) => {
     const campus = await repo.getCampus(parseId(id))
-    return { ...campus, treasury: describeCampusTreasury(campus) }
+    return { ...campus, treasury: describeCampusTreasury(campus), treasuryReadOnly: isDemoReadOnly() }
   })
 }
 
