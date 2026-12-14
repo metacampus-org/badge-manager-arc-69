@@ -6,7 +6,7 @@ End-to-end TestNet smoke test for George and Charles covering the two Xcode iOS 
 
 | Repo | Branch | Commit |
 | --- | --- | --- |
-| `metacampus-org/badge-manager-arc-69` | `master` | `eebcb85a` |
+| `metacampus-org/badge-manager-arc-69` | `master` | `0.1.7` (`bda706a6` or later) |
 | `metacampus-org/mC-Badge-Manager-iOS-Application` | `main` | `c89d36854eb3f2999942261c5bd125a3e4da08d8` |
 | `metacampus-org/mC-Wallet-iOS-Application` | `main` | `657258e4` |
 
@@ -20,7 +20,7 @@ End-to-end TestNet smoke test for George and Charles covering the two Xcode iOS 
 
 ---
 
-## 1. Prepare `badge-manager-arc-69` (`eebcb85a`)
+## 1. Prepare `badge-manager-arc-69` (0.1.7, `bda706a6` or later)
 
 Run `badge-manager-arc-69` either on a hosted TestNet deployment or locally on your Mac (`npm ci && npm run dev`, reachable from the iPhone or Simulator on your LAN, e.g. `http://192.0.2.10:3000`).
 
@@ -159,6 +159,6 @@ With the student's ASA `773957514` holding already frozen:
 
 - [ ] Both Xcode builds (`mC Wallet` `657258e4` and `mC Badge Manager` `c89d3685`) compile and launch cleanly on TestNet.
 - [ ] Student opts in to ASA `773957514` in `mC Wallet` with Keychain signing.
-- [ ] Student signs in with `mC Wallet` and files an off-chain request against `badge-manager-arc-69` (`eebcb85a`).
+- [ ] Student signs in with `mC Wallet` and files an off-chain request against `badge-manager-arc-69` (0.1.7).
 - [ ] First metaBADGE seals via `[0] axfer` + `[1] afrz`, indexer reports `amount: 1` and `is-frozen: true`, and `mC Wallet` displays the sealed metaBADGE and sealed-holding footer.
 - [ ] Second metaBADGE seals via Treasury clawback-authority `[0] axfer` (`assetSender` = Treasury) + `[1] afrz` without unfreezing, indexer reports `amount: 2` and `is-frozen: true`, and both metaBADGES appear in `mC Wallet`.
