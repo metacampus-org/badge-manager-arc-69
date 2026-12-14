@@ -1,6 +1,6 @@
 import { NextResponse } from 'next/server'
 import type { NextRequest } from 'next/server'
-import { rateLimit, clientKey } from '@/lib/rate-limit'
+import { rateLimit, clientKey, apiRateLimitPolicy } from '@/lib/rate-limit'
 import { useExpressAuthProxy, verifyAdminFromRequestParts } from '@/lib/admin-session-token'
 import { sanitizeReturnTo } from '@/lib/admin-google-auth'
 import { DEMO_READ_ONLY_MESSAGE, isBlockedInReadOnly, isDemoReadOnly } from '@/lib/demo-mode'
@@ -84,22 +84,10 @@ export async function middleware(request: NextRequest) {
 
   // Rate-limit API routes
   if (pathname.startsWith('/api/')) {
-    const key = clientKey(request)
-    const isPrivileged =
-      pathname.startsWith('/api/approve-university') ||
-      pathname.startsWith('/api/reject-university') ||
-      pathname.startsWith('/api/university-signups') ||
-      pathname.startsWith('/api/storage/') ||
-      pathname.startsWith('/api/update-transcript') ||
-      pathname.startsWith('/api/blockchain/approve-badge') ||
-      pathname.startsWith('/api/blockchain/mint-badge') ||
-      (pathname.startsWith('/api/auth/') &&
-        // The browser polls mC Wallet and Treasury sign-in status every few seconds; keep those on the general limit.
-        !(pathname === '/api/auth/mc-wallet/session' && request.method === 'GET') &&
-        !(pathname === '/api/auth/treasury/status' && request.method === 'GET'))
-
-    const limit = isPrivileged ? 20 : 60
-    const result = rateLimit(key, limit, 60_000)
+    const policy = apiRateLimitPolicy(pathname, request.method)
+    const ip = clientKey(request)
+    const key = policy.bucket ? policy.bucket + ':' + ip : ip
+    const result = rateLimit(key, policy.limit, 60_000)
 
     if (!result.allowed) {
       return NextResponse.json(

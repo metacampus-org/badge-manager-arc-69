@@ -7,6 +7,7 @@ import type { CatalogStore } from './types'
 import type { StudentStore } from './student-types'
 import { BadgeIssuanceRepo } from '../badge-issuance'
 import { BadgeRequestRepo } from '../badge-requests'
+import { TreasuryAuthSessionRepo } from '../treasury-auth-store'
 import { UniversityRecordsRepo } from '../university-records'
 import { databaseUrlFromEnv, getPostgresSqlDb } from './postgres'
 
@@ -119,6 +120,22 @@ export function getBadgeRequestStore(): BadgeRequestRepo {
 
 export function resetBadgeRequestStoreForTests(): void {
   badgeRequestStore = null
+}
+
+// Pending campus Treasury sign-ins. Same backend choice; kept in the database so any instance can complete one.
+export { TreasuryAuthSessionRepo } from '../treasury-auth-store'
+let treasuryAuthStore: TreasuryAuthSessionRepo | null = null
+
+export function getTreasuryAuthStore(): TreasuryAuthSessionRepo {
+  if (!treasuryAuthStore) {
+    const url = databaseUrlFromEnv()
+    treasuryAuthStore = url ? new TreasuryAuthSessionRepo(getPostgresSqlDb(url)) : getSQLiteService().getTreasuryAuthRepo()
+  }
+  return treasuryAuthStore
+}
+
+export function resetTreasuryAuthStoreForTests(): void {
+  treasuryAuthStore = null
 }
 
 // University sign-ups and transcripts. Same backend choice: Postgres (shared Neon pool) when DATABASE_URL is set.

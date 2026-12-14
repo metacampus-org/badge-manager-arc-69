@@ -5,7 +5,7 @@
  * Starts `next start` itself (run `npm run build` first) against a COPY of an
  * old-schema SQLite database, then checks:
  *   - migration: the copy gains campuses/departments/courses/students and
- *     archivedAt, badge_requests, badge_issuances, campus Treasury address + history (user_version 7); existing transcripts / university_signups survive
+ *     archivedAt, badge_requests, badge_issuances, campus Treasury address + history (user_version 8); existing transcripts / university_signups survive
  *   - the 401 guard on /api/admin/* (no session, bad signature, expired token)
  *   - CRUD + archive/unarchive, filters, includeArchived, and DELETE → 405
  *   - student import/create/link, treasury seed queue, campus-scoped 403s
@@ -403,7 +403,7 @@ try {
 // Migration result on the copy
 const after = snapshot(dbCopy)
 ok(["campuses", "departments", "courses", "students", "treasury_seeds", "badge_requests", "badge_issuances"].every((t) => after.tables.includes(t)), "copy gained catalog, students, treasury_seeds, badge_requests and badge_issuances tables")
-ok(after.version === 7, "PRAGMA user_version is 7 after migration", `${after.version}`)
+ok(after.version === 8, "PRAGMA user_version is 8 after migration", `${after.version}`)
 ok(JSON.stringify(after.transcripts) === JSON.stringify(before.transcripts) && after.transcripts.length >= 1, `existing transcripts row(s) unchanged (${after.transcripts.length})`)
 ok(JSON.stringify(after.signups) === JSON.stringify(before.signups) && after.signups.length >= 1, `existing university_signups row(s) unchanged (${after.signups.length})`)
 {
@@ -428,7 +428,7 @@ try {
   await stopServer(server)
 }
 const again = snapshot(dbCopy)
-ok(again.version === 7 && JSON.stringify(again.transcripts) === JSON.stringify(before.transcripts) && JSON.stringify(again.signups) === JSON.stringify(before.signups), "old rows still intact after second start")
+ok(again.version === 8 && JSON.stringify(again.transcripts) === JSON.stringify(before.transcripts) && JSON.stringify(again.signups) === JSON.stringify(before.signups), "old rows still intact after second start")
 
 // ---------------------------------------------------------------------------
 // Run 3: catalog writes stay open when DEMO_READ_ONLY=true

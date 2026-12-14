@@ -24,7 +24,7 @@ export async function GET(request: NextRequest) {
   if (!auth.ok) return auth.response
   try {
     const sid = request.nextUrl.searchParams.get('sid') || ''
-    const result = pollTreasuryAuth(sid, adminSessionIdFromRequest(request))
+    const result = await pollTreasuryAuth(sid, adminSessionIdFromRequest(request))
     if (result.status === 'unknown') {
       return NextResponse.json({ success: false, error: 'Unknown Treasury sign-in request' }, { status: 404, headers })
     }

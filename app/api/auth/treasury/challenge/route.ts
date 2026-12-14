@@ -31,7 +31,7 @@ export async function POST(request: NextRequest) {
     if (!adminSessionId) throw new AcademicError(401, 'Unauthorized')
     const campus = await getCatalogStore().getCampus(campusId)
     const origin = resolveCallbackBaseUrl()
-    const challenge = beginTreasuryAuth({ campus, adminSessionId, origin })
+    const challenge = await beginTreasuryAuth({ campus, adminSessionId, origin })
     treasuryAuthDevLog(
       `sign-in ${shortSid(challenge.sid)} started for campus ${campusId}; callback ${challenge.callback} (from ${callbackBaseUrlSource()})`
     )

@@ -43,12 +43,17 @@
  * env fallbacks) and the campus_treasury_history audit table (old and new address, actor, time,
  * network; ON DELETE RESTRICT). A new column and a new table: existing rows are not changed. Any
  * error rolls the whole migration back and the version stays as it was.
+ *
+ * Version 10 adds treasury_auth_sessions (sid primary key, nonce, campusId, treasury, origin,
+ * adminTokenHash, status pending | verified | collected, expiresAt, createdAt): the pending campus
+ * Treasury sign-ins, kept in the database so any serverless instance can complete one. A new table
+ * only; the same transaction rolls back on any error.
  */
 import type { PgSqlDb } from './sql-db'
 import { assertNoPendingEmailDuplicates } from '../university-records'
 
-/** schema_version.version on Postgres: 4 = catalog, students, issuances; 5 adds sign-ups and transcripts; 6 adds the pending-email unique index; 7 adds badge_requests and drops the per-ASA issuance unique; 8 adds open student-filed requests; 9 adds the campus Treasury address and its audit table. */
-export const POSTGRES_SCHEMA_VERSION = 9
+/** schema_version.version on Postgres: 4 = catalog, students, issuances; 5 adds sign-ups and transcripts; 6 adds the pending-email unique index; 7 adds badge_requests and drops the per-ASA issuance unique; 8 adds open student-filed requests; 9 adds the campus Treasury address and its audit table; 10 adds treasury_auth_sessions (pending campus Treasury sign-ins). */
+export const POSTGRES_SCHEMA_VERSION = 10
 
 /** One statement per entry (PGlite and the extended query protocol run one statement at a time). */
 export const POSTGRES_SCHEMA_STATEMENTS: readonly string[] = [
@@ -194,6 +199,19 @@ export const POSTGRES_SCHEMA_STATEMENTS: readonly string[] = [
     network TEXT NOT NULL
   )`,
   `CREATE INDEX IF NOT EXISTS idx_campus_treasury_history_campus ON campus_treasury_history(campusId)`,
+  // v10: pending campus Treasury sign-ins (treasury-auth-protocol-v1), shared by every instance.
+  `CREATE TABLE IF NOT EXISTS treasury_auth_sessions (
+    sid TEXT PRIMARY KEY,
+    nonce TEXT NOT NULL,
+    campusId INTEGER NOT NULL,
+    treasury TEXT NOT NULL,
+    origin TEXT NOT NULL,
+    adminTokenHash TEXT NOT NULL,
+    status TEXT NOT NULL CHECK (status IN ('pending', 'verified', 'collected')),
+    expiresAt TEXT NOT NULL,
+    createdAt TEXT NOT NULL
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_treasury_auth_sessions_expires ON treasury_auth_sessions(expiresAt)`,
   // University sign-ups and transcripts (same columns as SQLite; courses and verificationDocuments are JSON text).
   `CREATE TABLE IF NOT EXISTS transcripts (
     id SERIAL PRIMARY KEY,

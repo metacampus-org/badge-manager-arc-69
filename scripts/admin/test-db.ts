@@ -36,7 +36,7 @@ export interface TestDb {
   close(): Promise<void>
 }
 
-/** Schema version a fresh test DB records: SQLite PRAGMA user_version 7, Postgres schema_version 9 (both add the campus Treasury address and its audit table). */
+/** Schema version a fresh test DB records: SQLite PRAGMA user_version 8, Postgres schema_version 10 (both add treasury_auth_sessions on top of the campus Treasury address and its audit table). */
 export const EXPECTED_SCHEMA_VERSION: number = TEST_BACKEND === 'pglite' ? POSTGRES_SCHEMA_VERSION : ACADEMIC_SCHEMA_VERSION
 
 export function backendLabel(): string {
@@ -81,7 +81,7 @@ const CAMEL = new Map(
     'issuanceId', 'chainVerified', 'recordedAt', 'recordedBy', 'requestHash', 'courseId', 'sessionAsa', 'hashVerified',
     'noteJson', 'sealJson', 'approvedAt', 'approvedBy', 'sealTxId', 'sealedAt', 'sealedBy', 'sealChainVerified',
     'releasedAt', 'releasedBy', 'requestedAt', 'requestedBy', 'walletVerifiedAt', 'verifiedBy',
-    'treasuryAddress', 'oldAddress', 'newAddress', 'changedBy', 'changedAt',
+    'treasuryAddress', 'oldAddress', 'newAddress', 'changedBy', 'changedAt', 'adminTokenHash', 'expiresAt',
   ].map((c) => [c.toLowerCase(), c])
 )
 

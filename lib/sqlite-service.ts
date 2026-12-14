@@ -7,6 +7,7 @@ import { ensureAcademicSchema, AcademicStructureRepo } from './academic-structur
 import { StudentRecordsRepo } from './student-records';
 import { BadgeIssuanceRepo } from './badge-issuance';
 import { BadgeRequestRepo } from './badge-requests';
+import { TreasuryAuthSessionRepo } from './treasury-auth-store';
 
 export type { Course, TranscriptRecord, UniversitySignupRecord } from './university-records';
 
@@ -63,6 +64,11 @@ export class SQLiteService {
 
   getBadgeRequestRepo(): BadgeRequestRepo {
     return new BadgeRequestRepo(this.db);
+  }
+
+  /** Pending campus Treasury sign-ins (shared with every instance through the database). */
+  getTreasuryAuthRepo(): TreasuryAuthSessionRepo {
+    return new TreasuryAuthSessionRepo(this.db);
   }
 
   /** University sign-ups and transcripts (async; the same repo runs on Postgres when DATABASE_URL is set). */

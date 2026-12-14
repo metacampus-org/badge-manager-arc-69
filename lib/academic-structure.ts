@@ -46,8 +46,9 @@ import { isForeignKeyViolation, isUniqueViolation, toSqlDb, type SqlDb } from '.
  * unit of the same mC Token ASA). Existing rows are kept as they are. 6: badge_requests.studentFiled and
  * a partial unique index that allows one open student-filed request per wallet on a campus.
  * 7: campuses.treasuryAddress and the campus_treasury_history audit table.
+ * 8: treasury_auth_sessions (pending campus Treasury sign-ins kept in the database, not in memory).
  */
-export const ACADEMIC_SCHEMA_VERSION = 7
+export const ACADEMIC_SCHEMA_VERSION = 8
 
 const ACADEMIC_SCHEMA_SQL = `
   CREATE TABLE IF NOT EXISTS campuses (
@@ -242,6 +243,32 @@ function migrateCampusTreasury(db: Database.Database): void {
   }
 }
 
+/**
+ * v8: treasury_auth_sessions, the pending campus Treasury sign-ins (treasury-auth-protocol-v1). A new
+ * table only; no existing row changes. Runs inside the schema transaction; if the table is missing
+ * afterwards it throws, so the version is not bumped.
+ */
+function migrateTreasuryAuthSessions(db: Database.Database): void {
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS treasury_auth_sessions (
+      sid TEXT PRIMARY KEY,
+      nonce TEXT NOT NULL,
+      campusId INTEGER NOT NULL,
+      treasury TEXT NOT NULL,
+      origin TEXT NOT NULL,
+      adminTokenHash TEXT NOT NULL,
+      status TEXT NOT NULL CHECK (status IN ('pending', 'verified', 'collected')),
+      expiresAt TEXT NOT NULL,
+      createdAt TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_treasury_auth_sessions_expires ON treasury_auth_sessions(expiresAt);
+  `)
+  const present = db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'treasury_auth_sessions'").get()
+  if (!present || !tableHasColumn(db, 'treasury_auth_sessions', 'adminTokenHash')) {
+    throw new Error('Treasury sign-in migration failed: treasury_auth_sessions is missing after CREATE TABLE. No rows were changed.')
+  }
+}
+
 /** Idempotent migration: creates the academic, student and badge-issuance tables, adds archivedAt, and sets user_version to ACADEMIC_SCHEMA_VERSION. */
 export function ensureAcademicSchema(db: Database.Database): void {
   db.pragma('foreign_keys = ON')
@@ -360,6 +387,7 @@ export function ensureAcademicSchema(db: Database.Database): void {
     migrateBadgeIssuancesShape(db)
     migrateBadgeRequestsOpen(db)
     migrateCampusTreasury(db)
+    migrateTreasuryAuthSessions(db)
     if (current < ACADEMIC_SCHEMA_VERSION) {
       db.pragma(`user_version = ${ACADEMIC_SCHEMA_VERSION}`)
     }

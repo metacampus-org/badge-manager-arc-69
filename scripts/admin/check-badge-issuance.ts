@@ -107,8 +107,8 @@ async function main() {
   const t = await openTestDb(work)
   const db = t.db
   ok(
-    (await t.schemaVersion()) === EXPECTED_SCHEMA_VERSION && ACADEMIC_SCHEMA_VERSION === 7,
-    `schema is v${EXPECTED_SCHEMA_VERSION} on this backend (SQLite v7, Postgres v9)`
+    (await t.schemaVersion()) === EXPECTED_SCHEMA_VERSION && ACADEMIC_SCHEMA_VERSION === 8,
+    `schema is v${EXPECTED_SCHEMA_VERSION} on this backend (SQLite v8, Postgres v10)`
   )
   const tables = await t.tables()
   ok(tables.includes('badge_issuances') && tables.includes('badge_requests'), 'badge_requests and badge_issuances tables exist')
@@ -577,11 +577,11 @@ async function main() {
     ensureAcademicSchema(old)
     const idx = (old.prepare(`SELECT name FROM sqlite_master WHERE type = 'index'`).all() as Array<{ name: string }>).map((r) => r.name)
     const oldTables = (old.prepare(`SELECT name FROM sqlite_master WHERE type = 'table'`).all() as Array<{ name: string }>).map((r) => r.name)
-    ok(Number(old.pragma('user_version', { simple: true })) === 7, 'SQLite migration: user_version 4 → 7')
+    ok(Number(old.pragma('user_version', { simple: true })) === 8, 'SQLite migration: user_version 4 → 8')
     ok(!idx.includes('ux_badge_issuances_asa') && idx.includes('ux_badge_issuances_campus_request') && oldTables.includes('badge_requests'), 'SQLite migration: per-ASA unique dropped, badge_requests added, request unique kept')
     ok((old.prepare(`SELECT COUNT(*) AS n FROM badge_issuances`).get() as { n: number }).n === 1 && (old.prepare(`SELECT COUNT(*) AS n FROM blank_mc_tokens`).get() as { n: number }).n === 1, 'SQLite migration: existing issuance and old pool rows are kept untouched')
     ensureAcademicSchema(old)
-    ok(Number(old.pragma('user_version', { simple: true })) === 7, 'SQLite migration is idempotent')
+    ok(Number(old.pragma('user_version', { simple: true })) === 8, 'SQLite migration is idempotent')
     old.close()
   }
 
@@ -859,7 +859,7 @@ async function main() {
       err = e as Error
     }
     const ids = (await L.all<{ id: number }>(`SELECT id FROM badge_requests ORDER BY id`)).map((r) => Number(r.id))
-    ok(!err && (await hasIndex()) && (await legacy.schemaVersion()) === (legacy.raw ? 7 : 9), `${backendLabel()} migration: several open campus-filed requests for one wallet are not duplicates; the schema migrates`, err?.message ?? '')
+    ok(!err && (await hasIndex()) && (await legacy.schemaVersion()) === (legacy.raw ? 8 : 10), `${backendLabel()} migration: several open campus-filed requests for one wallet are not duplicates; the schema migrates`, err?.message ?? '')
     // The same open rows, now student-filed, with the index gone again (as before v6 / v8).
     await L.run(`DROP INDEX IF EXISTS ux_badge_requests_student_open_wallet`)
     await L.run(`UPDATE badge_requests SET "studentFiled" = 1`)
@@ -878,7 +878,7 @@ async function main() {
     ok(!(await hasIndex()) && (await legacy.schemaVersion()) === (legacy.raw ? 5 : 7), `${backendLabel()} migration: the failed migration creates no index and keeps the old version`)
     await L.run(`DELETE FROM badge_requests WHERE id != ?`, [ids[0]])
     await migrate()
-    ok((await legacy.schemaVersion()) === (legacy.raw ? 7 : 9), `${backendLabel()} migration: once the duplicates are gone, the schema reaches v7 (SQLite) / v9 (Postgres)`)
+    ok((await legacy.schemaVersion()) === (legacy.raw ? 8 : 10), `${backendLabel()} migration: once the duplicates are gone, the schema reaches v8 (SQLite) / v10 (Postgres)`)
     await legacy.close()
   }
 

@@ -19,8 +19,9 @@
  * The cookie is valid only for the same Google session, the same campus and while that campus still
  * has the same Treasury address. The app never holds keys, signs or submits. TestNet only.
  *
- * Storage is an in-memory Map on globalThis (as in lib/mc-wallet-auth.ts): fine for next dev /
- * next start on one machine, NOT for multi-instance serverless.
+ * Pending sign-ins are rows in treasury_auth_sessions (SQLite or Postgres), so a challenge on one
+ * serverless instance can be completed by a callback or status poll on another. The sid and nonce
+ * stay random (32 and 48 lowercase hex, as the protocol requires); the state is looked up by sid.
  */
 import { createHash, createHmac, randomBytes, timingSafeEqual } from 'crypto'
 import algosdk from 'algosdk'
@@ -30,7 +31,10 @@ import { ADMIN_COOKIE_NAME, ADMIN_TOKEN_HEADER } from './admin-session-token'
 import { getConfiguredNetwork } from './algorand-network'
 import { MAINNET_BLOCKED_MESSAGE, isMainnetLike } from './issuance-network'
 import { getSessionSecret, shortSid } from './mc-wallet-auth'
-import { getCatalogStore } from './storage'
+import { rateLimit, peekRateLimit } from './rate-limit'
+import { getCatalogStore, getTreasuryAuthStore } from './storage'
+import type { TreasuryAuthSessionRepo, TreasuryAuthSessionRow, TreasuryAuthSessionStatus } from './treasury-auth-store'
+import { TREASURY_AUTH_PRUNE_GRACE_MS } from './treasury-auth-store'
 import { treasuryAddressForCampus, type CampusTreasuryRef } from './treasury'
 import {
   SIGNER_NOT_TREASURY_MESSAGE,
@@ -49,32 +53,24 @@ export const TREASURY_AUTH_DEEP_LINK_BASE = 'mcbadgemanager://treasury-auth'
 export const TREASURY_AUTH_CALLBACK_PATH = '/api/auth/treasury/callback'
 const COOKIE_PURPOSE = 'mc-treasury-auth-v1'
 
-export type TreasuryAuthStatus = 'pending' | 'verified'
+export type TreasuryAuthStatus = TreasuryAuthSessionStatus
 
-export interface TreasuryAuthSession {
-  sid: string
-  nonce: string
-  campusId: number
-  treasury: string
-  origin: string
-  adminSessionId: string
-  createdAt: number
-  expiresAt: number
-  status: TreasuryAuthStatus
-}
+/** A sign-in session row (database table treasury_auth_sessions). */
+export type TreasuryAuthSession = TreasuryAuthSessionRow
 
-type Store = Map<string, TreasuryAuthSession>
-const globalStore = globalThis as unknown as { __mcTreasuryAuthSessions?: Store }
-function store(): Store {
-  if (!globalStore.__mcTreasuryAuthSessions) globalStore.__mcTreasuryAuthSessions = new Map()
-  return globalStore.__mcTreasuryAuthSessions
-}
+/** A sid is 16 random bytes, 32 lowercase hex characters; a nonce is 24 random bytes, 48. The wire format is fixed by the protocol. */
+export const TREASURY_SID_PATTERN = /^[0-9a-f]{32}$/
+export const TREASURY_NONCE_PATTERN = /^[0-9a-f]{48}$/
 
-function prune(now = Date.now()) {
-  for (const [sid, s] of store()) {
-    // Keep verified sessions a little past expiry so the browser can still collect its cookie.
-    if (now > s.expiresAt + (s.status === 'verified' ? 60_000 : 0)) store().delete(sid)
-  }
+/** Callback bodies are tiny ({ v, sid, nonce, address, signature } is about 300 bytes); refuse more than this before parsing. */
+export const TREASURY_CALLBACK_MAX_BYTES = 4096
+
+/** Failed callbacks allowed per sid per minute (per instance), then 429. */
+export const TREASURY_CALLBACK_FAILURES_PER_SID = 10
+
+/** Session state lives in the database, so any instance can complete a sign-in another instance started. */
+function sessions(): TreasuryAuthSessionRepo {
+  return getTreasuryAuthStore()
 }
 
 /** Dev-only diagnostics (never in production; never signatures, nonces, cookies or tokens; sid prefix only). */
@@ -152,47 +148,45 @@ export interface TreasuryChallenge {
 
 /**
  * Start a Treasury sign-in for a campus (protocol section 1). The caller has already checked the
- * Google admin session and campus scope. Treasury unresolved → 409; MainNet → 409.
+ * Google admin session and campus scope. Treasury unresolved → 409; MainNet → 409. The session is
+ * stored in the database (random sid and nonce; nothing is encoded in them) and old rows are pruned.
  */
-export function beginTreasuryAuth(input: {
+export async function beginTreasuryAuth(input: {
   campus: CampusTreasuryRef
   adminSessionId: string
   origin: string
   network?: string
-}): TreasuryChallenge {
+  repo?: TreasuryAuthSessionRepo
+}): Promise<TreasuryChallenge> {
   assertTreasuryAuthNetwork(input.network)
   const treasury = treasuryAddressForCampus(input.campus)
   if (!treasury) throw new AcademicError(409, TREASURY_NOT_CONFIGURED_MESSAGE)
-  prune()
+  const repo = input.repo ?? sessions()
   const now = Date.now()
+  await repo.prune(now)
   const session: TreasuryAuthSession = {
     sid: randomBytes(16).toString('hex'),
     nonce: randomBytes(24).toString('hex'),
     campusId: input.campus.id,
     treasury,
     origin: new URL(input.origin).origin,
-    adminSessionId: input.adminSessionId,
-    createdAt: now,
-    expiresAt: now + TREASURY_AUTH_SESSION_TTL_MS,
+    adminTokenHash: input.adminSessionId,
+    createdAt: new Date(now).toISOString(),
+    expiresAt: new Date(now + TREASURY_AUTH_SESSION_TTL_MS).toISOString(),
     status: 'pending',
   }
-  store().set(session.sid, session)
+  await repo.create(session)
   const deepLink = buildTreasuryAuthDeepLink(session)
   return {
     sid: session.sid,
     nonce: session.nonce,
     campusId: session.campusId,
     treasury,
-    expiresAt: session.expiresAt,
+    expiresAt: now + TREASURY_AUTH_SESSION_TTL_MS,
     deepLink,
     qr: deepLink,
     callback: `${session.origin}${TREASURY_AUTH_CALLBACK_PATH}`,
   }
-}
-
-/** Test hook: read a pending session (never exposed over HTTP). */
-export function getTreasuryAuthSession(sid: string): TreasuryAuthSession | undefined {
-  return store().get(sid)
 }
 
 export type TreasuryCallbackBody = {
@@ -205,34 +199,40 @@ export type TreasuryCallbackBody = {
 
 export type TreasuryCallbackResult = { ok: true; sid: string } | { ok: false; status: number; error: string }
 
+/** Standard padded base64 of exactly 64 bytes: 88 characters ending in "==", canonical (re-encodes to itself). */
+export const TREASURY_SIGNATURE_PATTERN = /^[A-Za-z0-9+/]{86}==$/
+
 function decodeSignature(value: unknown): Uint8Array | null {
-  if (typeof value !== 'string' || !/^[A-Za-z0-9+/]+={0,2}$/.test(value)) return null
+  if (typeof value !== 'string' || value.length !== 88 || !TREASURY_SIGNATURE_PATTERN.test(value)) return null
   const bytes = Buffer.from(value, 'base64')
-  return bytes.length === 64 ? new Uint8Array(bytes) : null
+  if (bytes.length !== 64 || bytes.toString('base64') !== value) return null
+  return new Uint8Array(bytes)
 }
 
 /**
- * Validate the callback from Badge Manager iOS (protocol section 4), in this order: v == 1; session
- * exists and not expired (410) and not used (409); nonce (401, constant time); network not MainNet
- * (409); address == session Treasury == the campus Treasury now (403); ed25519 signature over
- * "MX" ++ message (401). currentTreasury resolves the campus Treasury at callback time.
+ * Validate the callback from Badge Manager iOS (protocol section 4), in this order: v is the number
+ * 1; the session exists and is not expired or collected (410) and not already verified (409); nonce
+ * (401, constant time); network not MainNet (409); address == session Treasury == the campus
+ * Treasury now (403); ed25519 signature over "MX" ++ message (401). Then pending → verified is one
+ * conditional UPDATE: of N concurrent identical callbacks exactly one wins, the rest get 409.
+ * currentTreasury resolves the campus Treasury at callback time.
  */
 export async function handleTreasuryCallback(
   body: TreasuryCallbackBody,
   currentTreasury: (campusId: number) => Promise<string | null>,
-  network: string = getConfiguredNetwork() || TREASURY_AUTH_NETWORK
+  network: string = getConfiguredNetwork() || TREASURY_AUTH_NETWORK,
+  repo: TreasuryAuthSessionRepo = sessions()
 ): Promise<TreasuryCallbackResult> {
-  if (body.v !== TREASURY_AUTH_PROTOCOL_VERSION && body.v !== String(TREASURY_AUTH_PROTOCOL_VERSION)) {
+  if (body.v !== TREASURY_AUTH_PROTOCOL_VERSION) {
     return { ok: false, status: 400, error: 'Unsupported protocol version' }
   }
   if (typeof body.sid !== 'string' || !body.sid || typeof body.nonce !== 'string' || !body.nonce) {
     return { ok: false, status: 400, error: 'sid and nonce required' }
   }
-  prune()
-  const session = store().get(body.sid)
-  if (!session || Date.now() > session.expiresAt) {
-    return { ok: false, status: 410, error: 'Treasury sign-in request expired. Scan a new QR.' }
-  }
+  const expired = { ok: false as const, status: 410, error: 'Treasury sign-in request expired. Scan a new QR.' }
+  if (!TREASURY_SID_PATTERN.test(body.sid)) return expired
+  const session = await repo.get(body.sid)
+  if (!session || session.status === 'collected' || Date.now() >= Date.parse(session.expiresAt)) return expired
   if (session.status !== 'pending') return { ok: false, status: 409, error: 'Treasury sign-in request already used' }
   if (!safeEqual(session.nonce, body.nonce)) return { ok: false, status: 401, error: 'Nonce mismatch' }
   if (isMainnetLike(network)) return { ok: false, status: 409, error: MAINNET_BLOCKED_MESSAGE }
@@ -255,8 +255,56 @@ export async function handleTreasuryCallback(
     valid = false
   }
   if (!valid) return { ok: false, status: 401, error: 'Invalid Treasury signature' }
-  session.status = 'verified'
-  return { ok: true, sid: session.sid }
+  if (await repo.markVerified(session.sid, new Date().toISOString())) return { ok: true, sid: session.sid }
+  // Lost the race (or it expired meanwhile): say why from the row as it is now.
+  const after = await repo.get(session.sid)
+  if (after && after.status === 'verified') return { ok: false, status: 409, error: 'Treasury sign-in request already used' }
+  return expired
+}
+
+/** Per-sid failed-callback limiter (in memory, per instance): true while this sid may still be tried. */
+export function callbackFailuresAllowed(sid: unknown): boolean {
+  if (typeof sid !== 'string' || !TREASURY_SID_PATTERN.test(sid)) return true
+  return peekRateLimit('treasury-callback-fail:' + sid, TREASURY_CALLBACK_FAILURES_PER_SID, 60_000)
+}
+
+export function recordCallbackFailure(sid: unknown): void {
+  if (typeof sid !== 'string' || !TREASURY_SID_PATTERN.test(sid)) return
+  rateLimit('treasury-callback-fail:' + sid, TREASURY_CALLBACK_FAILURES_PER_SID, 60_000)
+}
+
+export class BodyTooLargeError extends Error {
+  constructor() {
+    super('Request body too large')
+    this.name = 'BodyTooLargeError'
+  }
+}
+
+/** Read a request body as text, refusing more than maxBytes: by Content-Length first, then while streaming. Never calls request.json(). */
+export async function readBodyTextCapped(request: Request, maxBytes: number = TREASURY_CALLBACK_MAX_BYTES): Promise<string> {
+  const declared = request.headers.get('content-length')
+  if (declared && Number(declared) > maxBytes) throw new BodyTooLargeError()
+  if (!request.body) return ''
+  const reader = request.body.getReader()
+  const chunks: Uint8Array[] = []
+  let total = 0
+  for (;;) {
+    const { done, value } = await reader.read()
+    if (done) break
+    total += value.byteLength
+    if (total > maxBytes) {
+      await reader.cancel().catch(() => undefined)
+      throw new BodyTooLargeError()
+    }
+    chunks.push(value)
+  }
+  const all = new Uint8Array(total)
+  let at = 0
+  for (const c of chunks) {
+    all.set(c, at)
+    at += c.byteLength
+  }
+  return new TextDecoder().decode(all)
 }
 
 export type TreasuryStatusResult =
@@ -267,16 +315,24 @@ export type TreasuryStatusResult =
 
 /**
  * Browser poll (protocol section 5). Only the Google admin session that started the sign-in may
- * collect it ('unknown' otherwise). When verified, returns the signed cookie value once and ends the
- * session.
+ * collect it ('unknown' otherwise). When verified, the row moves verified → collected in one
+ * conditional UPDATE and only the caller that made the change gets the signed cookie value.
  */
-export function pollTreasuryAuth(sid: string, adminSessionId: string | null, nowMs = Date.now()): TreasuryStatusResult {
-  prune(nowMs)
-  const session = store().get(sid)
-  if (!session) return { status: 'expired' }
-  if (!adminSessionId || !safeEqual(session.adminSessionId, adminSessionId)) return { status: 'unknown' }
+export async function pollTreasuryAuth(
+  sid: string,
+  adminSessionId: string | null,
+  nowMs = Date.now(),
+  repo: TreasuryAuthSessionRepo = sessions()
+): Promise<TreasuryStatusResult> {
+  if (!TREASURY_SID_PATTERN.test(sid)) return { status: 'expired' }
+  const session = await repo.get(sid)
+  if (!session || session.status === 'collected') return { status: 'expired' }
+  if (!adminSessionId || !safeEqual(session.adminTokenHash, adminSessionId)) return { status: 'unknown' }
+  const expiresAt = Date.parse(session.expiresAt)
   if (session.status === 'verified') {
-    store().delete(sid)
+    // A verified sign-in can still be collected for a short grace period after its expiry.
+    if (nowMs > expiresAt + TREASURY_AUTH_PRUNE_GRACE_MS) return { status: 'expired' }
+    if (!(await repo.markCollected(sid))) return { status: 'expired' }
     const exp = Math.floor(nowMs / 1000) + TREASURY_AUTH_COOKIE_TTL_SEC
     return {
       status: 'verified',
@@ -286,11 +342,8 @@ export function pollTreasuryAuth(sid: string, adminSessionId: string | null, now
       cookieExp: exp,
     }
   }
-  if (nowMs > session.expiresAt) {
-    store().delete(sid)
-    return { status: 'expired' }
-  }
-  return { status: 'pending', expiresAt: session.expiresAt }
+  if (nowMs > expiresAt) return { status: 'expired' }
+  return { status: 'pending', expiresAt }
 }
 
 export interface TreasuryAuthCookiePayload {

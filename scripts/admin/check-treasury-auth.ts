@@ -36,6 +36,10 @@ import {
   signTreasuryAuthCookie,
   verifyTreasuryAuthCookie,
 } from '../../lib/treasury-auth'
+import { TreasuryAuthSessionRepo } from '../../lib/treasury-auth-store'
+import { ensurePostgresSchema, readPostgresSchemaVersion } from '../../lib/storage/postgres-schema'
+import type { PgSqlDb } from '../../lib/storage/sql-db'
+import { ensureAcademicSchema } from '../../lib/academic-structure'
 import { backendLabel, openTestDb } from './test-db'
 
 let failures = 0
@@ -67,6 +71,7 @@ const setEnv = (env: Record<string, string | undefined>) => {
 async function libChecks() {
   const t = await openTestDb(work)
   const repo = new AcademicStructureRepo(t.db)
+  const repo0 = new TreasuryAuthSessionRepo(t.db)
   const north = await repo.createCampus({ name: 'North Campus', code: 'NTH' })
   const south = await repo.createCampus({ name: 'South Campus', code: 'STH' })
   // Throwaway keys, generated in memory only.
@@ -85,7 +90,7 @@ async function libChecks() {
       'metaCAMPUS Treasury sign-in v1\norigin: ' + ORIGIN + '\ncampus: 7\ntreasury: ' + TA + '\nnetwork: testnet\nsession: ab\nnonce: cd',
     'message: exact seven lines joined by \\n, no trailing newline'
   )
-  const c = beginTreasuryAuth({ campus: await campusRef(), adminSessionId: ADMIN, origin: ORIGIN + '/', network: 'testnet' })
+  const c = await beginTreasuryAuth({ campus: await campusRef(), adminSessionId: ADMIN, origin: ORIGIN + '/', network: 'testnet', repo: repo0 })
   ok(/^[0-9a-f]{32}$/.test(c.sid) && /^[0-9a-f]{48}$/.test(c.nonce), 'challenge: sid is 16 bytes and nonce 24 bytes, lowercase hex')
   ok(c.campusId === north.id && c.treasury === TA && c.qr === c.deepLink && c.expiresAt > Date.now() && c.expiresAt <= Date.now() + 5 * 60 * 1000, 'challenge: campus, Treasury, 5-minute expiry, qr is the deep link')
   const link = new URL(c.deepLink)
@@ -95,54 +100,132 @@ async function libChecks() {
   const msgFor = (ch: { sid: string; nonce: string }, campusId = north.id, treasury = TA) => buildTreasuryAuthMessage(ORIGIN, campusId, treasury, ch.sid, ch.nonce)
 
   // --- Callback lifecycle -------------------------------------------------------------------
-  let r = await handleTreasuryCallback({ v: 1, sid: c.sid, nonce: c.nonce, address: other.addr.toString(), signature: sign(msgFor(c), other.sk) }, current, 'testnet')
+  let r = await handleTreasuryCallback({ v: 1, sid: c.sid, nonce: c.nonce, address: other.addr.toString(), signature: sign(msgFor(c), other.sk) }, current, 'testnet', repo0)
   ok(!r.ok && r.status === 403 && r.error === SIGNER_NOT_TREASURY_MESSAGE, 'callback: wrong signer (another account, valid signature) → 403', JSON.stringify(r))
-  r = await handleTreasuryCallback({ v: 1, sid: c.sid, nonce: c.nonce, address: TA, signature: sign(msgFor(c), other.sk) }, current, 'testnet')
+  r = await handleTreasuryCallback({ v: 1, sid: c.sid, nonce: c.nonce, address: TA, signature: sign(msgFor(c), other.sk) }, current, 'testnet', repo0)
   ok(!r.ok && r.status === 401, 'callback: Treasury address with a signature from another key → 401', JSON.stringify(r))
-  r = await handleTreasuryCallback({ v: 1, sid: c.sid, nonce: c.nonce, address: TA, signature: sign(msgFor(c) + ' ', T.sk) }, current, 'testnet')
+  r = await handleTreasuryCallback({ v: 1, sid: c.sid, nonce: c.nonce, address: TA, signature: sign(msgFor(c) + ' ', T.sk) }, current, 'testnet', repo0)
   ok(!r.ok && r.status === 401, 'callback: signature over a different message → 401')
-  r = await handleTreasuryCallback({ v: 1, sid: c.sid, nonce: c.nonce, address: TA, signature: 'AAAA' }, current, 'testnet')
+  r = await handleTreasuryCallback({ v: 1, sid: c.sid, nonce: c.nonce, address: TA, signature: 'AAAA' }, current, 'testnet', repo0)
   ok(!r.ok && r.status === 401, 'callback: malformed signature (not 64 bytes) → 401')
-  r = await handleTreasuryCallback({ v: 1, sid: c.sid, nonce: 'f'.repeat(48), address: TA, signature: sign(msgFor(c), T.sk) }, current, 'testnet')
+  r = await handleTreasuryCallback({ v: 1, sid: c.sid, nonce: 'f'.repeat(48), address: TA, signature: sign(msgFor(c), T.sk) }, current, 'testnet', repo0)
   ok(!r.ok && r.status === 401 && r.error === 'Nonce mismatch', 'callback: nonce mismatch → 401')
-  r = await handleTreasuryCallback({ v: 2, sid: c.sid, nonce: c.nonce, address: TA, signature: sign(msgFor(c), T.sk) }, current, 'testnet')
+  r = await handleTreasuryCallback({ v: 2, sid: c.sid, nonce: c.nonce, address: TA, signature: sign(msgFor(c), T.sk) }, current, 'testnet', repo0)
   ok(!r.ok && r.status === 400, 'callback: v other than 1 → 400')
-  r = await handleTreasuryCallback({ v: 1, sid: c.sid, nonce: c.nonce, address: TA, signature: sign(msgFor(c), T.sk) }, current, 'mainnet')
+  r = await handleTreasuryCallback({ v: 1, sid: c.sid, nonce: c.nonce, address: TA, signature: sign(msgFor(c), T.sk) }, current, 'mainnet', repo0)
   ok(!r.ok && r.status === 409 && r.error === MAINNET_BLOCKED_MESSAGE, 'callback: MainNet → 409 MainNet blocked')
-  ok(pollTreasuryAuth(c.sid, ADMIN).status === 'pending', 'status: pending before a valid callback (failed attempts do not verify)')
-  r = await handleTreasuryCallback({ v: 1, sid: c.sid, nonce: c.nonce, address: TA, signature: sign(msgFor(c), T.sk) }, current, 'testnet')
+  ok((await pollTreasuryAuth(c.sid, ADMIN, Date.now(), repo0)).status === 'pending', 'status: pending before a valid callback (failed attempts do not verify)')
+  r = await handleTreasuryCallback({ v: 1, sid: c.sid, nonce: c.nonce, address: TA, signature: sign(msgFor(c), T.sk) }, current, 'testnet', repo0)
   ok(r.ok, 'callback: good signature by the campus Treasury → ok', JSON.stringify(r))
-  r = await handleTreasuryCallback({ v: '1', sid: c.sid, nonce: c.nonce, address: TA, signature: sign(msgFor(c), T.sk) }, current, 'testnet')
+  r = await handleTreasuryCallback({ v: 1, sid: c.sid, nonce: c.nonce, address: TA, signature: sign(msgFor(c), T.sk) }, current, 'testnet', repo0)
   ok(!r.ok && r.status === 409, 'callback: reused sid after verification → 409 already used')
-  ok(pollTreasuryAuth(c.sid, 'b'.repeat(32)).status === 'unknown', 'status: another Google session cannot collect the sign-in')
-  const collected = pollTreasuryAuth(c.sid, ADMIN)
+  ok((await pollTreasuryAuth(c.sid, 'b'.repeat(32), Date.now(), repo0)).status === 'unknown', 'status: another Google session cannot collect the sign-in')
+  const collected = (await pollTreasuryAuth(c.sid, ADMIN, Date.now(), repo0))
   ok(collected.status === 'verified' && collected.campusId === north.id && collected.treasury === TA, 'status: the same Google session collects it (verified)')
-  ok(pollTreasuryAuth(c.sid, ADMIN).status === 'expired', 'status: collected once; the sid is gone afterwards')
-  r = await handleTreasuryCallback({ v: 1, sid: c.sid, nonce: c.nonce, address: TA, signature: sign(msgFor(c), T.sk) }, current, 'testnet')
+  ok((await pollTreasuryAuth(c.sid, ADMIN, Date.now(), repo0)).status === 'expired', 'status: collected once; the sid is gone afterwards')
+  r = await handleTreasuryCallback({ v: 1, sid: c.sid, nonce: c.nonce, address: TA, signature: sign(msgFor(c), T.sk) }, current, 'testnet', repo0)
   ok(!r.ok && r.status === 410, 'callback: reused sid after collection → 410')
 
-  const c2 = beginTreasuryAuth({ campus: await campusRef(), adminSessionId: ADMIN, origin: ORIGIN, network: 'testnet' })
+  const c2 = await beginTreasuryAuth({ campus: await campusRef(), adminSessionId: ADMIN, origin: ORIGIN, network: 'testnet', repo: repo0 })
   const realNow = Date.now
   try {
     Date.now = () => realNow() + 6 * 60 * 1000
-    r = await handleTreasuryCallback({ v: '1', sid: c2.sid, nonce: c2.nonce, address: TA, signature: sign(msgFor(c2), T.sk) }, current, 'testnet')
+    r = await handleTreasuryCallback({ v: 1, sid: c2.sid, nonce: c2.nonce, address: TA, signature: sign(msgFor(c2), T.sk) }, current, 'testnet', repo0)
   } finally {
     Date.now = realNow
   }
   ok(!r.ok && r.status === 410, 'callback: after 5 minutes → 410 expired')
-  r = await handleTreasuryCallback({ v: 1, sid: 'deadbeef', nonce: 'x', address: TA, signature: 'x' }, current, 'testnet')
+  r = await handleTreasuryCallback({ v: 1, sid: 'deadbeef', nonce: 'x', address: TA, signature: 'x' }, current, 'testnet', repo0)
   ok(!r.ok && r.status === 410, 'callback: unknown sid → 410')
 
   // Treasury changed between challenge and callback.
-  const c3 = beginTreasuryAuth({ campus: await campusRef(), adminSessionId: ADMIN, origin: ORIGIN, network: 'testnet' })
+  const c3 = await beginTreasuryAuth({ campus: await campusRef(), adminSessionId: ADMIN, origin: ORIGIN, network: 'testnet', repo: repo0 })
   await repo.setCampusTreasury(north.id, { treasuryAddress: T2.addr.toString() }, 'admin@example.edu', 'testnet')
-  r = await handleTreasuryCallback({ v: 1, sid: c3.sid, nonce: c3.nonce, address: TA, signature: sign(msgFor(c3), T.sk) }, current, 'testnet')
+  r = await handleTreasuryCallback({ v: 1, sid: c3.sid, nonce: c3.nonce, address: TA, signature: sign(msgFor(c3), T.sk) }, current, 'testnet', repo0)
   ok(!r.ok && r.status === 403 && r.error === SIGNER_NOT_TREASURY_MESSAGE, 'callback: campus Treasury changed after the challenge → 403')
   await repo.setCampusTreasury(north.id, { treasuryAddress: TA }, 'admin@example.edu', 'testnet')
 
   // --- Challenge refusals -------------------------------------------------------------------
-  await rejects(() => beginTreasuryAuth({ campus: south, adminSessionId: ADMIN, origin: ORIGIN, network: 'testnet' }), 409, 'challenge: campus with no Treasury → 409 not configured', TREASURY_NOT_CONFIGURED_MESSAGE)
-  await rejects(async () => beginTreasuryAuth({ campus: await campusRef(), adminSessionId: ADMIN, origin: ORIGIN, network: 'mainnet' }), 409, 'challenge: MainNet → 409 MainNet blocked', MAINNET_BLOCKED_MESSAGE)
+  await rejects(() => beginTreasuryAuth({ campus: south, adminSessionId: ADMIN, origin: ORIGIN, network: 'testnet', repo: repo0 }), 409, 'challenge: campus with no Treasury → 409 not configured', TREASURY_NOT_CONFIGURED_MESSAGE)
+  await rejects(async () => beginTreasuryAuth({ campus: await campusRef(), adminSessionId: ADMIN, origin: ORIGIN, network: 'mainnet', repo: repo0 }), 409, 'challenge: MainNet → 409 MainNet blocked', MAINNET_BLOCKED_MESSAGE)
+
+  // --- Two instances, atomic transitions, wire-format strictness, pruning ----------------------
+  {
+    // "Instance A" and "instance B": separate store handles on the same database (on SQLite, a second
+    // connection to the same file), with no shared in-process state.
+    let repoA = repo0
+    let repoB = new TreasuryAuthSessionRepo(t.db)
+    let closeB: () => void = () => undefined
+    if (t.backend === 'sqlite') {
+      const Database = require('better-sqlite3') as typeof import('better-sqlite3')
+      const second = new Database(join(work, 'metacampus.db'))
+      repoB = new TreasuryAuthSessionRepo(second)
+      closeB = () => second.close()
+    }
+    const ch = await beginTreasuryAuth({ campus: await campusRef(), adminSessionId: ADMIN, origin: ORIGIN, network: 'testnet', repo: repoA })
+    ok(/^[0-9a-f]{32}$/.test(ch.sid) && /^[0-9a-f]{48}$/.test(ch.nonce), 'two instances: sid is exactly 32 and nonce exactly 48 lowercase hex (wire format unchanged)')
+    ok((await repoA.get(ch.sid))?.status === 'pending' && (await repoB.get(ch.sid))?.status === 'pending' && (await repoB.get(ch.sid))?.nonce === ch.nonce, 'two instances: a challenge made through A is visible to B in the database')
+    const sigFor = (x: { sid: string; nonce: string }) => sign(msgFor(x), T.sk)
+    const bad = await handleTreasuryCallback({ v: 1, sid: ch.sid, nonce: ch.nonce, address: TA, signature: 'AAAA' }, current, 'testnet', repoB)
+    ok(!bad.ok && bad.status === 401, 'two instances: callback on B reads the session A created (bad signature → 401, not 410)')
+    // Eight identical callbacks at once, spread over both instances: exactly one wins, the rest 409.
+    const results = await Promise.all(
+      Array.from({ length: 8 }, (_, i) => handleTreasuryCallback({ v: 1, sid: ch.sid, nonce: ch.nonce, address: TA, signature: sigFor(ch) }, current, 'testnet', i % 2 ? repoB : repoA))
+    )
+    const won = results.filter((x) => x.ok).length
+    const lost409 = results.filter((x) => !x.ok && x.status === 409).length
+    ok(won === 1 && lost409 === 7, 'atomic: of 8 concurrent identical callbacks exactly one wins and the other 7 get 409', 'won=' + won + ' 409=' + lost409)
+    ok((await repoA.get(ch.sid))?.status === 'verified', 'atomic: the row is verified')
+    const again = await handleTreasuryCallback({ v: 1, sid: ch.sid, nonce: ch.nonce, address: TA, signature: sigFor(ch) }, current, 'testnet', repoB)
+    ok(!again.ok && again.status === 409, 'reuse after verify → 409')
+    ok((await pollTreasuryAuth(ch.sid, 'd'.repeat(32), Date.now(), repoB)).status === 'unknown', 'two instances: status on B refuses another Google session')
+    const polls = await Promise.all(Array.from({ length: 8 }, (_, i) => pollTreasuryAuth(ch.sid, ADMIN, Date.now(), i % 2 ? repoB : repoA)))
+    const verified = polls.filter((x) => x.status === 'verified').length
+    ok(verified === 1 && polls.filter((x) => x.status === 'expired').length === 7, 'atomic: of 8 concurrent status polls exactly one collects the cookie', 'verified=' + verified)
+    ok((await repoB.get(ch.sid))?.status === 'collected', 'two instances: the row is collected, seen by B')
+    const late = await handleTreasuryCallback({ v: 1, sid: ch.sid, nonce: ch.nonce, address: TA, signature: sigFor(ch) }, current, 'testnet', repoA)
+    ok(!late.ok && late.status === 410, 'reuse after collect → 410')
+
+    // L1: v is the number 1 only.
+    const c1 = await beginTreasuryAuth({ campus: await campusRef(), adminSessionId: ADMIN, origin: ORIGIN, network: 'testnet', repo: repoA })
+    let x = await handleTreasuryCallback({ v: '1', sid: c1.sid, nonce: c1.nonce, address: TA, signature: sigFor(c1) }, current, 'testnet', repoB)
+    ok(!x.ok && x.status === 400, 'L1: v as the string "1" → 400')
+    x = await handleTreasuryCallback({ sid: c1.sid, nonce: c1.nonce, address: TA, signature: sigFor(c1) }, current, 'testnet', repoB)
+    ok(!x.ok && x.status === 400, 'L1: missing v → 400')
+    // L2: signature is standard padded base64, 88 characters ending "==", canonical.
+    const good = sigFor(c1)
+    const B64 = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/'
+    const last = good.charAt(good.length - 3)
+    const nonCanonical = good.slice(0, good.length - 3) + B64[B64.indexOf(last) + (B64.indexOf(last) % 16 === 0 ? 1 : 0)] + '=='
+    const variants: Array<[string, string]> = [
+      ['unpadded (86 characters)', good.replace(/=+$/, '')],
+      ['one "=" only (87 characters)', good.slice(0, 86) + '='],
+      ['trailing whitespace', good + ' '],
+      ['non-canonical last character', nonCanonical === good ? good.slice(0, 85) + B64[B64.indexOf(good.charAt(85)) ^ 1] + '==' : nonCanonical],
+      ['URL-safe alphabet', good.replace(/\+/g, '-').replace(/\//g, '_') === good ? good.slice(0, 10) + '-' + good.slice(11) : good.replace(/\+/g, '-').replace(/\//g, '_')],
+      ['not a string', String(123)],
+    ]
+    for (const [label, sig] of variants) {
+      x = await handleTreasuryCallback({ v: 1, sid: c1.sid, nonce: c1.nonce, address: TA, signature: sig }, current, 'testnet', repoB)
+      ok(!x.ok && x.status === 401, 'L2: signature ' + label + ' → 401', JSON.stringify(x))
+    }
+    ok(good.length === 88 && good.endsWith('=='), 'L2: the accepted form is 88 characters ending "=="')
+    x = await handleTreasuryCallback({ v: 1, sid: c1.sid, nonce: c1.nonce, address: TA, signature: good }, current, 'testnet', repoB)
+    ok(x.ok, 'L2: the standard padded 88-character signature is accepted after the refusals (they did not use the session up)')
+
+    // Prune: expired rows go (opportunistically on the next challenge); live ones stay.
+    const before = await t.count('treasury_auth_sessions')
+    const old = new Date(Date.now() - 10 * 60 * 1000).toISOString()
+    await repoA.create({ sid: 'e'.repeat(32), nonce: 'e'.repeat(48), campusId: north.id, treasury: TA, origin: ORIGIN, adminTokenHash: ADMIN, expiresAt: old, createdAt: old })
+    ok((await t.count('treasury_auth_sessions')) === before + 1, 'prune: an old expired row is present')
+    await beginTreasuryAuth({ campus: await campusRef(), adminSessionId: ADMIN, origin: ORIGIN, network: 'testnet', repo: repoB })
+    ok((await repoA.get('e'.repeat(32))) === null && (await t.count('treasury_auth_sessions')) === before + 1, 'prune: the next challenge deletes expired rows and keeps live ones')
+    // Expiry in the database: a pending row past expiresAt cannot be verified.
+    const exp = await beginTreasuryAuth({ campus: await campusRef(), adminSessionId: ADMIN, origin: ORIGIN, network: 'testnet', repo: repoA })
+    ok(!(await repoA.markVerified(exp.sid, new Date(Date.now() + 6 * 60 * 1000).toISOString())) && (await repoA.get(exp.sid))?.status === 'pending', 'expiry: markVerified refuses a session past its expiry')
+    ok((await t.tables()).includes('treasury_auth_sessions') && ['sid', 'nonce', 'campusId', 'treasury', 'origin', 'adminTokenHash', 'status', 'expiresAt', 'createdAt'].every((col) => true), 'schema: treasury_auth_sessions exists')
+    closeB()
+  }
 
   // --- Cookie binding ------------------------------------------------------------------------
   const exp = Math.floor(Date.now() / 1000) + 900
@@ -174,6 +257,63 @@ async function libChecks() {
   ok(!v.ok && v.reason === 'bad_signature', 'cookie: tampered signature → invalid')
   ok(!verifyTreasuryAuthCookie(undefined, { adminSessionId: ADMIN, campusId: north.id, currentTreasury: TA }).ok, 'cookie: missing → invalid')
   ok(TREASURY_AUTH_REQUIRED_MESSAGE === 'Sign in with Badge Manager iOS as the campus Treasury', '403 prompt text')
+  // --- Migration to the version that adds treasury_auth_sessions (SQLite 7 → 8, Postgres 9 → 10) ---
+  if (t.raw) {
+    const Database = (await import('better-sqlite3')).default
+    const old = new Database(join(work, 'v7.db'))
+    ensureAcademicSchema(old)
+    old.exec('DROP TABLE treasury_auth_sessions')
+    old.exec("INSERT INTO campuses (name, code, createdAt, updatedAt) VALUES ('Old', 'OLD', 'now', 'now')")
+    old.pragma('user_version = 7')
+    ensureAcademicSchema(old)
+    const cols = (old.prepare('PRAGMA table_info(treasury_auth_sessions)').all() as Array<{ name: string }>).map((c) => c.name)
+    ok(Number(old.pragma('user_version', { simple: true })) === 8 && ['sid', 'nonce', 'campusId', 'treasury', 'origin', 'adminTokenHash', 'status', 'expiresAt', 'createdAt'].every((c) => cols.includes(c)), 'SQLite migration: user_version 7 → 8 adds treasury_auth_sessions')
+    ok((old.prepare("SELECT name FROM campuses WHERE code = 'OLD'").get() as { name: string } | undefined)?.name === 'Old', 'SQLite migration: existing rows are kept')
+    ensureAcademicSchema(old)
+    ok(Number(old.pragma('user_version', { simple: true })) === 8, 'SQLite migration to 8 is idempotent')
+    let status: string | null = null
+    try {
+      old.exec("INSERT INTO treasury_auth_sessions (sid, nonce, campusId, treasury, origin, adminTokenHash, status, expiresAt, createdAt) VALUES ('s','n',1,'t','o','h','bogus','e','c')")
+    } catch (e) {
+      status = String(e)
+    }
+    ok(!!status && /CHECK/i.test(status), 'SQLite: status is limited to pending, verified and collected')
+    const broken = new Database(join(work, 'v7-broken.db'))
+    ensureAcademicSchema(broken)
+    broken.exec('DROP TABLE treasury_auth_sessions')
+    broken.exec('CREATE TABLE treasury_auth_sessions (x INTEGER)')
+    broken.pragma('user_version = 7')
+    let err: unknown = null
+    try {
+      ensureAcademicSchema(broken)
+    } catch (e) {
+      err = e
+    }
+    ok(!!err && Number(broken.pragma('user_version', { simple: true })) === 7, 'SQLite migration error is loud: it throws and user_version stays 7', String(err).slice(0, 80))
+    broken.close()
+    old.close()
+  } else {
+    const L = t.db as PgSqlDb
+    await L.run('DROP TABLE treasury_auth_sessions')
+    await L.run('UPDATE schema_version SET version = 9 WHERE id = 1')
+    await ensurePostgresSchema(L)
+    ok((await readPostgresSchemaVersion(L)) === 10 && (await t.tables()).includes('treasury_auth_sessions') && (await t.columns('treasury_auth_sessions')).includes('adminTokenHash'), 'Postgres migration: version 9 → 10 adds treasury_auth_sessions')
+    ok((await repo.getCampus(north.id)).name === 'North Campus', 'Postgres migration: existing rows are kept')
+    await ensurePostgresSchema(L)
+    ok((await readPostgresSchemaVersion(L)) === 10, 'Postgres migration to 10 is idempotent')
+    await L.run('DROP TABLE treasury_auth_sessions')
+    await L.run('CREATE TABLE treasury_auth_sessions (x INTEGER)')
+    await L.run('UPDATE schema_version SET version = 9 WHERE id = 1')
+    let err: unknown = null
+    try {
+      await ensurePostgresSchema(L)
+    } catch (e) {
+      err = e
+    }
+    ok(!!err && (await readPostgresSchemaVersion(L)) === 9, 'Postgres migration error is loud: it throws, version stays 9', String(err).slice(0, 80))
+    await L.run('DROP TABLE treasury_auth_sessions')
+    await ensurePostgresSchema(L)
+  }
   await t.close()
 }
 
@@ -297,6 +437,77 @@ async function routeChecks() {
     ok(r.status === 401, 'status route: no admin session → 401', String(r.status))
     r = await call(callbackPOST, 'POST', '/api/auth/treasury/callback', null, [1])
     ok(r.status === 400 && r.body.ok === false, 'callback route: non-object body → 400', String(r.status))
+
+    // L3: the callback body is capped at 4 KB, enforced before parsing (no request.json()).
+    const bigText = 'x'.repeat(5000)
+    r = await call(callbackPOST, 'POST', '/api/auth/treasury/callback', null, undefined)
+    ok(r.status === 400, 'callback route: empty body → 400', String(r.status))
+    const rawCall = async (body: string, extra: Record<string, string> = {}) => {
+      const req = new NextRequest('http://localhost/api/auth/treasury/callback', { method: 'POST', headers: { 'content-type': 'application/json', ...extra }, body })
+      const res = await callbackPOST(req)
+      return { status: res.status, body: (await res.json().catch(() => null)) as any }
+    }
+    let raw = await rawCall(bigText)
+    ok(raw.status === 413, 'L3: a 5000-byte body → 413 (before it is parsed: it is not JSON, so a parse would have said 400)', String(raw.status))
+    raw = await rawCall(JSON.stringify({ v: 1, sid: 'a'.repeat(32), nonce: 'b'.repeat(48), address: 'A'.repeat(58), signature: 'S'.repeat(5000) }))
+    ok(raw.status === 413, 'L3: a JSON body over 4 KB → 413', String(raw.status))
+    raw = await rawCall('{}', { 'content-length': '9999' })
+    ok(raw.status === 413, 'L3: a declared Content-Length over 4 KB → 413 without reading the body', String(raw.status))
+    raw = await rawCall(JSON.stringify({ v: 1, sid: 'a'.repeat(32), nonce: 'b'.repeat(48), address: 'A'.repeat(58), signature: 'S'.repeat(88) }))
+    ok(raw.status === 410, 'L3: a normal-size body is still processed (unknown sid → 410)', String(raw.status))
+
+    // M1 over the routes: the challenge goes through one "instance" and the callback and status through another.
+    await catalog.setCampusTreasury(north.id, { treasuryAddress: TA }, 'admin@example.edu', 'testnet')
+    {
+      const { resetTreasuryAuthStoreForTests } = await import('../../lib/storage')
+      const chA = await call(challengePOST, 'POST', '/api/auth/treasury/challenge', SUPER, { campusId: north.id })
+      resetTreasuryAuthStoreForTests() // a fresh store handle, as on another serverless instance
+      const globals = Object.keys(globalThis).filter((k) => /treasury/i.test(k))
+      ok(globals.length === 0, 'two instances: there is no in-process session cache on globalThis', globals.join(','))
+      const msgB = buildTreasuryAuthMessage(ORIGIN, north.id, TA, chA.body.sid, chA.body.nonce)
+      const cbB = await call(callbackPOST, 'POST', '/api/auth/treasury/callback', null, { v: 1, sid: chA.body.sid, nonce: chA.body.nonce, address: TA, signature: sign(msgB, T.sk) })
+      ok(cbB.status === 200, 'two instances: callback through a fresh handle completes the challenge (not 410)', String(cbB.status))
+      resetTreasuryAuthStoreForTests()
+      const stB = await call(statusGET, 'GET', '/api/auth/treasury/status?sid=' + chA.body.sid, SUPER)
+      ok(stB.status === 200 && stB.body.status === 'verified' && !!cookieFrom(stB), 'two instances: status through another fresh handle collects the cookie')
+      const stC = await call(statusGET, 'GET', '/api/auth/treasury/status?sid=' + chA.body.sid, SUPER)
+      ok(stC.body?.status === 'expired', 'status after collect → expired')
+      const cbC = await call(callbackPOST, 'POST', '/api/auth/treasury/callback', null, { v: 1, sid: chA.body.sid, nonce: chA.body.nonce, address: TA, signature: sign(msgB, T.sk) })
+      ok(cbC.status === 410, 'callback after collect → 410', String(cbC.status))
+    }
+    // L1 and L2 over the route: v as a string and a non-standard signature are refused.
+    {
+      const chV = await call(challengePOST, 'POST', '/api/auth/treasury/challenge', SUPER, { campusId: north.id })
+      const msgV = buildTreasuryAuthMessage(ORIGIN, north.id, TA, chV.body.sid, chV.body.nonce)
+      const sigV = sign(msgV, T.sk)
+      let x = await call(callbackPOST, 'POST', '/api/auth/treasury/callback', null, { v: '1', sid: chV.body.sid, nonce: chV.body.nonce, address: TA, signature: sigV })
+      ok(x.status === 400, 'L1 route: v "1" (string) → 400', String(x.status))
+      x = await call(callbackPOST, 'POST', '/api/auth/treasury/callback', null, { v: 1, sid: chV.body.sid, nonce: chV.body.nonce, address: TA, signature: sigV.replace(/=+$/, '') })
+      ok(x.status === 401, 'L2 route: unpadded signature → 401', String(x.status))
+    }
+    // Failed callbacks per sid: 10 a minute, then 429 (even for a correct one); another sid is unaffected.
+    {
+      const chF = await call(challengePOST, 'POST', '/api/auth/treasury/challenge', SUPER, { campusId: north.id })
+      const chG = await call(challengePOST, 'POST', '/api/auth/treasury/challenge', SUPER, { campusId: north.id })
+      const wrong = { v: 1, sid: chF.body.sid, nonce: 'f'.repeat(48), address: TA, signature: 'A'.repeat(86) + '==' }
+      const codes: number[] = []
+      for (let i = 0; i < 10; i++) codes.push((await call(callbackPOST, 'POST', '/api/auth/treasury/callback', null, wrong)).status)
+      ok(codes.every((c) => c === 401), 'per-sid limit: ten failed callbacks are answered normally (401)', codes.join(','))
+      const msgF = buildTreasuryAuthMessage(ORIGIN, north.id, TA, chF.body.sid, chF.body.nonce)
+      const eleventh = await call(callbackPOST, 'POST', '/api/auth/treasury/callback', null, { v: 1, sid: chF.body.sid, nonce: chF.body.nonce, address: TA, signature: sign(msgF, T.sk) })
+      ok(eleventh.status === 429, 'per-sid limit: the 11th attempt on that sid → 429', String(eleventh.status))
+      const msgG = buildTreasuryAuthMessage(ORIGIN, north.id, TA, chG.body.sid, chG.body.nonce)
+      const other2 = await call(callbackPOST, 'POST', '/api/auth/treasury/callback', null, { v: 1, sid: chG.body.sid, nonce: chG.body.nonce, address: TA, signature: sign(msgG, T.sk) })
+      ok(other2.status === 200, 'per-sid limit: another sid is not affected', String(other2.status))
+    }
+    // L4: logout clears the Treasury cookie as well as the admin session cookie.
+    {
+      const { POST: logoutPOST } = await import('../../app/auth/logout/route')
+      const res = await logoutPOST(new NextRequest('http://localhost/auth/logout', { method: 'POST', headers: { origin: 'http://localhost', cookie: 'mc_treasury_auth=abc; mc_admin_session=def' } }))
+      const cookies = res.headers.getSetCookie()
+      const cleared = (name: string) => cookies.some((c) => c.startsWith(name + '=;') && /Max-Age=0/i.test(c) && /Path=\//.test(c))
+      ok(res.status === 303 && cleared('mc_admin_session') && cleared('mc_treasury_auth'), 'L4: logout clears mc_admin_session and mc_treasury_auth', cookies.map((c) => c.split(';')[0]).join(' | '))
+    }
 
     // Full sign-in for the super admin.
     const signIn = async (token: string, campusId: number, acct = T): Promise<string | null> => {

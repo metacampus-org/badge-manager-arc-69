@@ -117,10 +117,10 @@ async function main() {
 
     // --- Schema: idempotent, versioned, constraints -------------------------------
     const pg = await openPg()
-    ok((await readPostgresSchemaVersion(pg)) === POSTGRES_SCHEMA_VERSION && POSTGRES_SCHEMA_VERSION === 9 && ACADEMIC_SCHEMA_VERSION === 7, 'schema_version table records version 9 (SQLite user_version 7)')
+    ok((await readPostgresSchemaVersion(pg)) === POSTGRES_SCHEMA_VERSION && POSTGRES_SCHEMA_VERSION === 10 && ACADEMIC_SCHEMA_VERSION === 8, 'schema_version table records version 10 (SQLite user_version 8)')
     await ensurePostgresSchema(pg)
     await ensurePostgresSchema(pg)
-    ok((await readPostgresSchemaVersion(pg)) === 9, 'ensurePostgresSchema is idempotent (ran 3 times)')
+    ok((await readPostgresSchemaVersion(pg)) === 10, 'ensurePostgresSchema is idempotent (ran 3 times)')
     const versions = await pg.rawQuery('SELECT CAST(COUNT(*) AS INTEGER) AS n FROM schema_version')
     ok(Number(versions.rows[0].n) === 1, 'schema_version keeps a single row')
     ok(
@@ -268,7 +268,7 @@ async function main() {
       await ensurePostgresSchema(old)
       const oldIdx = (await old.rawQuery(`SELECT indexname FROM pg_indexes WHERE schemaname = 'public'`)).rows.map((r) => String(r.indexname))
       const oldTables = (await old.rawQuery(`SELECT tablename FROM pg_tables WHERE schemaname = 'public'`)).rows.map((r) => String(r.tablename))
-      ok((await readPostgresSchemaVersion(old)) === 9, 'ensurePostgresSchema moves a v6 database to version 9')
+      ok((await readPostgresSchemaVersion(old)) === 10, 'ensurePostgresSchema moves a v6 database to version 10')
       ok(oldTables.includes('badge_requests') && oldIdx.includes('ux_badge_requests_campus_hash') && oldIdx.includes('idx_badge_issuances_wallet_asa'), 'v6 → v7 adds badge_requests and the wallet + ASA index')
       ok(!oldIdx.includes('ux_badge_issuances_asa'), 'v6 → v7 drops the per-ASA issuance unique')
       const kept = await old.all<{ asaId: number }>('SELECT asaId FROM blank_mc_tokens')

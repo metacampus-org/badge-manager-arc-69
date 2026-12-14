@@ -11,7 +11,15 @@ All notable changes to the metaCAMPUS demo repository are listed here.
 - `GET /api/badge-requests` adds `treasuryAuth` (`authorized`, `treasury`, `message`). `GET /api/badge-requests/:id` still shows an issuance with Google only, but returns the fresh unsigned seal group only with a Treasury sign-in (otherwise `unsignedTxns: null`, `treasuryAuthRequired: true` and the prompt).
 - Dashboard: without a Treasury sign-in, **Approve…**, **Approve and queue seal group** and **Record seal** are disabled with the prompt, and **Sign in as campus Treasury** opens a dialog (campus picker when the admin sees more than one campus, QR and deep link, status polling) that enables them once verified. After Google sign-in, an optional, skippable step (`/auth/treasury`) offers the same sign-in.
 - Google-only access is unchanged for campuses, courses (no deletes), and viewing, recording and verifying badge requests. The super-admin wallet sign-up approval on auth app `777397044` is unchanged. TestNet only; MainNet stays blocked. The web never holds keys, signs or submits.
-- The Treasury sign-in status poll (`GET /api/auth/treasury/status`) is on the general rate limit, like the mC Wallet sign-in poll.
+- The Treasury sign-in status poll (`GET /api/auth/treasury/status`) has its own rate-limit bucket (see the follow-up below).
+
+### Treasury sign-in sessions in the database, separate rate-limit buckets, stricter callback
+
+- Sessions are in the database (`treasury_auth_sessions`), not process memory, so the flow works across serverless instances. SQLite `user_version` 7 → 8 and Postgres `schema_version` 9 → 10 add the table; a failed migration throws and rolls back. The wire protocol is unchanged (sid 32 and nonce 48 lowercase hex, same callback body, same paths).
+- Status changes are single conditional updates checked by row count: exactly one of N identical callbacks wins; a repeat after verify is `409`, after collect `410`; only one status poll gets the cookie. Expired rows are pruned on use.
+- Rate limits: `treasury-poll` 60 a minute, `treasury-challenge` 10, `treasury-callback` 20 plus 10 failures per sid, and `admin-session` 60 (before: 20, shared with everything under `/api/auth`), each per IP, so the 2.5 s poll no longer starves the others. Counters stay in memory: per instance on Vercel.
+- Callback: `v` must be the number 1; the signature must be standard padded base64 (88 characters, 64 bytes); the body is capped at 4 KB (`413`) before parsing.
+- Signing out also clears `mc_treasury_auth`.
 
 ### Campus Treasury address set by the super admin in Campuses
 
