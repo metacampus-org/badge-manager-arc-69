@@ -72,6 +72,14 @@ export interface BadgeRequestDeps {
   mcTokenAsaId?: number
 }
 
+/**
+ * 409 when the campus Treasury is not the mC Token freeze and clawback account: it can sign in and
+ * manage its campuses, but cannot seal metaBADGES.
+ */
+export function treasuryRolesMessage(assetId: number = MC_TOKEN_ASA_ID): string {
+  return `This Treasury isn't the mC Token (ASA ${assetId}) freeze and clawback account, so it can sign in and manage campuses but can't seal metaBADGES. Set this campus's Treasury to the account that holds those roles.`
+}
+
 export function notOptedInMessage(assetId: number = MC_TOKEN_ASA_ID): string {
   return `The student wallet has not opted in to mC Token (ASA ${assetId}). Ask the student to opt in, then approve again.`
 }
@@ -343,7 +351,7 @@ export async function approveBadgeRequest(deps: BadgeRequestDeps, body: unknown,
     throw new AcademicError(503, HOLDINGS_UNAVAILABLE_MESSAGE)
   }
   if (holdings.freeze !== issuer || holdings.clawback !== issuer) {
-    throw new AcademicError(409, `mC Token (ASA ${assetId}) freeze and clawback accounts must be the Treasury for metaBADGE issuance.`)
+    throw new AcademicError(409, treasuryRolesMessage(assetId))
   }
   if (holdings.decimals !== 0) throw new AcademicError(409, decimalsMessage(assetId))
   if (!holdings.student.optedIn) throw new AcademicError(409, notOptedInMessage(assetId))

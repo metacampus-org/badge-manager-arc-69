@@ -86,6 +86,18 @@ export class TreasuryAuthSessionRepo {
     return r.changes === 1
   }
 
+  /**
+   * Login rows: pending → verified, recording the verified signer as the row's treasury (the picked
+   * campus is only the entry point, so its Treasury may differ from the signer). True if it changed.
+   */
+  async markLoginVerified(sid: string, signer: string, nowIso: string): Promise<boolean> {
+    const r = await this.db.run(
+      "UPDATE treasury_auth_sessions SET status = 'verified', treasury = ? WHERE sid = ? AND purpose = 'login' AND status = 'pending' AND expiresAt > ?",
+      [signer, sid, nowIso]
+    )
+    return r.changes === 1
+  }
+
   /** verified → collected (cookie handed out). True only for the one caller that made the change. */
   async markCollected(sid: string): Promise<boolean> {
     const r = await this.db.run("UPDATE treasury_auth_sessions SET status = 'collected' WHERE sid = ? AND status = 'verified'", [sid])

@@ -16,7 +16,7 @@ export async function academicRoute(
   handler: (repo: CatalogStore, session: AdminSessionPayload) => unknown | Promise<unknown>,
   successStatus = 200
 ): Promise<NextResponse> {
-  // A Treasury-only login may use these routes, scoped to its one campus by withCampusScope.
+  // A Treasury-only login may use these routes, scoped to the campuses with that Treasury by withCampusScope.
   const auth = await requireAdminSession(request, { allowTreasuryLogin: true })
   if (!auth.ok) return auth.response
 

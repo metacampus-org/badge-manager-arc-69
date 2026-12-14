@@ -277,6 +277,13 @@ function migrateTreasuryAuthSessions(db: Database.Database): void {
  * rows keep purpose 'step-up'. Throws (and the surrounding transaction rolls back) if a column is
  * still missing afterwards.
  */
+const TREASURY_LOGIN_SERVER_TABLES = [
+  'CREATE TABLE IF NOT EXISTS treasury_login_sessions (loginId TEXT PRIMARY KEY, treasury TEXT NOT NULL, createdAt TEXT NOT NULL, expiresAt TEXT NOT NULL, endedAt TEXT)',
+  'CREATE INDEX IF NOT EXISTS idx_treasury_login_sessions_treasury ON treasury_login_sessions(treasury)',
+  'CREATE TABLE IF NOT EXISTS treasury_login_campus_left (campusId INTEGER PRIMARY KEY, leftGen INTEGER NOT NULL DEFAULT 0)',
+  'CREATE TABLE IF NOT EXISTS treasury_login_campus_snapshot (loginId TEXT NOT NULL, campusId INTEGER NOT NULL, leftGen INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (loginId, campusId))',
+]
+
 function migrateTreasuryLoginColumns(db: Database.Database): void {
   if (!tableHasColumn(db, 'treasury_auth_sessions', 'purpose')) {
     db.exec("ALTER TABLE treasury_auth_sessions ADD COLUMN purpose TEXT NOT NULL DEFAULT 'step-up' CHECK (purpose IN ('step-up', 'login'))")
@@ -286,6 +293,18 @@ function migrateTreasuryLoginColumns(db: Database.Database): void {
   }
   if (!tableHasColumn(db, 'treasury_auth_sessions', 'purpose') || !tableHasColumn(db, 'treasury_auth_sessions', 'failure')) {
     throw new Error('Treasury login migration failed: treasury_auth_sessions.purpose or .failure is missing. No rows were changed.')
+    // v9 also (L2): server-side Treasury login sessions, the per-campus leftGen counter and each
+  // login's snapshot of those counters.
+  for (const sql of TREASURY_LOGIN_SERVER_TABLES) db.exec(sql)
+  if (!tableHasColumn(db, 'treasury_login_sessions', 'loginId') || !tableHasColumn(db, 'treasury_login_campus_left', 'leftGen')) {
+    throw new Error('Treasury login migration failed: treasury_login_sessions or treasury_login_campus_left is missing. No rows were changed.')
+  }
+}
+  // v9 also (L2): server-side Treasury login sessions, the per-campus leftGen counter and each
+  // login's snapshot of those counters.
+  for (const sql of TREASURY_LOGIN_SERVER_TABLES) db.exec(sql)
+  if (!tableHasColumn(db, 'treasury_login_sessions', 'loginId') || !tableHasColumn(db, 'treasury_login_campus_left', 'leftGen')) {
+    throw new Error('Treasury login migration failed: treasury_login_sessions or treasury_login_campus_left is missing. No rows were changed.')
   }
 }
 
@@ -594,6 +613,14 @@ export function nocase(db: SqlDb, expr: string): string {
 // Repository (CatalogStore on SQLite or Postgres via SqlDb)
 // ---------------------------------------------------------------------------
 
+/** L2: a campus's Treasury login membership may have changed; older logins no longer include it. */
+async function bumpCampusLoginLeft(db: SqlDb, campusId: number): Promise<void> {
+  await db.run(
+    'INSERT INTO treasury_login_campus_left ("campusId", "leftGen") VALUES (?, 1) ON CONFLICT ("campusId") DO UPDATE SET "leftGen" = treasury_login_campus_left."leftGen" + 1',
+    [campusId]
+  )
+}
+
 export class AcademicStructureRepo {
   private db: SqlDb
 
@@ -674,6 +701,7 @@ export class AcademicStructureRepo {
     if (existing.archivedAt) return existing
     const ts = now()
     await this.db.transaction(async () => {
+      await bumpCampusLoginLeft(this.db, id)
       await this.db.run(
         `UPDATE courses SET archivedAt = ?, updatedAt = ?
          WHERE archivedAt IS NULL AND departmentId IN (SELECT id FROM departments WHERE campusId = ?)`,
@@ -693,7 +721,10 @@ export class AcademicStructureRepo {
     const existing = await this.getCampus(id)
     if (!existing.archivedAt) return existing
     try {
-      await this.db.run('UPDATE campuses SET archivedAt = NULL, updatedAt = ? WHERE id = ?', [now(), id])
+      await this.db.transaction(async () => {
+        await this.db.run('UPDATE campuses SET archivedAt = NULL, updatedAt = ? WHERE id = ?', [now(), id])
+        await bumpCampusLoginLeft(this.db, id)
+      })
     } catch (e) {
       translateConstraint(e, 'A campus')
     }
@@ -743,6 +774,7 @@ export class AcademicStructureRepo {
       if (oldAddress === address) return null
       const ts = now()
       await this.db.run('UPDATE campuses SET treasuryAddress = ?, updatedAt = ? WHERE id = ?', [address, ts, id])
+      await bumpCampusLoginLeft(this.db, id)
       return this.db.insert(
         'INSERT INTO campus_treasury_history (campusId, oldAddress, newAddress, changedBy, changedAt, network) VALUES (?, ?, ?, ?, ?, ?)',
         [id, oldAddress, address, actor, ts, network]

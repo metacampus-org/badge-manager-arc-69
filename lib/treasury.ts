@@ -70,6 +70,17 @@ export function resolveCampusTreasury(campus: CampusTreasuryRef): { address: str
   return null
 }
 
+/**
+ * The Treasury address that decides Treasury-LOGIN scope for a campus: the campus row first, then
+ * CAMPUS_TREASURY_ADDRESSES. The global NEXT_PUBLIC_CAMPUS_TREASURY_ADDRESS fallback is not counted,
+ * because it would put every campus without its own Treasury into one login. Approve keeps
+ * resolveCampusTreasury (with the fallback) as before.
+ */
+export function loginScopeTreasuryForCampus(campus: CampusTreasuryRef): string | null {
+  const r = resolveCampusTreasury(campus)
+  return r && r.source !== 'env-default' ? r.address : null
+}
+
 /** The resolved Treasury address for a campus (see resolveCampusTreasury), or null when none is configured. */
 export function treasuryAddressForCampus(campus: CampusTreasuryRef): string | null {
   return resolveCampusTreasury(campus)?.address ?? null

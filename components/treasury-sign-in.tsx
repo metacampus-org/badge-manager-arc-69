@@ -16,7 +16,7 @@ import { TREASURY_AUTH_REQUIRED_MESSAGE } from "@/lib/treasury-messages"
  * Google sign-in.
  *
  * purpose="login" is the Treasury-only login (no Google session, protocol section 7): the same
- * QR and status poll, and the server sets the mc_treasury_login cookie for that one campus, or
+ * QR and status poll, and the server sets the mc_treasury_login cookie for every campus with that Treasury, or
  * answers 'failed' with the reason (for example "This wallet isn't the Treasury for any campus.").
  *
  * When the challenge cannot be created (server not configured, network error, timeout), the panel
@@ -229,6 +229,7 @@ export function TreasurySignInPanel({
 
       {phase === "waiting" && challenge && (
         <div className="space-y-3">
+          <p className="text-sm font-medium" data-testid="treasury-scan-own-qr">Only scan a QR code you opened yourself.</p>
           <p className="text-sm">
             Scan with <strong>mC Badge Manager App</strong> and approve as the Treasury of <strong>{campusName(challenge.campusId)}</strong>{" "}
             (<span className="font-mono">{short(challenge.treasury)}</span>). The phone signs this sign-in only, never a transaction.

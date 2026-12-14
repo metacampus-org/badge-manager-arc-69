@@ -10,6 +10,7 @@ import { BadgeRequestRepo } from '../badge-requests'
 import { TreasuryAuthSessionRepo } from '../treasury-auth-store'
 import { UniversityRecordsRepo } from '../university-records'
 import { databaseUrlFromEnv, getPostgresSqlDb } from './postgres'
+import { sqliteSqlDb, type SqlDb } from './sql-db'
 
 export type { CatalogStore, CatalogListOptions, Campus, Department, AcademicCourse } from './types'
 export { createPostgresCatalogStore } from './postgres-catalog-store'
@@ -132,6 +133,13 @@ export function getTreasuryAuthStore(): TreasuryAuthSessionRepo {
     treasuryAuthStore = url ? new TreasuryAuthSessionRepo(getPostgresSqlDb(url)) : getSQLiteService().getTreasuryAuthRepo()
   }
   return treasuryAuthStore
+}
+
+/** The SqlDb behind the Treasury sign-in store (Postgres when DATABASE_URL is set, else SQLite). */
+export async function getTreasuryAuthDb(): Promise<SqlDb> {
+  const url = databaseUrlFromEnv()
+  if (url) return getPostgresSqlDb(url)
+  return sqliteSqlDb(getSQLiteService().database)
 }
 
 export function resetTreasuryAuthStoreForTests(): void {

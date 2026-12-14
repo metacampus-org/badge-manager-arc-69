@@ -219,6 +219,25 @@ export const POSTGRES_SCHEMA_STATEMENTS: readonly string[] = [
   // v11: Treasury-only login sessions share the table; existing rows are step-ups for a Google admin.
   `ALTER TABLE treasury_auth_sessions ADD COLUMN IF NOT EXISTS purpose TEXT NOT NULL DEFAULT 'step-up' CHECK (purpose IN ('step-up', 'login'))`,
   `ALTER TABLE treasury_auth_sessions ADD COLUMN IF NOT EXISTS failure TEXT`,
+  // v11 also (L2): server-side Treasury login sessions, per-campus leftGen and snapshots (see SQLite v9).
+  `CREATE TABLE IF NOT EXISTS treasury_login_sessions (
+    "loginId" TEXT PRIMARY KEY,
+    treasury TEXT NOT NULL,
+    "createdAt" TEXT NOT NULL,
+    "expiresAt" TEXT NOT NULL,
+    "endedAt" TEXT
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_treasury_login_sessions_treasury ON treasury_login_sessions(treasury)`,
+  `CREATE TABLE IF NOT EXISTS treasury_login_campus_left (
+    "campusId" INTEGER PRIMARY KEY,
+    "leftGen" INTEGER NOT NULL DEFAULT 0
+  )`,
+  `CREATE TABLE IF NOT EXISTS treasury_login_campus_snapshot (
+    "loginId" TEXT NOT NULL,
+    "campusId" INTEGER NOT NULL,
+    "leftGen" INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY ("loginId", "campusId")
+  )`,
   // University sign-ups and transcripts (same columns as SQLite; courses and verificationDocuments are JSON text).
   `CREATE TABLE IF NOT EXISTS transcripts (
     id SERIAL PRIMARY KEY,

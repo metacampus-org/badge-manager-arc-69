@@ -53,5 +53,5 @@ export async function POST(request: NextRequest) {
 }
 
 export async function DELETE(request: NextRequest) {
-  return studentMethodNotAllowed(request, 'Students cannot be deleted; archive them instead.', 'GET, POST')
+  return studentMethodNotAllowed(request, 'Deleting is not permitted. Archive the student instead.', 'GET, POST')
 }

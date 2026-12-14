@@ -5,12 +5,14 @@ import { cookieOptions } from '@/lib/admin-google-auth'
 import { requireAdminSession } from '@/lib/server-auth'
 import { assertCampusIdAccess } from '@/lib/student-api'
 import { getCatalogStore } from '@/lib/storage'
+import { treasuryAddressForCampus } from '@/lib/treasury'
 import { ServerMisconfiguredError } from '@/lib/mc-wallet-auth'
 import { resolveTreasuryCallbackOrigin } from '@/lib/treasury-callback-origin'
 import {
   TREASURY_LOGIN_BROWSER_PATTERN,
   TREASURY_LOGIN_NOT_CONFIGURED_MESSAGE,
   TREASURY_LOGIN_PENDING_COOKIE,
+  TREASURY_LOGIN_CHOOSE_CAMPUS_MESSAGE,
   adminSessionIdFromRequest,
   beginTreasuryAuth,
   loginOwnerId,
@@ -92,15 +94,23 @@ async function loginChallenge(request: NextRequest, body: Record<string, unknown
     if (body.campusId === undefined || body.campusId === null || body.campusId === '') {
       throw new AcademicError(400, 'Choose your campus first.')
     }
-    const campusId = parseId(body.campusId, 'campusId')
-    const campus = await getCatalogStore().getCampus(campusId)
-    if (campus.archivedAt) throw new AcademicError(409, 'This campus is archived.')
+    // L3: unknown, archived and no-Treasury campuses get the same 404, so the public picker cannot be
+    // probed for campuses it does not list.
+    const notListed = new AcademicError(404, TREASURY_LOGIN_CHOOSE_CAMPUS_MESSAGE)
+    let campus
+    try {
+      campus = await getCatalogStore().getCampus(parseId(body.campusId, 'campusId'))
+    } catch (error) {
+      if (error instanceof AcademicError && (error.status === 404 || error.status === 400)) throw notListed
+      throw error
+    }
+    if (campus.archivedAt || !treasuryAddressForCampus(campus)) throw notListed
     const { origin, source } = resolveTreasuryCallbackOrigin()
     const existing = request.cookies.get(TREASURY_LOGIN_PENDING_COOKIE)?.value
     const browserToken = existing && TREASURY_LOGIN_BROWSER_PATTERN.test(existing) ? existing : newLoginBrowserToken()
     const owner = loginOwnerId(browserToken) as string
     const challenge = await beginTreasuryAuth({ campus, adminSessionId: owner, origin, purpose: 'login' })
-    treasuryAuthDevLog(`login ${shortSid(challenge.sid)} started (campus picked: ${campusId}); callback ${challenge.callback} (from ${source})`)
+    treasuryAuthDevLog(`login ${shortSid(challenge.sid)} started (campus picked: ${campus.id}); callback ${challenge.callback} (from ${source})`)
     const res = NextResponse.json({ success: true, purpose: 'login', ...challenge }, { headers })
     res.cookies.set(TREASURY_LOGIN_PENDING_COOKIE, browserToken, cookieOptions(TREASURY_LOGIN_PENDING_PATH, PENDING_MAX_AGE_SEC))
     return res

@@ -111,6 +111,9 @@ async function migrationChecks() {
   const campus = await repo.createCampus({ name: 'North Campus', code: 'NTH' })
   const cols = await t.columns('treasury_auth_sessions')
   ok(cols.includes('purpose') && cols.includes('failure'), 'schema: treasury_auth_sessions has purpose and failure')
+  for (const table of ['treasury_login_sessions', 'treasury_login_campus_left', 'treasury_login_campus_snapshot']) {
+    ok((await t.columns(table)).length > 0, 'schema: ' + table + ' exists (L2)')
+  }
   const step = await sessions.create({ sid: 'a'.repeat(32), nonce: 'b'.repeat(48), campusId: campus.id, treasury: 'T'.repeat(58), origin: ORIGIN, adminTokenHash: 'h'.repeat(32), expiresAt: new Date(Date.now() + 60000).toISOString(), createdAt: new Date().toISOString(), verifiedAt: null } as any)
   void step
   const row = await sessions.get('a'.repeat(32))
@@ -324,9 +327,11 @@ async function routeChecks() {
     r = await call(challenge.POST, 'POST', '/api/auth/treasury/challenge', {}, { purpose: 'login' })
     ok(r.status === 400 && r.body.error === 'Choose your campus first.', 'login challenge: no campus picked → 400', String(r.status))
     r = await call(challenge.POST, 'POST', '/api/auth/treasury/challenge', {}, { purpose: 'login', campusId: bare.id })
-    ok(r.status === 409, 'login challenge: campus without a Treasury → 409 (no QR)', String(r.status))
+    ok(r.status === 404 && r.body.error === 'Choose a campus from the list.', 'L3: login challenge for a campus without a Treasury → 404 "Choose a campus from the list."', String(r.status) + ' ' + r.body?.error)
     r = await call(challenge.POST, 'POST', '/api/auth/treasury/challenge', {}, { purpose: 'login', campusId: 99999 })
-    ok(r.status === 404, 'login challenge: unknown campus → 404', String(r.status))
+    ok(r.status === 404 && r.body.error === 'Choose a campus from the list.', 'L3: login challenge for an unknown campus → same 404', String(r.status))
+    r = await call(challenge.POST, 'POST', '/api/auth/treasury/challenge', {}, { purpose: 'login', campusId: 'abc' })
+    ok(r.status === 404 && r.body.error === 'Choose a campus from the list.', 'L3: login challenge with a malformed campus id → same 404', String(r.status))
     setEnv({ MC_MANAGER_CALLBACK_BASE_URL: undefined })
     r = await call(challenge.POST, 'POST', '/api/auth/treasury/challenge', {}, { purpose: 'login', campusId: north.id })
     ok(r.status === 500 && r.body.error === 'server_misconfigured' && r.body.message === TREASURY_CALLBACK_NOT_SET_MESSAGE, 'login challenge: no callback origin in production → 500 with the MC_MANAGER_CALLBACK_BASE_URL text', String(r.status))
@@ -345,17 +350,17 @@ async function routeChecks() {
     const login = async (campusId: number, acct: algosdk.Account, claim?: string): Promise<Login> => {
       const ch = await call(challenge.POST, 'POST', '/api/auth/treasury/challenge', {}, { purpose: 'login', campusId })
       const pending = cookieValue(ch, 'mc_treasury_login_pending')
-      const msg = buildTreasuryAuthMessage(ORIGIN, campusId, ch.body.treasury, ch.body.sid, ch.body.nonce)
-      const cb = await call(callback.POST, 'POST', '/api/auth/treasury/callback', {}, { v: 1, sid: ch.body.sid, nonce: ch.body.nonce, address: claim ?? acct.addr.toString(), signature: sign(msg, acct.sk) })
+      const msg = buildTreasuryAuthMessage(ORIGIN, campusId, ch.body.treasury, ch.body.sid, ch.body.nonce, 'login')
+      const cb = await call(callback.POST, 'POST', '/api/auth/treasury/callback', {}, { v: 2, sid: ch.body.sid, nonce: ch.body.nonce, address: claim ?? acct.addr.toString(), signature: sign(msg, acct.sk) })
       const st = await call(status.GET, 'GET', '/api/auth/treasury/status?sid=' + ch.body.sid, { cookie: 'mc_treasury_login_pending=' + pending })
       return { cookie: cookieValue(st, 'mc_treasury_login'), challenge: ch, callback: cb, status: st }
     }
 
     const ch = await call(challenge.POST, 'POST', '/api/auth/treasury/challenge', {}, { purpose: 'login', campusId: north.id })
     const pendingSet = ch.cookies.find((c) => c.startsWith('mc_treasury_login_pending=')) || ''
-    ok(ch.status === 200 && ch.body.purpose === 'login' && /^[0-9a-f]{32}$/.test(ch.body.sid) && /^[0-9a-f]{48}$/.test(ch.body.nonce) && ch.body.treasury === TNA && ch.body.callback === ORIGIN + '/api/auth/treasury/callback', 'login challenge: protocol v1 shape, origin from MC_MANAGER_CALLBACK_BASE_URL (trailing slash stripped)')
+    ok(ch.status === 200 && ch.body.purpose === 'login' && /^[0-9a-f]{32}$/.test(ch.body.sid) && /^[0-9a-f]{48}$/.test(ch.body.nonce) && ch.body.treasury === TNA && ch.body.callback === ORIGIN + '/api/auth/treasury/callback', 'login challenge: protocol v2 shape, origin from MC_MANAGER_CALLBACK_BASE_URL (trailing slash stripped)')
     ok(/HttpOnly/i.test(pendingSet) && /SameSite=lax/i.test(pendingSet) && /Path=\/api\/auth\/treasury/.test(pendingSet) && /Max-Age=600/.test(pendingSet) && /^mc_treasury_login_pending=[0-9a-f]{64};/.test(pendingSet), 'login challenge: pending cookie is httpOnly, SameSite=Lax, path /api/auth/treasury, 10 minutes, 64 hex', pendingSet.replace(/=[0-9a-f]+/, '=…'))
-    ok(ch.body.deepLink.startsWith('mcbadgemanager://treasury-auth?v=1&sid=' + ch.body.sid + '&nonce=' + ch.body.nonce + '&campus=' + north.id + '&treasury=' + TNA + '&network=testnet&callback='), 'login challenge: same deep link format as the step-up')
+    ok(ch.body.deepLink.startsWith('mcbadgemanager://treasury-auth?v=2&purpose=login&sid=' + ch.body.sid + '&nonce=' + ch.body.nonce + '&campus=' + north.id + '&treasury=' + TNA + '&network=testnet&callback='), 'login challenge: same deep link format as the step-up')
     r = await call(status.GET, 'GET', '/api/auth/treasury/status?sid=' + ch.body.sid, {})
     ok(r.status === 404, 'login status: without the pending cookie of the browser that started it → 404', String(r.status))
     r = await call(status.GET, 'GET', '/api/auth/treasury/status?sid=' + ch.body.sid, { cookie: 'mc_treasury_login_pending=' + 'e'.repeat(64) })
@@ -368,8 +373,17 @@ async function routeChecks() {
     ok(L.callback.status === 403 && L.callback.body.error === TREASURY_LOGIN_NO_CAMPUS_MESSAGE, 'fail closed: signer is the Treasury of no campus → callback 403 "' + TREASURY_LOGIN_NO_CAMPUS_MESSAGE + '"', String(L.callback.status))
     ok(L.status.body?.status === 'failed' && L.status.body.error === TREASURY_LOGIN_NO_CAMPUS_MESSAGE && !L.cookie && cleared(L.status, 'mc_treasury_login_pending'), 'fail closed: status failed with the same message; no login cookie is set')
     ok(TREASURY_LOGIN_NO_CAMPUS_MESSAGE === "This wallet isn't the Treasury for any campus.", 'fail closed: exact UI text')
+    setEnv({ NEXT_PUBLIC_CAMPUS_TREASURY_ADDRESS: TX.addr.toString() })
+    L = await login(north.id, TX)
+    ok(L.callback.status === 403 && !L.cookie, 'login scope: a campus whose Treasury comes only from NEXT_PUBLIC_CAMPUS_TREASURY_ADDRESS is not in the login scope → 403', String(L.callback.status))
+    setEnv({ NEXT_PUBLIC_CAMPUS_TREASURY_ADDRESS: undefined })
     L = await login(north.id, TS)
-    ok(L.callback.status === 403 && L.callback.body.error === SIGNER_NOT_TREASURY_MESSAGE && L.status.body?.status === 'failed' && !L.cookie, 'signer is campus South Treasury, picked North → 403, failed, no session', String(L.callback.status))
+    ok(L.callback.status === 200 && L.status.body?.status === 'verified' && !!L.cookie, 'picked campus is only the entry point: South Treasury picks North → logged in for South', String(L.callback.status))
+    r = await call(campuses.GET, 'GET', '/api/admin/campuses', { cookie: 'mc_treasury_login=' + L.cookie })
+    const viaNorth = ((r.body?.data ?? []) as Array<{ id: number }>).map((c) => c.id)
+    ok(viaNorth.length === 1 && viaNorth[0] === south.id, 'entry point North, signer South: scope is South only', JSON.stringify(viaNorth))
+    r = await call(campusOne.PATCH, 'PATCH', '/api/admin/campuses/' + north.id, { cookie: 'mc_treasury_login=' + L.cookie }, { name: 'North Campus' }, { id: String(north.id) })
+    ok(r.status === 403 || r.status === 404, 'entry point North, signer South: cannot edit North → ' + r.status)
     L = await login(north.id, TX, TSA)
     ok(L.callback.status === 401 && L.status.body?.status === 'pending' && !L.cookie, 'claimed address with another key → 401; the login stays pending (an onlooker cannot end it)', String(L.callback.status))
 
@@ -388,10 +402,11 @@ async function routeChecks() {
     const LOGIN = 'mc_treasury_login=' + L.cookie
     const LW = await login(west.id, TN)
     const LOGIN_WEST = 'mc_treasury_login=' + LW.cookie
-    ok(!!LW.cookie, 'one Treasury, two campuses: signing in for West gives a separate West login')
+    ok(!!LW.cookie, 'one Treasury, two campuses: signing in from West works too')
 
     r = await call(adminSession.GET, 'GET', '/api/auth/admin-session', { cookie: LOGIN })
-    ok(r.body?.authenticated === true && r.body.provider === 'treasury' && r.body.role === 'campus_treasury' && r.body.isSuperAdmin === false && r.body.campusId === north.id && r.body.email === null, 'admin-session: reports the Treasury login (provider treasury, one campus)', JSON.stringify(r.body).slice(0, 160))
+    ok(r.body?.authenticated === true && r.body.provider === 'treasury' && r.body.role === 'campus_treasury' && r.body.isSuperAdmin === false && r.body.campusId === north.id && r.body.email === null, 'admin-session: reports the Treasury login (provider treasury)', JSON.stringify(r.body).slice(0, 160))
+    ok(JSON.stringify([...(r.body?.campusScopes ?? [])].sort()) === JSON.stringify([String(north.id), String(west.id)].sort()), 'admin-session: lists every campus with the signer Treasury (North and West)', JSON.stringify(r.body?.campusScopes))
     r = await call(adminSession.GET, 'GET', '/api/auth/admin-session', {})
     ok(r.body?.authenticated === false, 'admin-session: no session → not authenticated')
 
@@ -455,14 +470,26 @@ async function routeChecks() {
     ok((await catalog.getCampus(north.id)).treasuryAddress === TNA, 'matrix: North Treasury address unchanged by the non-super-admin attempts')
     r = await call(campuses.GET, 'GET', '/api/admin/campuses', { cookie: LOGIN })
     const seen = ((r.body?.data ?? []) as Array<{ id: number }>).map((c) => c.id)
-    ok(seen.length === 1 && seen[0] === north.id, 'Treasury login: the campus list holds only its campus (not West, which shares the Treasury)', JSON.stringify(seen))
+    ok(seen.length === 2 && seen.includes(north.id) && seen.includes(west.id) && !seen.includes(south.id), 'Treasury login: the campus list holds every campus with the signer Treasury (North and West), not South', JSON.stringify(seen))
     r = await call(campuses.GET, 'GET', '/api/admin/campuses', { token: ADVISOR })
     const seenG = ((r.body?.data ?? []) as Array<{ id: number }>).map((c) => c.id)
     ok(seenG.length === 1 && seenG[0] === north.id, 'Google university admin: the campus list holds only the scoped campus', JSON.stringify(seenG))
     r = await call(campusOne.GET, 'GET', '/api/admin/campuses/' + west.id, { cookie: LOGIN }, undefined, cid(west.id))
-    ok(deny(r.status), 'one Treasury, two campuses: the North login cannot read West → ' + r.status)
+    ok(r.status === 200, 'signer matches A (North) and B (West): the login started from North reads West → ' + r.status)
+    r = await call(campusOne.PATCH, 'PATCH', '/api/admin/campuses/' + west.id, { cookie: LOGIN }, { name: 'West Campus' }, cid(west.id))
+    ok(r.status === 200, 'signer matches A and B: edits West → ' + r.status)
     r = await call(campusOne.PATCH, 'PATCH', '/api/admin/campuses/' + north.id, { cookie: LOGIN_WEST }, { name: 'North Campus' }, cid(north.id))
-    ok(deny(r.status), 'one Treasury, two campuses: the West login cannot edit North → ' + r.status)
+    ok(r.status === 200, 'signer matches A and B: the login started from West edits North → ' + r.status)
+    r = await call(departments.POST, 'POST', '/api/admin/departments', { cookie: LOGIN }, { campusId: west.id, name: 'West Dept', code: 'WD' })
+    ok(r.status === 201, 'signer matches A and B: adds a department on West → ' + r.status + ' ' + (r.body?.error ?? ''))
+    const deptW = r.body?.data?.id as number
+    r = await call(courses.POST, 'POST', '/api/admin/courses', { cookie: LOGIN }, { departmentId: deptW, name: 'West Course', code: 'WC101', credits: 3 })
+    ok(r.status === 201, 'signer matches A and B: adds a course on West → ' + r.status)
+    const courseW = r.body?.data?.id as number
+    r = await call(courseArchive.POST, 'POST', '/api/admin/courses/' + courseW + '/archive', { cookie: LOGIN }, undefined, cid(courseW))
+    ok(r.status === 200, 'signer matches A and B: archives a course on West → ' + r.status)
+    r = await call(requests.GET, 'GET', '/api/badge-requests?campusId=' + west.id, { cookie: LOGIN })
+    ok(r.status === 200, 'signer matches A and B: views West badge requests → ' + r.status)
     r = await call(campusOne.PATCH, 'PATCH', '/api/admin/campuses/' + north.id, { cookie: LOGIN }, { name: 'North Campus Main' }, cid(north.id))
     ok(r.status === 200 && r.body.data.name === 'North Campus Main', 'Treasury login: edits its campus name')
     r = await call(campusOne.PATCH, 'PATCH', '/api/admin/campuses/' + north.id, { token: ADVISOR }, { name: 'North Campus' }, cid(north.id))
@@ -510,10 +537,10 @@ async function routeChecks() {
     r = await call(requestOne.GET, 'GET', '/api/badge-requests/' + issA, { cookie: LOGIN }, undefined, cid(issA))
     ok(r.status === 200 && Array.isArray(r.body.data.unsignedTxns), 'Treasury login: views the issuance with its unsigned group', String(r.status))
     r = await call(requestOne.GET, 'GET', '/api/badge-requests/' + issA, { cookie: LOGIN_WEST }, undefined, cid(issA))
-    ok(deny(r.status), 'West login (same Treasury) cannot view a North issuance → ' + r.status)
+    ok(r.status === 200, 'West login (same Treasury) views a North issuance → ' + r.status)
     const TXID = 'B'.repeat(52)
     r = await call(sealed.POST, 'POST', '/api/badge-requests/' + issA + '/sealed', { cookie: LOGIN_WEST }, { txId: TXID }, cid(issA))
-    ok(deny(r.status), 'West login cannot Record seal for North → ' + r.status)
+    ok(r.status !== 403 && r.status !== 404, 'West login (same Treasury) is in scope for North Record seal → ' + r.status)
     r = await call(sealed.POST, 'POST', '/api/badge-requests/' + issA + '/sealed', { cookie: LOGIN }, { txId: TXID }, cid(issA))
     ok(r.status === 200 && r.body.data.status === 'sealed', 'Treasury login: Record seal on its campus → 200', String(r.status) + ' ' + (r.body?.error ?? ''))
     r = await call(approve.POST, 'POST', '/api/badge-requests/approve', { cookie: LOGIN }, approveBody(north.id, hashB, courseN.id))
@@ -527,22 +554,119 @@ async function routeChecks() {
     r = await call(campusOne.GET, 'GET', '/api/admin/campuses/' + north.id, { token: 'not.a-valid-token', cookie: LOGIN }, undefined, cid(north.id))
     ok(r.status === 401, 'Google precedence: an invalid Google token is not rescued by the login cookie → 401', String(r.status))
 
-    // Login revalidation on every request.
-    await catalog.setCampusTreasury(north.id, { treasuryAddress: TX.addr.toString() }, 'admin@example.edu', 'testnet')
+    // Login revalidation on every request: the scope is recomputed.
+    await catalog.setCampusTreasury(west.id, { treasuryAddress: TX.addr.toString() }, 'admin@example.edu', 'testnet')
+    r = await call(campusOne.GET, 'GET', '/api/admin/campuses/' + west.id, { cookie: LOGIN }, undefined, cid(west.id))
+    ok(deny(r.status), "changing B's (West) Treasury drops B from the login → " + r.status)
     r = await call(campusOne.GET, 'GET', '/api/admin/campuses/' + north.id, { cookie: LOGIN }, undefined, cid(north.id))
-    ok(r.status === 401, 'Treasury changed after login → 401 (sign in again)', String(r.status))
+    ok(r.status === 200, "changing B's Treasury: A (North) stays in scope → " + r.status)
+    r = await call(campusOne.PATCH, 'PATCH', '/api/admin/campuses/' + west.id, { cookie: LOGIN }, { name: 'West Campus' }, cid(west.id))
+    ok(deny(r.status), "changing B's Treasury: cannot edit B → " + r.status)
+    await catalog.setCampusTreasury(west.id, { treasuryAddress: TNA }, 'admin@example.edu', 'testnet')
+    r = await call(campusOne.GET, 'GET', '/api/admin/campuses/' + west.id, { cookie: LOGIN }, undefined, cid(west.id))
+    ok(deny(r.status), 'L2: B gets the Treasury back (A to B to A): the old login does not get B back → ' + r.status)
+    r = await call(campusOne.GET, 'GET', '/api/admin/campuses/' + north.id, { cookie: LOGIN }, undefined, cid(north.id))
+    ok(r.status === 200, 'L2: A to B to A on B: A stays in scope for the old login → ' + r.status)
+    const Lback = await login(north.id, TN)
+    r = await call(campusOne.GET, 'GET', '/api/admin/campuses/' + west.id, { cookie: 'mc_treasury_login=' + Lback.cookie }, undefined, cid(west.id))
+    ok(r.status === 200, 'L2: a new login after B got the Treasury back covers B → ' + r.status)
+    await catalog.archiveCampus(west.id)
+    await catalog.unarchiveCampus(west.id)
+    r = await call(campusOne.GET, 'GET', '/api/admin/campuses/' + west.id, { cookie: 'mc_treasury_login=' + Lback.cookie }, undefined, cid(west.id))
+    ok(deny(r.status), 'L2: B archived and unarchived: the old login does not get B back → ' + r.status)
+
+    await catalog.setCampusTreasury(north.id, { treasuryAddress: TX.addr.toString() }, 'admin@example.edu', 'testnet')
+    await catalog.setCampusTreasury(west.id, { treasuryAddress: TX.addr.toString() }, 'admin@example.edu', 'testnet')
+    r = await call(campusOne.GET, 'GET', '/api/admin/campuses/' + north.id, { cookie: LOGIN }, undefined, cid(north.id))
+    ok(r.status === 401, 'Treasury changed on every campus of the login → 401 (sign in again)', String(r.status))
     r = await call(adminSession.GET, 'GET', '/api/auth/admin-session', { cookie: LOGIN })
-    ok(r.body?.authenticated === false, 'Treasury changed after login → admin-session not authenticated')
+    ok(r.body?.authenticated === false, 'Treasury changed on every campus → admin-session not authenticated')
     await catalog.setCampusTreasury(north.id, { treasuryAddress: TNA }, 'admin@example.edu', 'testnet')
+    await catalog.setCampusTreasury(west.id, { treasuryAddress: TNA }, 'admin@example.edu', 'testnet')
     r = await call(campusOne.GET, 'GET', '/api/admin/campuses/' + north.id, { cookie: LOGIN.slice(0, -2) + 'xx' }, undefined, cid(north.id))
     ok(r.status === 401, 'tampered login cookie → 401', String(r.status))
-    const Lwest2 = await login(west.id, TN)
+    const Lwest2 = await login(north.id, TN)
     await call(campusArchive.POST, 'POST', '/api/admin/campuses/' + west.id + '/archive', { token: SUPER }, undefined, cid(west.id))
     r = await call(campusOne.GET, 'GET', '/api/admin/campuses/' + west.id, { cookie: 'mc_treasury_login=' + Lwest2.cookie }, undefined, cid(west.id))
-    ok(r.status === 401, 'campus archived after login → 401', String(r.status))
+    ok(deny(r.status), 'campus B archived after login → B dropped → ' + r.status)
+    r = await call(campusOne.GET, 'GET', '/api/admin/campuses/' + north.id, { cookie: 'mc_treasury_login=' + Lwest2.cookie }, undefined, cid(north.id))
+    ok(r.status === 200, 'campus B archived: A stays in scope → ' + r.status)
+    await call(campusArchive.POST, 'POST', '/api/admin/campuses/' + north.id + '/archive', { token: SUPER }, undefined, cid(north.id))
+    r = await call(campuses.GET, 'GET', '/api/admin/campuses', { cookie: 'mc_treasury_login=' + Lwest2.cookie })
+    ok(r.status === 401, 'every campus of the login archived → 401', String(r.status))
+    await call(campusUnarchive.POST, 'POST', '/api/admin/campuses/' + north.id + '/unarchive', { token: SUPER }, undefined, cid(north.id))
     r = await call(challenge.POST, 'POST', '/api/auth/treasury/challenge', {}, { purpose: 'login', campusId: west.id })
-    ok(r.status === 409 && r.body.error === 'This campus is archived.', 'login challenge: archived campus → 409', String(r.status))
+    ok(r.status === 404 && r.body.error === 'Choose a campus from the list.', 'L3: login challenge for an archived campus → same 404', String(r.status))
 
+
+    // --- QA L1, L2, L4, demo read-only, and protocol v2 purpose binding -------------------------
+    {
+      const L1 = await login(north.id, TN)
+      const LC = 'mc_treasury_login=' + L1.cookie
+      const code0 = (await catalog.getCampus(north.id)).code
+      r = await call(campusOne.PATCH, 'PATCH', '/api/admin/campuses/' + north.id, { cookie: LC }, { code: 'NX1' }, cid(north.id))
+      ok(r.status === 403 && r.body?.error === 'Only a super admin can change a campus code.', 'L1: Treasury login changing a campus code → 403 with the super-admin text', r.status + ' ' + JSON.stringify(r.body))
+      r = await call(campusOne.PATCH, 'PATCH', '/api/admin/campuses/' + north.id, { token: ADVISOR }, { code: 'NX2' }, cid(north.id))
+      ok(r.status === 403 && r.body?.error === 'Only a super admin can change a campus code.', 'L1: scoped Google admin changing a campus code → 403', r.status + ' ' + JSON.stringify(r.body))
+      r = await call(campusOne.PATCH, 'PATCH', '/api/admin/campuses/' + north.id, { token: SUPER }, { code: code0 }, cid(north.id))
+      ok(r.status === 200, 'L1: super admin may set the campus code → 200', String(r.status))
+
+      setEnv({ DEMO_READ_ONLY: 'true' })
+      r = await call(campusOne.PATCH, 'PATCH', '/api/admin/campuses/' + north.id, { cookie: LC }, { name: 'North Campus' }, cid(north.id))
+      ok(r.status === 503, 'demo read-only: Treasury login editing a campus → 503', String(r.status))
+      r = await call(campusOne.PATCH, 'PATCH', '/api/admin/campuses/' + north.id, { token: ADVISOR }, { name: 'North Campus' }, cid(north.id))
+      ok(r.status === 503, 'demo read-only: scoped Google admin editing a campus → 503', String(r.status))
+      setEnv({ DEMO_READ_ONLY: undefined })
+
+      const studentsId = await import('../../app/api/students/[id]/route')
+      const studentsImport = await import('../../app/api/students/import/route')
+      const seeds = await import('../../app/api/treasury/seeds/route')
+      const approveRoute = await import('../../app/api/badge-requests/approve/route')
+      for (const [label, fn, path] of [
+        ['students', studentsRoute.DELETE, '/api/students'],
+        ['students/[id]', studentsId.DELETE, '/api/students/1'],
+        ['students/import', studentsImport.DELETE, '/api/students/import'],
+      ] as const) {
+        r = await call(fn, 'DELETE', path, { token: SUPER }, undefined, { id: '1' })
+        ok(r.status === 405 && r.body?.error === 'Deleting is not permitted. Archive the student instead.', 'L4: DELETE ' + label + ' → 405 "Deleting is not permitted. Archive the student instead."', r.status + ' ' + JSON.stringify(r.body))
+      }
+      for (const [label, fn, path] of [
+        ['treasury/seeds', seeds.DELETE, '/api/treasury/seeds'],
+        ['badge-requests/approve', approveRoute.DELETE, '/api/badge-requests/approve'],
+      ] as const) {
+        r = await call(fn, 'DELETE', path, { token: SUPER })
+        ok(r.status === 405 && r.body?.error === 'Deleting is not permitted.', 'L4: DELETE ' + label + ' → 405 "Deleting is not permitted."', r.status + ' ' + JSON.stringify(r.body))
+      }
+
+      // L2: logout ends the server-side login; a copy of the cookie fails afterwards.
+      r = await call(campusOne.GET, 'GET', '/api/admin/campuses/' + north.id, { cookie: LC }, undefined, cid(north.id))
+      ok(r.status === 200, 'L2: copied login cookie works before logout → 200', String(r.status))
+      await logout.POST(new NextRequest('http://localhost/auth/logout', { method: 'POST', headers: { origin: 'http://localhost', cookie: LC } }))
+      r = await call(campusOne.GET, 'GET', '/api/admin/campuses/' + north.id, { cookie: LC }, undefined, cid(north.id))
+      ok(r.status === 401, 'L2: copied login cookie after logout → 401', String(r.status))
+      r = await call(adminSession.GET, 'GET', '/api/auth/admin-session', { cookie: LC })
+      ok(r.body?.authenticated === false, 'L2: copied login cookie after logout → admin-session not authenticated')
+
+      // v2: purpose binding, v1 refusal, body without purpose.
+      const chL = await call(challenge.POST, 'POST', '/api/auth/treasury/challenge', {}, { purpose: 'login', campusId: north.id })
+      const stepMsg = buildTreasuryAuthMessage(ORIGIN, north.id, chL.body.treasury, chL.body.sid, chL.body.nonce, 'step-up')
+      r = await call(callback.POST, 'POST', '/api/auth/treasury/callback', {}, { v: 2, sid: chL.body.sid, nonce: chL.body.nonce, address: TNA, signature: sign(stepMsg, TN.sk) })
+      ok(r.status === 401, 'v2: a step-up signature on a login row → 401', String(r.status))
+      const loginMsg = buildTreasuryAuthMessage(ORIGIN, north.id, chL.body.treasury, chL.body.sid, chL.body.nonce, 'login')
+      r = await call(callback.POST, 'POST', '/api/auth/treasury/callback', {}, { v: 1, sid: chL.body.sid, nonce: chL.body.nonce, address: TNA, signature: sign(loginMsg, TN.sk) })
+      ok(r.status === 400 && r.body?.error === 'Update mC Manager to the latest version.', 'v2: a v1 callback → 400 "Update mC Manager to the latest version."', r.status + ' ' + JSON.stringify(r.body))
+      r = await call(callback.POST, 'POST', '/api/auth/treasury/callback', {}, { v: 2, sid: chL.body.sid, nonce: chL.body.nonce, address: TNA, signature: sign(loginMsg, TN.sk), purpose: 'step-up' })
+      ok(r.status === 200, 'v2: login callback body without purpose (extra purpose field ignored) → 200', String(r.status))
+
+      const chS = await call(challenge.POST, 'POST', '/api/auth/treasury/challenge', { token: SUPER }, { campusId: north.id })
+      ok(chS.status === 200, 'v2: step-up challenge → 200', String(chS.status))
+      const lMsg = buildTreasuryAuthMessage(ORIGIN, north.id, chS.body.treasury, chS.body.sid, chS.body.nonce, 'login')
+      r = await call(callback.POST, 'POST', '/api/auth/treasury/callback', {}, { v: 2, sid: chS.body.sid, nonce: chS.body.nonce, address: TNA, signature: sign(lMsg, TN.sk) })
+      ok(r.status === 401, 'v2: a login signature on a step-up row → 401', String(r.status))
+      const sMsg = buildTreasuryAuthMessage(ORIGIN, north.id, chS.body.treasury, chS.body.sid, chS.body.nonce, 'step-up')
+      r = await call(callback.POST, 'POST', '/api/auth/treasury/callback', {}, { v: 2, sid: chS.body.sid, nonce: chS.body.nonce, address: TNA, signature: sign(sMsg, TN.sk) })
+      ok(r.status === 200, 'v2: step-up callback body without purpose → 200', String(r.status))
+    }
     // Logout and the login page.
     const out = await logout.POST(new NextRequest('http://localhost/auth/logout', { method: 'POST', headers: { origin: 'http://localhost', cookie: LOGIN } }))
     const outCookies = out.headers.getSetCookie()

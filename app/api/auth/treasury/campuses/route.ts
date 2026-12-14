@@ -8,8 +8,9 @@ export const dynamic = 'force-dynamic'
 /**
  * GET /api/auth/treasury/campuses — public list for the campus picker on the Treasury sign-in page:
  * active campuses that have a Treasury configured, as { id, name, code }. No addresses, no counts.
- * Picking a campus only chooses which Treasury the QR asks for; the login is granted only when the
- * signer is that campus's Treasury (treasury-auth-protocol-v1 section 7).
+ * Picking a campus only chooses the entry point for the deep link; the login is granted when the
+ * signer is the Treasury of at least one active campus, and covers every such campus
+ * (treasury-auth-protocol-v1 section 7).
  */
 export async function GET() {
   try {

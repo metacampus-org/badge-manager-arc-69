@@ -30,7 +30,7 @@ export const TREASURY_LOGIN_NO_CAMPUS_MESSAGE = "This wallet isn't the Treasury 
 /** 403 on routes a Treasury-only login may not use (students, seeds, super-admin tools, and so on). */
 export const TREASURY_LOGIN_NOT_ALLOWED_MESSAGE = 'Not available when signed in as a campus Treasury. Sign in with Google for this.'
 
-/** Treasury-only login session cookie (httpOnly, SameSite=Lax, Secure in production; one campus). */
+/** Treasury-only login session cookie (httpOnly, SameSite=Lax, Secure in production; every campus with that Treasury). */
 export const TREASURY_LOGIN_COOKIE = 'mc_treasury_login'
 
 /** Short-lived cookie that binds a pending Treasury login to the browser that started it (path /api/auth/treasury). */

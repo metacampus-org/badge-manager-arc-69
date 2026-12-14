@@ -8,9 +8,9 @@
  *  1. Browser POSTs /api/auth/treasury/challenge { campusId }. The server creates a one-time
  *     session { sid, nonce } bound to the Google admin session, the campus, its Treasury address
  *     (campus row first, then the env fallbacks) and the callback origin, and returns the deep link
- *       mcbadgemanager://treasury-auth?v=1&sid=…&nonce=…&campus=…&treasury=…&network=testnet&callback=<origin>/api/auth/treasury/callback
+ *       mcbadgemanager://treasury-auth?v=2&purpose=<login|step-up>&sid=…&nonce=…&campus=…&treasury=…&network=testnet&callback=<origin>/api/auth/treasury/callback
  *  2. Badge Manager iOS signs "MX" ++ message bytes with the Treasury key (algosdk.signBytes format)
- *     and POSTs { v: 1, sid, nonce, address, signature } to the callback.
+ *     and POSTs { v: 2, sid, nonce, address, signature } (no purpose; the server uses the row) to the callback.
  *  3. The server checks the session, nonce, network, that the signer is the campus Treasury (still,
  *     at callback time) and the ed25519 signature (algosdk.verifyBytes), and marks it verified.
  *  4. The browser polls GET /api/auth/treasury/status?sid=… with the same Google session and gets
@@ -26,10 +26,11 @@
  * Treasury-only login (protocol section 7): the same challenge, callback and status endpoints with
  * purpose 'login' and no Google session. The browser that starts it is bound by the short-lived
  * mc_treasury_login_pending cookie instead of a Google session. The campus picked before the QR is
- * only a hint: the callback accepts the login only if the signer is that campus's Treasury now, and
- * when the signer is the Treasury of no campus the sign-in ends with "This wallet isn't the Treasury
- * for any campus." and no session. A verified login gives the mc_treasury_login cookie (one hour,
- * one campus); see lib/treasury-login.ts.
+ * only the entry point for the deep link: the callback accepts the login when the signer is the
+ * Treasury of at least one active campus, and the login then covers every such campus. When the
+ * signer is the Treasury of no campus the sign-in ends with "This wallet isn't the Treasury for any
+ * campus." and no session. A verified login gives the mc_treasury_login cookie (one hour, scoped to
+ * the signer's campuses); see lib/treasury-login.ts.
  */
 import { createHash, createHmac, randomBytes, timingSafeEqual } from 'crypto'
 import algosdk from 'algosdk'
@@ -49,7 +50,8 @@ import type {
   TreasuryLoginFailure,
 } from './treasury-auth-store'
 import { TREASURY_AUTH_PRUNE_GRACE_MS } from './treasury-auth-store'
-import { treasuryAddressForCampus, type CampusTreasuryRef } from './treasury'
+import { loginScopeTreasuryForCampus, treasuryAddressForCampus, type CampusTreasuryRef } from './treasury'
+import { treasuryLoginCoversCampus } from './treasury-login'
 import {
   SIGNER_NOT_TREASURY_MESSAGE,
   TREASURY_AUTH_COOKIE,
@@ -60,6 +62,7 @@ import {
 } from './treasury-messages'
 import { campusIdsForTreasury, hasGoogleAdminToken, verifyTreasuryLoginCookieSync } from './treasury-login'
 import { signTreasuryLoginToken } from './treasury-login-token'
+import { getTreasuryLoginSessionRepo } from './treasury-login-store'
 
 export {
   SIGNER_NOT_TREASURY_MESSAGE,
@@ -69,7 +72,10 @@ export {
   TREASURY_LOGIN_PENDING_COOKIE,
 } from './treasury-messages'
 
-export const TREASURY_AUTH_PROTOCOL_VERSION = 1
+export const TREASURY_AUTH_PROTOCOL_VERSION = 2
+
+/** 400 text when a callback sends protocol v1 (a callback with another version gets "Unsupported protocol version"). */
+export const TREASURY_AUTH_UPDATE_APP_MESSAGE = 'Update mC Manager to the latest version.'
 export const TREASURY_AUTH_SESSION_TTL_MS = 5 * 60 * 1000
 export const TREASURY_AUTH_COOKIE_TTL_SEC = 15 * 60
 export const TREASURY_AUTH_NETWORK = 'testnet'
@@ -140,9 +146,10 @@ export function newLoginBrowserToken(): string {
 }
 
 /** The exact UTF-8 text Badge Manager iOS signs (protocol section 2). "\n" separators, no trailing newline. */
-export function buildTreasuryAuthMessage(origin: string, campusId: number, treasury: string, sid: string, nonce: string): string {
+export function buildTreasuryAuthMessage(origin: string, campusId: number, treasury: string, sid: string, nonce: string, purpose: TreasuryAuthPurpose): string {
   return [
     `metaCAMPUS Treasury sign-in v${TREASURY_AUTH_PROTOCOL_VERSION}`,
+    `purpose: ${purpose}`,
     `origin: ${origin}`,
     `campus: ${campusId}`,
     `treasury: ${treasury}`,
@@ -152,10 +159,11 @@ export function buildTreasuryAuthMessage(origin: string, campusId: number, treas
   ].join('\n')
 }
 
-/** mcbadgemanager://treasury-auth?v=1&sid=…&nonce=…&campus=…&treasury=…&network=testnet&callback=… (values URL-encoded). */
-export function buildTreasuryAuthDeepLink(s: Pick<TreasuryAuthSession, 'sid' | 'nonce' | 'campusId' | 'treasury' | 'origin'>): string {
+/** mcbadgemanager://treasury-auth?v=2&purpose=<login|step-up>&sid=…&nonce=…&campus=…&treasury=…&network=testnet&callback=… (values URL-encoded). */
+export function buildTreasuryAuthDeepLink(s: Pick<TreasuryAuthSession, 'sid' | 'nonce' | 'campusId' | 'treasury' | 'origin' | 'purpose'>): string {
   const params = new URLSearchParams({
     v: String(TREASURY_AUTH_PROTOCOL_VERSION),
+    purpose: s.purpose,
     sid: s.sid,
     nonce: s.nonce,
     campus: String(s.campusId),
@@ -266,7 +274,7 @@ export async function handleTreasuryCallback(
   campusesForTreasury: (address: string) => Promise<number[]> = campusIdsForTreasury
 ): Promise<TreasuryCallbackResult> {
   if (body.v !== TREASURY_AUTH_PROTOCOL_VERSION) {
-    return { ok: false, status: 400, error: 'Unsupported protocol version' }
+    return { ok: false, status: 400, error: body.v === 1 || body.v === '1' ? TREASURY_AUTH_UPDATE_APP_MESSAGE : 'Unsupported protocol version' }
   }
   if (typeof body.sid !== 'string' || !body.sid || typeof body.nonce !== 'string' || !body.nonce) {
     return { ok: false, status: 400, error: 'sid and nonce required' }
@@ -284,7 +292,8 @@ export async function handleTreasuryCallback(
   const current = await currentTreasury(session.campusId)
   const signature = decodeSignature(body.signature)
   const message = new TextEncoder().encode(
-    buildTreasuryAuthMessage(session.origin, session.campusId, session.treasury, session.sid, session.nonce)
+    // The purpose comes from the stored row, never from the client.
+    buildTreasuryAuthMessage(session.origin, session.campusId, session.treasury, session.sid, session.nonce, session.purpose)
   )
   const signedBy = (address: string) => {
     try {
@@ -295,12 +304,14 @@ export async function handleTreasuryCallback(
   }
   const signerIsCampusTreasury = !!current && safeEqual(body.address, session.treasury) && safeEqual(body.address, current)
   if (session.purpose === 'login') {
-    if (!signerIsCampusTreasury) {
+    // The picked campus is only the entry point: the login covers every active campus whose resolved
+    // Treasury is the signer, so the signer must be some active campus's Treasury (else fail closed).
+    const signerIsAnyTreasury = (await campusesForTreasury(body.address)).length > 0
+    if (!signerIsAnyTreasury) {
       // Fail closed. Record why only after the signer has proven its key, so someone who only saw the
       // QR cannot end another person's login; then the sid is spent and the browser shows the reason.
       if (!signedBy(body.address)) return { ok: false, status: 401, error: 'Invalid Treasury signature' }
-      const ids = await campusesForTreasury(body.address)
-      const failure: TreasuryLoginFailure = ids.length === 0 ? 'no-campus' : 'other-campus'
+      const failure: TreasuryLoginFailure = 'no-campus'
       await repo.markFailed(session.sid, failure)
       return { ok: false, status: 403, error: loginFailureMessage(failure) }
     }
@@ -309,7 +320,11 @@ export async function handleTreasuryCallback(
     if (!signerIsCampusTreasury) return { ok: false, status: 403, error: SIGNER_NOT_TREASURY_MESSAGE }
   }
   if (!signedBy(body.address)) return { ok: false, status: 401, error: 'Invalid Treasury signature' }
-  if (await repo.markVerified(session.sid, new Date().toISOString())) return { ok: true, sid: session.sid }
+  const verified =
+    session.purpose === 'login'
+      ? await repo.markLoginVerified(session.sid, body.address, new Date().toISOString())
+      : await repo.markVerified(session.sid, new Date().toISOString())
+  if (verified) return { ok: true, sid: session.sid }
   // Lost the race (or it expired meanwhile): say why from the row as it is now.
   const after = await repo.get(session.sid)
   if (after && after.status === 'verified') return { ok: false, status: 409, error: 'Treasury sign-in request already used' }
@@ -438,24 +453,31 @@ export async function pollTreasuryLogin(
   const expiresAt = Date.parse(session.expiresAt)
   if (session.status === 'verified') {
     if (nowMs > expiresAt + TREASURY_AUTH_PRUNE_GRACE_MS) return { status: 'expired' }
-    let campusName = ''
-    let stillTreasury = false
+    // Every active campus whose resolved Treasury is the verified signer; none left → fail closed.
+    let inScope: number[] = []
     try {
-      const campus = await getCatalogStore().getCampus(session.campusId)
-      campusName = campus.name
-      const current = treasuryAddressForCampus(campus)
-      stillTreasury = !campus.archivedAt && !!current && safeEqual(current, session.treasury)
+      inScope = await campusesForTreasury(session.treasury)
     } catch {
-      stillTreasury = false
+      inScope = []
     }
-    if (!stillTreasury) {
-      const failure: TreasuryLoginFailure = (await campusesForTreasury(session.treasury)).length === 0 ? 'no-campus' : 'other-campus'
+    if (inScope.length === 0) {
+      const failure: TreasuryLoginFailure = 'no-campus'
       await repo.markFailed(sid, failure)
       return { status: 'failed', error: loginFailureMessage(failure) }
     }
-    const signed = await signTreasuryLoginToken({ loginId: randomBytes(16).toString('hex'), campusId: session.campusId, treasury: session.treasury }, Math.floor(nowMs / 1000))
+    let campusName = ''
+    try {
+      const first = inScope.includes(session.campusId) ? session.campusId : inScope[0]
+      campusName = (await getCatalogStore().getCampus(first)).name
+    } catch {
+      campusName = ''
+    }
+    const loginId = randomBytes(16).toString('hex')
+    const signed = await signTreasuryLoginToken({ loginId, campusId: session.campusId, treasury: session.treasury }, Math.floor(nowMs / 1000))
     if (!signed) return { status: 'failed', error: TREASURY_LOGIN_NOT_CONFIGURED_MESSAGE }
     if (!(await repo.markCollected(sid))) return { status: 'expired' }
+    // Server-side record of this login (L2): checked on every request, ended by logout.
+    await (await getTreasuryLoginSessionRepo()).create(loginId, session.treasury, signed.exp, nowMs)
     return { status: 'verified', campusId: session.campusId, campusName, treasury: session.treasury, cookie: signed.token, cookieExp: signed.exp }
   }
   if (nowMs > expiresAt) return { status: 'expired' }
@@ -464,6 +486,7 @@ export async function pollTreasuryLogin(
 
 /** 503 text when AUTH_SESSION_SECRET is missing, so no Treasury login can be issued. */
 export const TREASURY_LOGIN_NOT_CONFIGURED_MESSAGE = 'Treasury sign-in is not configured on this server.'
+export const TREASURY_LOGIN_CHOOSE_CAMPUS_MESSAGE = 'Choose a campus from the list.'
 
 export interface TreasuryAuthCookiePayload {
   adminSessionId: string
@@ -548,17 +571,18 @@ export interface TreasuryAuthState {
 }
 
 /** Treasury sign-in state of this request for a campus (used by the queue list and the gates). */
-export function treasuryAuthStateFor(request: NextRequest, campus: CampusTreasuryRef): TreasuryAuthState {
+export async function treasuryAuthStateFor(request: NextRequest, campus: CampusTreasuryRef): Promise<TreasuryAuthState> {
   const current = treasuryAddressForCampus(campus)
   if (!current) {
     return { campusId: campus.id, configured: false, authorized: false, treasury: null, message: TREASURY_NOT_CONFIGURED_MESSAGE }
   }
   let authorized: boolean
   if (!hasGoogleAdminToken(request.headers, (name) => request.cookies.get(name)?.value) && request.cookies.get(TREASURY_LOGIN_COOKIE)?.value) {
-    // Treasury-only login: it is itself the Treasury proof, for its one campus while that campus keeps the same Treasury.
+    // Treasury-only login: it is itself the Treasury proof, for every campus whose resolved Treasury is the signer.
     const login = verifyTreasuryLoginCookieSync(request.cookies.get(TREASURY_LOGIN_COOKIE)?.value)
     const archived = Boolean((campus as { archivedAt?: string | null }).archivedAt)
-    authorized = !!login && login.campusId === campus.id && safeEqual(login.treasury, current) && !archived
+    const inLoginScope = loginScopeTreasuryForCampus(campus as CampusTreasuryRef) === current
+    authorized = !!login && safeEqual(login.treasury, current) && !archived && inLoginScope && (await treasuryLoginCoversCampus(login.loginId, login.treasury, campus.id))
   } else {
     // Google admin (unchanged): the mc_treasury_auth step-up bound to this Google session, campus and Treasury.
     authorized = verifyTreasuryAuthCookie(request.cookies.get(TREASURY_AUTH_COOKIE)?.value, {
@@ -581,9 +605,9 @@ export function treasuryAuthStateFor(request: NextRequest, campus: CampusTreasur
  * checks: MainNet → 409; campus Treasury not configured → 409; no valid mc_treasury_auth for this
  * campus → 403 "Sign in with Badge Manager iOS as the campus Treasury". Applies to every admin role.
  */
-export function requireTreasuryAuth(request: NextRequest, campus: CampusTreasuryRef): void {
+export async function requireTreasuryAuth(request: NextRequest, campus: CampusTreasuryRef): Promise<void> {
   assertTreasuryAuthNetwork()
-  const state = treasuryAuthStateFor(request, campus)
+  const state = await treasuryAuthStateFor(request, campus)
   if (!state.configured) throw new AcademicError(409, TREASURY_NOT_CONFIGURED_MESSAGE)
   if (!state.authorized) {
     throw new AcademicError(403, TREASURY_AUTH_REQUIRED_MESSAGE, { treasuryAuthRequired: true, campusId: campus.id })
@@ -598,7 +622,7 @@ export async function treasuryAuthStateForCampusId(request: NextRequest, campusI
 /** requireTreasuryAuth for a campus id (unscoped read; check campus scope first). */
 export async function requireTreasuryAuthForCampusId(request: NextRequest, campusId: number): Promise<void> {
   assertTreasuryAuthNetwork()
-  requireTreasuryAuth(request, await getCatalogStore().getCampus(campusId))
+  await requireTreasuryAuth(request, await getCatalogStore().getCampus(campusId))
 }
 
 /** Current resolved Treasury of a campus (campus row first, then env), for the callback check. */

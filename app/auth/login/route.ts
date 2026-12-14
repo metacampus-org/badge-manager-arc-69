@@ -39,8 +39,8 @@ export async function GET(request: NextRequest) {
     status: 200,
     heading: 'Sign in to manage badges',
     subtitle: googleReady
-      ? 'Sign in with an allowlisted Google account, or as your campus Treasury with mC Badge Manager App to manage that one campus.'
-      : 'Sign in as your campus Treasury with mC Badge Manager App to manage that one campus.',
+      ? 'Sign in with an allowlisted Google account, or as your campus Treasury with mC Badge Manager App to manage its campuses.'
+      : 'Sign in as your campus Treasury with mC Badge Manager App to manage its campuses.',
     actions: [
       ...(googleReady
         ? [

@@ -4,6 +4,18 @@ All notable changes to the metaCAMPUS demo repository are listed here.
 
 ## Unreleased
 
+### One Treasury sign-in covers every campus with that Treasury
+
+- Protocol v2: the deep link carries `v=2&purpose=<login|step-up>` right after the scheme, and the signed message is "metaCAMPUS Treasury sign-in v2" with "purpose: login" or "purpose: step-up" as its second line. The callback body `{ v: 2, sid, nonce, address, signature }` has no purpose; the server uses the purpose stored on the session row. A v1 callback gets `400` "Update mC Manager to the latest version."
+- Treasury-only logins are recorded server-side (`treasury_login_sessions`, `treasury_login_campus_left`, `treasury_login_campus_snapshot`, added in the same SQLite 9 and Postgres 11 migrations). Logout ends the login, and a campus whose Treasury changed or that was archived leaves the login and does not rejoin it if it comes back.
+- Login scope uses the campus row, then `CAMPUS_TREASURY_ADDRESSES`, not the global `NEXT_PUBLIC_CAMPUS_TREASURY_ADDRESS` fallback.
+- Only a super admin can change a campus code (`403` "Only a super admin can change a campus code."). In the read-only demo, campus edits by non-super sessions answer `503`.
+- The unauthenticated login challenge answers one `404` "Choose a campus from the list." for an unknown, archived or no-Treasury campus.
+- DELETE on students, Treasury seeds and badge-request approval answers "Deleting is not permitted." (students add "Archive the student instead.").
+- "Only scan a QR code you opened yourself." is shown on the Treasury login page and in the step-up dialog.
+- A Treasury-only login now covers every active campus whose resolved Treasury (campus row, then the env fallbacks) is the verified signer, not only the campus picked before the QR; the picked campus is the entry point for the deep link. The set is recomputed on each request, so a changed Treasury or an archived campus drops out, and the login ends when no campus is left. Fail closed when the signer is the Treasury of no campus: "This wallet isn't the Treasury for any campus." Out-of-scope campuses stay denied. Creating campuses, setting a Treasury and sign-up approval stay super-admin-only. The Google-plus-Treasury step-up for Approve and Record seal stays per campus.
+- Approve `409` when the campus Treasury is not mC Token's freeze and clawback account now reads: "This Treasury isn't the mC Token (ASA 773957514) freeze and clawback account, so it can sign in and manage campuses but can't seal metaBADGES. Set this campus's Treasury to the account that holds those roles." (the asset id comes from the config). The other `409` answers are unchanged.
+
 ### Treasury-only login with mC Badge Manager App; campus data for university admins
 
 - New entry point on the sign-in page: **Sign in with mC Badge Manager App (campus Treasury)** (`/auth/treasury-login`). It uses the protocol v1 challenge, callback and status endpoints with `{ purpose: "login", campusId }` and no other session. The login is granted only when the signer is the resolved Treasury of the picked campus; a signer that is the Treasury of no campus gets "This wallet isn't the Treasury for any campus." and no session.

@@ -18,5 +18,5 @@ export async function GET(request: NextRequest, { params }: Ctx) {
 }
 
 export async function DELETE(request: NextRequest) {
-  return studentMethodNotAllowed(request, 'Students cannot be deleted; archive them instead.', 'GET')
+  return studentMethodNotAllowed(request, 'Deleting is not permitted. Archive the student instead.', 'GET')
 }

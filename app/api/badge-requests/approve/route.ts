@@ -36,5 +36,5 @@ export async function POST(request: NextRequest) {
 }
 
 export async function DELETE(request: NextRequest) {
-  return studentMethodNotAllowed(request, 'Approvals cannot be deleted.', 'POST')
+  return studentMethodNotAllowed(request, 'Deleting is not permitted.', 'POST')
 }

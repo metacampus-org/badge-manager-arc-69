@@ -58,6 +58,7 @@ import {
   listBadgeRequests,
   notOptedInMessage,
   treasuryEmptyMessage,
+  treasuryRolesMessage,
   verifyBadgeRequestWallet,
   type BadgeRequestDeps,
   type McTokenHolding,
@@ -251,7 +252,12 @@ async function main() {
   await rejects(() => approveBadgeRequest(deps(), body, null), 409, 'approve: Treasury not opted in → 409', treasuryEmptyMessage(MC_TOKEN_ASA_ID))
   optIn(issuer, false, 1000)
   roles = { freeze: stranger, clawback: issuer, decimals: 0 }
-  await rejects(() => approveBadgeRequest(deps(), body, null), 409, 'approve: mC Token freeze account is not the Treasury → 409', /freeze and clawback accounts must be the Treasury/)
+  await rejects(() => approveBadgeRequest(deps(), body, null), 409, 'approve: mC Token freeze account is not the Treasury → 409', treasuryRolesMessage(MC_TOKEN_ASA_ID))
+  ok(
+    treasuryRolesMessage() ===
+      "This Treasury isn't the mC Token (ASA " + MC_TOKEN_ASA_ID + ") freeze and clawback account, so it can sign in and manage campuses but can't seal metaBADGES. Set this campus's Treasury to the account that holds those roles.",
+    'approve 409 text names the reason and uses the configured mC Token ASA id'
+  )
   roles = { freeze: issuer, clawback: null, decimals: 0 }
   await rejects(() => approveBadgeRequest(deps(), body, null), 409, 'approve: mC Token clawback account is not the Treasury → 409')
   roles = { freeze: issuer, clawback: issuer, decimals: 0 }

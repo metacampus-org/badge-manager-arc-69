@@ -17,7 +17,7 @@ export const dynamic = 'force-dynamic'
 
 /**
  * POST /api/auth/treasury/callback — from Badge Manager iOS after the Treasury signs the challenge
- * (treasury-auth-protocol-v1 section 4). Body: { v: 1, sid, nonce, address, signature } where v is
+ * (treasury-auth-protocol-v1 section 4). Body (protocol v2): { v: 2, sid, nonce, address, signature } with no purpose (the purpose comes from the stored row); v 1 gets 400 "Update mC Manager to the latest version." In the body, v is
  * the number 1 and signature is standard padded base64 (88 characters, "==") of the 64-byte ed25519
  * signature over "MX" ++ message. 200 { ok: true } once verified; 410 expired or collected, 409
  * already used, 401 nonce or signature, 403 signer is not the campus Treasury, 413 body over

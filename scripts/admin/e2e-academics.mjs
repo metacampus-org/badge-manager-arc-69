@@ -383,10 +383,10 @@ try {
   const T_ADDR = tAcct.addr.toString()
   ok((await call("PUT", tPath, { body: { treasuryAddress: T_ADDR } })).status === 200, "super admin sets a new campus Treasury for the sign-in check")
   const ch = await call("POST", "/api/auth/treasury/challenge", { body: { campusId: north.data.id } })
-  ok(ch.status === 200 && /^[0-9a-f]{32}$/.test(ch.json.sid) && /^[0-9a-f]{48}$/.test(ch.json.nonce) && ch.json.treasury === T_ADDR && ch.json.deepLink.startsWith("mcbadgemanager://treasury-auth?v=1&"), "Treasury challenge → 200 with sid, nonce and the deep link", String(ch.status))
-  const tMessage = ["metaCAMPUS Treasury sign-in v1", `origin: ${CALLBACK_ORIGIN}`, `campus: ${north.data.id}`, `treasury: ${T_ADDR}`, "network: testnet", `session: ${ch.json.sid}`, `nonce: ${ch.json.nonce}`].join(String.fromCharCode(10))
+  ok(ch.status === 200 && /^[0-9a-f]{32}$/.test(ch.json.sid) && /^[0-9a-f]{48}$/.test(ch.json.nonce) && ch.json.treasury === T_ADDR && ch.json.deepLink.startsWith("mcbadgemanager://treasury-auth?v=2&purpose=step-up&"), "Treasury challenge → 200 with sid, nonce and the deep link", String(ch.status))
+  const tMessage = ["metaCAMPUS Treasury sign-in v2", "purpose: step-up", `origin: ${CALLBACK_ORIGIN}`, `campus: ${north.data.id}`, `treasury: ${T_ADDR}`, "network: testnet", `session: ${ch.json.sid}`, `nonce: ${ch.json.nonce}`].join(String.fromCharCode(10))
   const tSig = Buffer.from(algosdk.signBytes(new TextEncoder().encode(tMessage), tAcct.sk)).toString("base64")
-  const cb = await call("POST", "/api/auth/treasury/callback", { token: null, body: { v: 1, sid: ch.json.sid, nonce: ch.json.nonce, address: T_ADDR, signature: tSig } })
+  const cb = await call("POST", "/api/auth/treasury/callback", { token: null, body: { v: 2, sid: ch.json.sid, nonce: ch.json.nonce, address: T_ADDR, signature: tSig } })
   ok(cb.status === 200 && cb.json.ok === true, "Treasury callback with the signed challenge → 200 { ok: true }", String(cb.status))
   const tStatus = await call("GET", `/api/auth/treasury/status?sid=${ch.json.sid}`)
   const tCookie = ((tStatus.headers.get("set-cookie") || "").match(/mc_treasury_auth=[^;]+/) || [])[0]
@@ -471,7 +471,7 @@ try {
   ok(roChallenge.status === 200 && !roChallenge.json.readOnly, "DEMO_READ_ONLY=true keeps the Treasury sign-in challenge usable", String(roChallenge.status))
   const roStatus = await call("GET", `/api/auth/treasury/status?sid=${roChallenge.json.sid}`)
   ok(roStatus.status === 200 && roStatus.json.status === "pending", "DEMO_READ_ONLY=true keeps the Treasury sign-in status usable")
-  const roCb = await call("POST", "/api/auth/treasury/callback", { token: null, body: { v: 1, sid: roChallenge.json.sid, nonce: "0", address: "x", signature: "x" } })
+  const roCb = await call("POST", "/api/auth/treasury/callback", { token: null, body: { v: 2, sid: roChallenge.json.sid, nonce: "0", address: "x", signature: "x" } })
   ok(roCb.status === 401 && !roCb.json.readOnly, "DEMO_READ_ONLY=true keeps the Treasury sign-in callback usable (nonce mismatch → 401, not 503)", String(roCb.status))
 } finally {
   await stopServer(server)

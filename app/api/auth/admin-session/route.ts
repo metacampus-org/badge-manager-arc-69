@@ -9,7 +9,7 @@ export const dynamic = 'force-dynamic'
  * GET /api/auth/admin-session
  * Returns the current admin session (if valid) without exposing secrets: the Google OAuth admin
  * session, or, when the request has no Google token, a Treasury-only login (provider 'treasury',
- * role 'campus_treasury', one campus).
+ * role 'campus_treasury', every campus with that Treasury).
  */
 export async function GET(request: NextRequest) {
   const getCookie = (name: string) => request.cookies.get(name)?.value
@@ -23,10 +23,11 @@ export async function GET(request: NextRequest) {
       name: login.session.name,
       role: 'campus_treasury',
       isSuperAdmin: false,
-      campusScopes: [String(login.campus.id)],
+      campusScopes: login.campuses.map((c) => String(c.id)),
       provider: 'treasury',
       campusId: login.campus.id,
-      campusName: login.campus.name,
+      campusName: login.campuses.map((c) => c.name).join(', '),
+      campuses: login.campuses.map((c) => ({ id: c.id, name: c.name, code: c.code })),
       treasury: login.payload.treasury,
       expiresAt: login.payload.exp * 1000,
     })

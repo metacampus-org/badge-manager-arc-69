@@ -30,7 +30,7 @@ const PENDING_PATH = '/api/auth/treasury'
  *
  * Treasury-only login: the browser holding the mc_treasury_login_pending cookie that started it (no
  * Google session). { status: 'pending' | 'verified' | 'failed' | 'expired' }. On 'verified' it sets the
- * httpOnly mc_treasury_login cookie (one hour, one campus) and clears mc_admin_session and
+ * httpOnly mc_treasury_login cookie (one hour, every campus with that Treasury) and clears mc_admin_session and
  * mc_treasury_auth on this browser; 'failed' carries the reason, e.g. "This wallet isn't the Treasury
  * for any campus." (no session is created).
  */

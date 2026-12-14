@@ -136,7 +136,7 @@ export default function AdminDashboard() {
   const [newRequest, setNewRequest] = useState<NewRequestDraft>(EMPTY_NEW_REQUEST)
   const [newRequestError, setNewRequestError] = useState<ErrorView | null>(null)
   const [treasuryDialogOpen, setTreasuryDialogOpen] = useState(false)
-  // Treasury-only login (mC Badge Manager App): one campus; no students, seeds or new requests here.
+  // Treasury-only login (mC Badge Manager App): every campus with that Treasury; no students, seeds or new requests here.
   const isTreasuryLogin = adminSession.provider === "treasury"
 
   const setError = (key: string, e: unknown) => {
@@ -439,8 +439,8 @@ export default function AdminDashboard() {
             <Landmark className="h-4 w-4" />
             <AlertTitle>Signed in as the Treasury of {adminSession.campusName || "your campus"}</AlertTitle>
             <AlertDescription>
-              Signed in with mC Badge Manager App. You can edit this campus, manage its courses, and view, verify, approve and record
-              seals for its badge requests. Students and new requests need a Google admin sign-in.
+              Signed in with mC Badge Manager App. One sign-in covers every campus with this Treasury. You can edit these campuses,
+              manage their courses, and view, verify, approve and record seals for their badge requests. Students and new requests need a Google admin sign-in.
             </AlertDescription>
           </Alert>
         )}

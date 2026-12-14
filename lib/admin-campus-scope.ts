@@ -15,7 +15,7 @@
  * (fail closed).
  *
  * A Treasury-only login (provider 'treasury', lib/treasury-login.ts) is scoped by campus id to the
- * one campus whose Treasury signed in. It may edit that campus and manage its departments and
+ * every campus whose Treasury signed in. It may edit that campus and manage its departments and
  * courses, but not create, archive or unarchive campuses or set a Treasury address.
  */
 
@@ -23,10 +23,14 @@ import type { AdminSessionPayload } from '@/lib/admin-session-token'
 import { AcademicError, type Campus } from '@/lib/academic-structure'
 import type { CatalogStore } from '@/lib/storage/types'
 import { campusScopeTokensFor, parseAdminCampusScopes } from '@/lib/admin-campus-scope-config'
+import { DEMO_READ_ONLY_MESSAGE, isDemoReadOnly } from '@/lib/demo-mode'
 
 export { campusScopeTokensFor, parseAdminCampusScopes } from '@/lib/admin-campus-scope-config'
 
 /** 403 text when a university admin tries to set or change a campus Treasury address. */
+/** 403 text when a non-super session tries to change a campus code. */
+export const CAMPUS_CODE_SUPER_ADMIN_ONLY = 'Only a super admin can change a campus code.'
+
 export const CAMPUS_TREASURY_SUPER_ADMIN_ONLY = 'Only a super admin can set or change a campus Treasury address.'
 
 /** 403 text when a Treasury-only login tries to archive or unarchive its campus. */
@@ -39,7 +43,7 @@ export type CampusScope =
   | { type: 'ids'; ids: number[] }
 
 type ScopeSession = Pick<AdminSessionPayload, 'isSuperAdmin' | 'email' | 'campusScopes'> &
-  Partial<Pick<AdminSessionPayload, 'provider' | 'campusId'>>
+  Partial<Pick<AdminSessionPayload, 'provider' | 'campusId' | 'campusIds'>>
 
 export function isTreasuryLoginSession(session: Partial<Pick<AdminSessionPayload, 'provider'>>): boolean {
   return session.provider === 'treasury'
@@ -47,9 +51,15 @@ export function isTreasuryLoginSession(session: Partial<Pick<AdminSessionPayload
 
 export function campusScopeOf(session: ScopeSession): CampusScope {
   if (session.provider === 'treasury') {
-    // Never a super admin, and never matched by campus code: the campus id only.
+    // Never a super admin, and never matched by campus code: campus ids only. The set is every active
+    // campus whose resolved Treasury is the signer, as computed for this request.
+    const valid = (id: unknown): id is number => typeof id === 'number' && Number.isSafeInteger(id) && id > 0
+    if (Array.isArray(session.campusIds)) {
+      const ids = session.campusIds.filter(valid)
+      return ids.length ? { type: 'ids', ids } : { type: 'none' }
+    }
     const id = session.campusId
-    return typeof id === 'number' && Number.isSafeInteger(id) && id > 0 ? { type: 'ids', ids: [id] } : { type: 'none' }
+    return valid(id) ? { type: 'ids', ids: [id] } : { type: 'none' }
   }
   if (session.isSuperAdmin) return { type: 'all' }
   const tokens =
@@ -116,7 +126,15 @@ export function withCampusScope(store: CatalogStore, session: AdminSessionPayloa
       throw new AcademicError(403, 'Only a super admin can create a campus.')
     },
     async updateCampus(id, input) {
-      guard(await store.getCampus(id), 'write access')
+      const existing = await store.getCampus(id)
+      guard(existing, 'write access')
+      // L1: a campus code is a scope token in ADMIN_CAMPUS_SCOPES, so only a super admin changes it.
+      if (input && typeof input === 'object' && 'code' in input) {
+        const next = String((input as { code?: unknown }).code ?? '').trim().toLowerCase()
+        if (next !== existing.code.trim().toLowerCase()) throw new AcademicError(403, CAMPUS_CODE_SUPER_ADMIN_ONLY)
+      }
+      // Demo mode: campus edits by non-super sessions are blocked like the other demo blocks.
+      if (isDemoReadOnly()) throw new AcademicError(503, DEMO_READ_ONLY_MESSAGE)
       return store.updateCampus(id, input)
     },
     async archiveCampus(id) {

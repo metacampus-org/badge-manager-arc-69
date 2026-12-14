@@ -3,10 +3,12 @@
  *
  * A campus Treasury that signs a 'login' challenge with mC Badge Manager App (Badge Manager iOS), with
  * no Google session, gets the httpOnly mc_treasury_login cookie (lib/treasury-login-token.ts). It acts
- * as an admin session scoped to exactly one campus, the one picked before the QR whose resolved
- * Treasury (campus row, then CAMPUS_TREASURY_ADDRESSES, then NEXT_PUBLIC_CAMPUS_TREASURY_ADDRESS)
- * is the signer. On every request the campus must still exist, not be archived and still resolve to
- * the same Treasury; otherwise the login is no longer valid (fail closed).
+ * as an admin session scoped to EVERY active campus whose resolved Treasury (campus row, then
+ * CAMPUS_TREASURY_ADDRESSES, then NEXT_PUBLIC_CAMPUS_TREASURY_ADDRESS) is the signer. The campus
+ * picked before the QR is only the entry point for the deep link. The set is recomputed on every
+ * request, so changing a campus's Treasury or archiving it drops that campus; when no campus is left
+ * the login is no longer valid (fail closed). One Treasury account (the holder of mC Token's freeze
+ * and clawback roles) signs and writes for all of its campuses; per-campus roles are deferred.
  *
  * A Google admin token on the request always wins: when the x-metacampus-admin-token header or the
  * mc_admin_session cookie is present, the Treasury login cookie is ignored, so Google admins keep
@@ -19,15 +21,16 @@ import type { AdminSessionPayload } from './admin-session-token'
 import { ADMIN_COOKIE_NAME, ADMIN_TOKEN_HEADER } from './admin-session-token'
 import { getAuthSessionSecret } from './admin-session-sign'
 import { getCatalogStore } from './storage'
-import { treasuryAddressForCampus } from './treasury'
+import { loginScopeTreasuryForCampus, treasuryAddressForCampus } from './treasury'
+import { getTreasuryLoginSessionRepo } from './treasury-login-store'
 import { TREASURY_LOGIN_COOKIE, TREASURY_LOGIN_PURPOSE, isTreasuryLoginPayload, type TreasuryLoginPayload } from './treasury-login-token'
 
 export { TREASURY_LOGIN_COOKIE } from './treasury-login-token'
 
-export type TreasuryLoginReason = 'missing' | 'invalid' | 'campus_missing' | 'campus_archived' | 'treasury_changed'
+export type TreasuryLoginReason = 'missing' | 'invalid' | 'ended' | 'campus_missing' | 'campus_archived' | 'treasury_changed'
 
 export type TreasuryLoginCheck =
-  | { ok: true; payload: TreasuryLoginPayload; campus: Campus; session: AdminSessionPayload }
+  | { ok: true; payload: TreasuryLoginPayload; campus: Campus; campuses: Campus[]; session: AdminSessionPayload }
   | { ok: false; reason: TreasuryLoginReason }
 
 /** True when the request carries a Google admin token (header or cookie), valid or not. Google then takes precedence. */
@@ -56,18 +59,29 @@ export function verifyTreasuryLoginCookieSync(value: string | undefined | null, 
   }
 }
 
-/** The admin-session shape for a Treasury-only login: never a super admin, scoped by campus id. */
-export function treasuryLoginSession(payload: TreasuryLoginPayload, campus: Pick<Campus, 'id' | 'name'>): AdminSessionPayload {
+/**
+ * The campuses a Treasury login covers right now: every active campus whose resolved Treasury is the
+ * address that signed in.
+ */
+export async function campusesForTreasuryLogin(address: string): Promise<Campus[]> {
+  const campuses = await getCatalogStore().listCampuses()
+  return campuses.filter((c) => !c.archivedAt && loginScopeTreasuryForCampus(c) === address)
+}
+
+/** The admin-session shape for a Treasury-only login: never a super admin, scoped by campus ids. */
+export function treasuryLoginSession(payload: TreasuryLoginPayload, campuses: Array<Pick<Campus, 'id' | 'name'>>): AdminSessionPayload {
+  const names = campuses.map((c) => c.name).join(', ')
   return {
     sub: 'treasury:' + payload.treasury,
     // Recorded as the actor (approvedBy, verifiedBy, updatedBy …). Not an email address.
     email: 'treasury:' + payload.treasury,
-    name: 'Campus Treasury · ' + campus.name,
+    name: 'Campus Treasury · ' + names,
     role: 'campus_treasury',
     isSuperAdmin: false,
     campusScopes: [],
     provider: 'treasury',
-    campusId: campus.id,
+    campusId: campuses[0]?.id,
+    campusIds: campuses.map((c) => c.id),
     treasury: payload.treasury,
     iat: payload.iat,
     exp: payload.exp,
@@ -79,16 +93,29 @@ export async function checkTreasuryLoginValue(value: string | undefined | null):
   if (!value) return { ok: false, reason: 'missing' }
   const payload = verifyTreasuryLoginCookieSync(value)
   if (!payload) return { ok: false, reason: 'invalid' }
-  let campus: Campus
+  // Server-side record: ended by logout, or invalidated by a Treasury change / archive of its campuses.
   try {
-    campus = await getCatalogStore().getCampus(payload.campusId)
+    if (!(await (await getTreasuryLoginSessionRepo()).isActive(payload.loginId, payload.treasury))) return { ok: false, reason: 'ended' }
+  } catch {
+    return { ok: false, reason: 'ended' }
+  }
+  let campuses: Campus[]
+  try {
+    campuses = await campusesForTreasuryLogin(payload.treasury)
   } catch {
     return { ok: false, reason: 'campus_missing' }
   }
-  if (campus.archivedAt) return { ok: false, reason: 'campus_archived' }
-  const current = treasuryAddressForCampus(campus)
-  if (!current || current !== payload.treasury) return { ok: false, reason: 'treasury_changed' }
-  return { ok: true, payload, campus, session: treasuryLoginSession(payload, campus) }
+  // A campus whose Treasury changed or that was archived (and maybe came back) since this login
+  // was issued no longer belongs to it.
+  try {
+    const unchanged = await (await getTreasuryLoginSessionRepo()).unchangedCampuses(payload.loginId)
+    campuses = campuses.filter((c) => unchanged.has(c.id))
+  } catch {
+    return { ok: false, reason: 'ended' }
+  }
+  if (campuses.length === 0) return { ok: false, reason: 'treasury_changed' }
+  const campus = campuses.find((c) => c.id === payload.campusId) ?? campuses[0]
+  return { ok: true, payload, campus, campuses, session: treasuryLoginSession(payload, campuses) }
 }
 
 /** The Treasury login on this request, if there is no Google admin token on it. */
@@ -97,8 +124,27 @@ export async function treasuryLoginFromRequest(request: NextRequest): Promise<Tr
   return checkTreasuryLoginValue(request.cookies.get(TREASURY_LOGIN_COOKIE)?.value)
 }
 
-/** Ids of the active campuses whose resolved Treasury is this address (campus row first, then the env fallbacks). */
+/** Ids of the active campuses in Treasury-login scope for this address (campus row, then CAMPUS_TREASURY_ADDRESSES; no global fallback). */
 export async function campusIdsForTreasury(address: string): Promise<number[]> {
-  const campuses = await getCatalogStore().listCampuses()
-  return campuses.filter((c) => !c.archivedAt && treasuryAddressForCampus(c) === address).map((c) => c.id)
+  return (await campusesForTreasuryLogin(address)).map((c) => c.id)
+}
+
+/** Server-side check that a login cookie is still active (not ended by logout, not invalidated). */
+export async function treasuryLoginActive(loginId: string, treasury: string): Promise<boolean> {
+  try {
+    return await (await getTreasuryLoginSessionRepo()).isActive(loginId, treasury)
+  } catch {
+    return false
+  }
+}
+
+/** L2: the login is still active and this campus's leftGen is unchanged since the login was issued. */
+export async function treasuryLoginCoversCampus(loginId: string, treasury: string, campusId: number): Promise<boolean> {
+  try {
+    const repo = await getTreasuryLoginSessionRepo()
+    if (!(await repo.isActive(loginId, treasury))) return false
+    return (await repo.unchangedCampuses(loginId)).has(campusId)
+  } catch {
+    return false
+  }
 }

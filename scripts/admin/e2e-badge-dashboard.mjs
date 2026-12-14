@@ -256,13 +256,13 @@ try {
   ok((await page.locator('[data-testid="treasury-sign-in-panel"] svg').count()) >= 1, "treasury auth: the dialog shows a QR code")
   const deepLink = (await deepLinkEl.textContent()).trim()
   const dl = new URL(deepLink)
-  ok(deepLink.startsWith("mcbadgemanager://treasury-auth?v=1&sid=") && dl.searchParams.get("campus") === String(CID) && dl.searchParams.get("treasury") === T_ADDR && dl.searchParams.get("network") === "testnet" && dl.searchParams.get("callback") === `${CALLBACK_ORIGIN}/api/auth/treasury/callback`, "treasury auth: deep link carries sid, nonce, campus, Treasury, testnet and the callback")
-  const message = ["metaCAMPUS Treasury sign-in v1", `origin: ${CALLBACK_ORIGIN}`, `campus: ${CID}`, `treasury: ${T_ADDR}`, "network: testnet", `session: ${dl.searchParams.get("sid")}`, `nonce: ${dl.searchParams.get("nonce")}`].join("\n")
+  ok(deepLink.startsWith("mcbadgemanager://treasury-auth?v=2&purpose=step-up&sid=") && dl.searchParams.get("campus") === String(CID) && dl.searchParams.get("treasury") === T_ADDR && dl.searchParams.get("network") === "testnet" && dl.searchParams.get("callback") === `${CALLBACK_ORIGIN}/api/auth/treasury/callback`, "treasury auth: deep link carries sid, nonce, campus, Treasury, testnet and the callback")
+  const message = ["metaCAMPUS Treasury sign-in v2", "purpose: step-up", `origin: ${CALLBACK_ORIGIN}`, `campus: ${CID}`, `treasury: ${T_ADDR}`, "network: testnet", `session: ${dl.searchParams.get("sid")}`, `nonce: ${dl.searchParams.get("nonce")}`].join("\n")
   const signature = Buffer.from(algosdk.signBytes(new TextEncoder().encode(message), treasuryAcct.sk)).toString("base64")
   const cbRes = await fetch(`${BASE}/api/auth/treasury/callback`, {
     method: "POST",
     headers: { "content-type": "application/json" },
-    body: JSON.stringify({ v: 1, sid: dl.searchParams.get("sid"), nonce: dl.searchParams.get("nonce"), address: T_ADDR, signature }),
+    body: JSON.stringify({ v: 2, sid: dl.searchParams.get("sid"), nonce: dl.searchParams.get("nonce"), address: T_ADDR, signature }),
   })
   const cbJson = await cbRes.json().catch(() => ({}))
   ok(cbRes.status === 200 && cbJson.ok === true, "treasury auth: Badge Manager iOS callback (signed challenge) → 200 { ok: true }", String(cbRes.status))

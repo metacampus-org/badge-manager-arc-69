@@ -34,8 +34,13 @@ export interface AdminSessionPayload {
   campusScopes: string[] | null
   /** 'treasury' only for a Treasury-only login; Google admin tokens must say 'google'. */
   provider: 'google' | 'treasury'
-  /** Treasury-only login: the one campus it is scoped to, and the Treasury address that signed in. */
+  /**
+   * Treasury-only login: the campus the session is filed under (the picked one if still in scope,
+   * else the first in scope), every active campus whose resolved Treasury is the signer, and the
+   * Treasury address that signed in.
+   */
   campusId?: number
+  campusIds?: number[]
   treasury?: string
   iat: number
   exp: number

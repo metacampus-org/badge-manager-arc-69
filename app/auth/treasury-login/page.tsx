@@ -9,8 +9,9 @@ import { TreasurySignInPanel, type TreasuryCampusOption } from "@/components/tre
 /**
  * Sign in with mC Badge Manager App (campus Treasury), the entry point next to Google on /auth/login
  * (treasury-auth-protocol-v1 section 7). Pick the campus, scan the QR (or paste the link on the phone)
- * and sign with the campus Treasury account. The server checks that the signer is that campus's
- * Treasury and then opens a session for that one campus: edit the campus, manage its courses, and
+ * and sign with the campus Treasury account. The server opens a session for every active campus whose
+ * Treasury is the signer (the picked campus is only the entry point): edit those campuses, manage
+ * their courses, and
  * view, verify, approve and record seals for its badge requests. No Google account is needed.
  */
 export default function TreasuryLoginPage() {
@@ -43,10 +44,11 @@ export default function TreasuryLoginPage() {
             <Landmark className="h-5 w-5" /> Sign in with mC Badge Manager App (campus Treasury)
           </CardTitle>
           <CardDescription>
-            Choose your campus, then scan the QR with mC Badge Manager App on the phone that holds the campus Treasury account. You can
+            Choose a campus to start from, then scan the QR with mC Badge Manager App on the phone that holds the campus Treasury account. You can
             then edit your campus, manage its courses, and verify, approve and record seals for its badge requests. The phone signs this
             sign-in only, never a transaction.
           </CardDescription>
+          <p className="px-6 text-sm font-medium" data-testid="treasury-scan-own-qr">Only scan a QR code you opened yourself.</p>
         </CardHeader>
         <CardContent className="space-y-4">
           {error && (

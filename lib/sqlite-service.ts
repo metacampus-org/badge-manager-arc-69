@@ -67,6 +67,11 @@ export class SQLiteService {
   }
 
   /** Pending campus Treasury sign-ins (shared with every instance through the database). */
+  /** The open better-sqlite3 handle (server-side Treasury login sessions use it). */
+  get database(): Database.Database {
+    return this.db;
+  }
+
   getTreasuryAuthRepo(): TreasuryAuthSessionRepo {
     return new TreasuryAuthSessionRepo(this.db);
   }
