@@ -7,7 +7,7 @@ End-to-end TestNet smoke test for George and Charles covering the two Xcode iOS 
 | Repo | Branch | Commit |
 | --- | --- | --- |
 | `metacampus-org/badge-manager-arc-69` | `master` | `eebcb85a` |
-| `metacampus-org/mC-Badge-Manager-iOS-Application` | `main` | `979f0eba50ca15e81c7efd94910d0dab785c3a3b` |
+| `metacampus-org/mC-Badge-Manager-iOS-Application` | `main` | `c89d36854eb3f2999942261c5bd125a3e4da08d8` |
 | `metacampus-org/mC-Wallet-iOS-Application` | `main` | `657258e4` |
 
 ## Constants and rules
@@ -52,7 +52,7 @@ Requirements on Mac: macOS 14+ and Xcode 16+ (iOS 17 SDK; `mC Badge Manager` als
 6. Fund the student wallet with TestNet ALGO (enough for opt-in minimum balance + fees, e.g. 1–2 ALGO) from the [Algorand TestNet dispenser](https://bank.testnet.algorand.network/) or `algokit dispenser fund --receiver <STUDENT_ADDR> --amount 2000000`.
 7. In `badge-manager-arc-69` (`/university-admin`), make sure you have an active campus, at least one active course, and an active student record linked to that student wallet address (`POST /api/students/:id/link` or the dashboard form).
 
-### 2b. `mC Badge Manager` (`979f0eba`)
+### 2b. `mC Badge Manager` (`c89d3685`)
 
 1. Optional: copy `ios-prototype/Config/Local.xcconfig.example` to `ios-prototype/Config/Local.xcconfig` (gitignored) and set:
    - `MC_TREASURY_ADDRESS` to the TestNet Treasury address (so the **Treasury** tab reads live TestNet ALGO and mC Token balances from AlgoNode even in demo mode).
@@ -157,7 +157,7 @@ With the student's ASA `773957514` holding already frozen:
 
 ## Pass criteria
 
-- [ ] Both Xcode builds (`mC Wallet` `657258e4` and `mC Badge Manager` `979f0eba`) compile and launch cleanly on TestNet.
+- [ ] Both Xcode builds (`mC Wallet` `657258e4` and `mC Badge Manager` `c89d3685`) compile and launch cleanly on TestNet.
 - [ ] Student opts in to ASA `773957514` in `mC Wallet` with Keychain signing.
 - [ ] Student signs in with `mC Wallet` and files an off-chain request against `badge-manager-arc-69` (`eebcb85a`).
 - [ ] First metaBADGE seals via `[0] axfer` + `[1] afrz`, indexer reports `amount: 1` and `is-frozen: true`, and `mC Wallet` displays the sealed metaBADGE and sealed-holding footer.
