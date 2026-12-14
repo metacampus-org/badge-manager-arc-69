@@ -117,14 +117,14 @@ async function main() {
 
     // --- Schema: idempotent, versioned, constraints -------------------------------
     const pg = await openPg()
-    ok((await readPostgresSchemaVersion(pg)) === POSTGRES_SCHEMA_VERSION && POSTGRES_SCHEMA_VERSION === 8 && ACADEMIC_SCHEMA_VERSION === 6, 'schema_version table records version 8 (SQLite user_version 6)')
+    ok((await readPostgresSchemaVersion(pg)) === POSTGRES_SCHEMA_VERSION && POSTGRES_SCHEMA_VERSION === 9 && ACADEMIC_SCHEMA_VERSION === 7, 'schema_version table records version 9 (SQLite user_version 7)')
     await ensurePostgresSchema(pg)
     await ensurePostgresSchema(pg)
-    ok((await readPostgresSchemaVersion(pg)) === 8, 'ensurePostgresSchema is idempotent (ran 3 times)')
+    ok((await readPostgresSchemaVersion(pg)) === 9, 'ensurePostgresSchema is idempotent (ran 3 times)')
     const versions = await pg.rawQuery('SELECT CAST(COUNT(*) AS INTEGER) AS n FROM schema_version')
     ok(Number(versions.rows[0].n) === 1, 'schema_version keeps a single row')
     ok(
-      POSTGRES_SCHEMA_STATEMENTS.every((s) => /^\s*(CREATE (UNIQUE )?(TABLE|INDEX) IF NOT EXISTS|DROP INDEX IF EXISTS ux_badge_issuances_asa$|ALTER TABLE badge_requests ADD COLUMN IF NOT EXISTS "(studentFiled|isOpen)" INTEGER NOT NULL DEFAULT [01]$)/.test(s)),
+      POSTGRES_SCHEMA_STATEMENTS.every((s) => /^\s*(CREATE (UNIQUE )?(TABLE|INDEX) IF NOT EXISTS|DROP INDEX IF EXISTS ux_badge_issuances_asa$|ALTER TABLE badge_requests ADD COLUMN IF NOT EXISTS "(studentFiled|isOpen)" INTEGER NOT NULL DEFAULT [01]$|ALTER TABLE campuses ADD COLUMN IF NOT EXISTS treasuryAddress TEXT$)/.test(s)),
       'every DDL statement is CREATE ... IF NOT EXISTS (plus the one DROP INDEX IF EXISTS for the old per-ASA unique)'
     )
     ok(!POSTGRES_SCHEMA_STATEMENTS.some((s) => /blank_mc_tokens/.test(s)), 'a new database gets no blank_mc_tokens table')
@@ -268,7 +268,7 @@ async function main() {
       await ensurePostgresSchema(old)
       const oldIdx = (await old.rawQuery(`SELECT indexname FROM pg_indexes WHERE schemaname = 'public'`)).rows.map((r) => String(r.indexname))
       const oldTables = (await old.rawQuery(`SELECT tablename FROM pg_tables WHERE schemaname = 'public'`)).rows.map((r) => String(r.tablename))
-      ok((await readPostgresSchemaVersion(old)) === 8, 'ensurePostgresSchema moves a v6 database to version 8')
+      ok((await readPostgresSchemaVersion(old)) === 9, 'ensurePostgresSchema moves a v6 database to version 9')
       ok(oldTables.includes('badge_requests') && oldIdx.includes('ux_badge_requests_campus_hash') && oldIdx.includes('idx_badge_issuances_wallet_asa'), 'v6 → v7 adds badge_requests and the wallet + ASA index')
       ok(!oldIdx.includes('ux_badge_issuances_asa'), 'v6 → v7 drops the per-ASA issuance unique')
       const kept = await old.all<{ asaId: number }>('SELECT asaId FROM blank_mc_tokens')

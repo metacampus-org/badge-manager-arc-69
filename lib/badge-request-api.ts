@@ -32,6 +32,7 @@ import type { BadgeRequestRecord, BadgeRequestRepo } from './badge-requests'
 import { assertNotMainnet, confirmNotMainnetParams, type GenesisParams } from './issuance-network'
 import { validateAlgorandAddress } from './student-records'
 import type { CatalogStore } from './storage/types'
+import { TREASURY_NOT_CONFIGURED_MESSAGE } from './treasury-messages'
 import type { StudentRecord, StudentStore } from './storage/student-types'
 
 /** One mC Token holding as algod reports it. A missing holding means the account has not opted in. */
@@ -57,7 +58,8 @@ export interface BadgeRequestDeps {
   students: StudentStore
   issuances: BadgeIssuanceRepo
   requests: BadgeRequestRepo
-  issuerForCampus: (campus: { id: number; code: string }) => string | null
+  /** Campus Treasury (issuer) address: campus row first, then the env fallbacks (lib/treasury.ts). */
+  issuerForCampus: (campus: { id: number; code: string; treasuryAddress?: string | null }) => string | null
   network: string
   /** algod params (genesis id/hash). Checked before an approval is persisted; MainNet → 409, unreachable → 503. */
   fetchParams: () => Promise<GenesisParams>
@@ -314,10 +316,7 @@ export async function approveBadgeRequest(deps: BadgeRequestDeps, body: unknown,
 
   const issuer = deps.issuerForCampus(campus)
   if (!issuer) {
-    throw new AcademicError(
-      409,
-      'Issuer (Treasury) address is not configured. Set CAMPUS_TREASURY_ADDRESSES or NEXT_PUBLIC_CAMPUS_TREASURY_ADDRESS.'
-    )
+    throw new AcademicError(409, TREASURY_NOT_CONFIGURED_MESSAGE)
   }
 
   // Oversize seal note → 400 before any chain read.

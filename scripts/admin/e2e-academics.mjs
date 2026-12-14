@@ -5,10 +5,12 @@
  * Starts `next start` itself (run `npm run build` first) against a COPY of an
  * old-schema SQLite database, then checks:
  *   - migration: the copy gains campuses/departments/courses/students and
- *     archivedAt, badge_requests, badge_issuances (user_version 5); existing transcripts / university_signups survive
+ *     archivedAt, badge_requests, badge_issuances, campus Treasury address + history (user_version 7); existing transcripts / university_signups survive
  *   - the 401 guard on /api/admin/* (no session, bad signature, expired token)
  *   - CRUD + archive/unarchive, filters, includeArchived, and DELETE → 405
  *   - student import/create/link, treasury seed queue, campus-scoped 403s
+ *   - campus Treasury address route: 401 without a session, 403 for a university admin,
+ *     super admin sets it (audit row), university admin reads it (no algod call is made)
  *   - catalog and student writes still work when DEMO_READ_ONLY=true; badge request writes and the legacy mint route stay blocked
  *   - idempotence: a second server start on the migrated copy keeps the data
  *
@@ -323,7 +325,9 @@ try {
   const treasury = await call("GET", `/api/treasury?campusId=${north.data.id}`)
   ok(treasury.status === 200 && treasury.data.balances.treasuryConfigured === false && treasury.data.balances.mcToken === "not configured", "treasury page shows not configured when address and ASA id are unset")
   ok(treasury.data.seedQueue.some((s) => s.id === st1.data.id), "linked student appears on the seed queue")
-  ok((await call("POST", "/api/treasury/seeds", { body: { campusId: north.data.id, studentId: st1.data.id } })).status === 409, "queue seed without a treasury address → 409")
+  const noTreasurySeed = await call("POST", "/api/treasury/seeds", { body: { campusId: north.data.id, studentId: st1.data.id } })
+  ok(noTreasurySeed.status === 409 && noTreasurySeed.json.error === "Treasury not configured — super admin can set it in Campuses", "queue seed without a treasury address → 409 with the set-it-in-Campuses message", noTreasurySeed.json.error)
+  ok(treasury.data.treasuryMessage === "Treasury not configured — super admin can set it in Campuses" && treasury.data.treasurySource === null, "treasury payload carries the not-configured message")
   ok(!JSON.stringify(treasury.data).includes("192.168."), "treasury payload has no LAN IPs")
   ok(treasury.data.seedNote === "mcseed/1", "treasury seed note is mcseed/1")
 
@@ -339,6 +343,22 @@ try {
   const advisorList = await call("GET", "/api/admin/campuses", { token: ADVISOR })
   ok(advisorList.status === 200 && advisorList.data.every((c) => c.code === "NTH"), "university admin campus list is scoped to NTH")
 
+  // Campus Treasury address (stored on the campus; env is the fallback). No algod call is made here.
+  const TREASURY_A = algosdk.encodeAddress(new Uint8Array(32).fill(7))
+  const tPath = `/api/admin/campuses/${north.data.id}/treasury`
+  ok(advisorList.data[0]?.treasury?.message === "Treasury not configured — super admin can set it in Campuses", "campus list shows the Treasury not-configured message")
+  ok((await call("GET", tPath, { token: null })).status === 401, "GET campus Treasury without session → 401")
+  ok((await call("PUT", tPath, { token: null, body: { treasuryAddress: TREASURY_A } })).status === 401, "PUT campus Treasury without session → 401")
+  ok((await call("PUT", tPath, { token: ADVISOR, body: { treasuryAddress: TREASURY_A } })).status === 403, "university admin PUT campus Treasury → 403")
+  ok((await call("PUT", tPath, { body: { treasuryAddress: "not-an-address" } })).status === 400, "super admin PUT invalid Treasury address → 400")
+  const setT = await call("PUT", tPath, { body: { treasuryAddress: TREASURY_A } })
+  ok(setT.status === 200 && setT.data.campus.treasuryAddress === TREASURY_A && setT.data.change.newAddress === TREASURY_A && setT.data.change.changedBy === "admin@example.edu", "super admin sets the campus Treasury (audit row with the actor)", `${setT.status}`)
+  const advT = await call("GET", tPath, { token: ADVISOR })
+  ok(advT.status === 200 && advT.data.address === TREASURY_A && advT.data.source === "campus" && advT.data.canEdit === false && advT.data.history.length === 1, "university admin reads the campus Treasury read-only")
+  ok((await call("GET", `/api/admin/campuses/${south.data.id}/treasury`, { token: ADVISOR })).status === 403, "university admin GET another campus Treasury → 403")
+  ok((await call("DELETE", tPath)).status === 405, "DELETE campus Treasury → 405")
+  ok((await call("PATCH", `/api/admin/campuses/${north.data.id}`, { body: { treasuryAddress: TREASURY_A } })).status === 400, "campus PATCH cannot carry treasuryAddress → 400")
+
   run1Counts = {
     campuses: (await call("GET", "/api/admin/campuses")).data.length,
     departments: (await call("GET", "/api/admin/departments")).data.length,
@@ -351,7 +371,7 @@ try {
 // Migration result on the copy
 const after = snapshot(dbCopy)
 ok(["campuses", "departments", "courses", "students", "treasury_seeds", "badge_requests", "badge_issuances"].every((t) => after.tables.includes(t)), "copy gained catalog, students, treasury_seeds, badge_requests and badge_issuances tables")
-ok(after.version === 6, "PRAGMA user_version is 6 after migration", `${after.version}`)
+ok(after.version === 7, "PRAGMA user_version is 7 after migration", `${after.version}`)
 ok(JSON.stringify(after.transcripts) === JSON.stringify(before.transcripts) && after.transcripts.length >= 1, `existing transcripts row(s) unchanged (${after.transcripts.length})`)
 ok(JSON.stringify(after.signups) === JSON.stringify(before.signups) && after.signups.length >= 1, `existing university_signups row(s) unchanged (${after.signups.length})`)
 {
@@ -376,7 +396,7 @@ try {
   await stopServer(server)
 }
 const again = snapshot(dbCopy)
-ok(again.version === 6 && JSON.stringify(again.transcripts) === JSON.stringify(before.transcripts) && JSON.stringify(again.signups) === JSON.stringify(before.signups), "old rows still intact after second start")
+ok(again.version === 7 && JSON.stringify(again.transcripts) === JSON.stringify(before.transcripts) && JSON.stringify(again.signups) === JSON.stringify(before.signups), "old rows still intact after second start")
 
 // ---------------------------------------------------------------------------
 // Run 3: catalog writes stay open when DEMO_READ_ONLY=true

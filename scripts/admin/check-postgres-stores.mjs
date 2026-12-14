@@ -15,6 +15,7 @@ const checks = [
   'scripts/admin/check-university-records.ts',
   'scripts/admin/check-signup-concurrency.ts',
   'scripts/admin/check-postgres-adapter.ts',
+  'scripts/admin/check-campus-treasury.ts',
 ]
 
 const env = { ...process.env, TEST_DB: 'pglite' }

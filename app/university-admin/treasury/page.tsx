@@ -9,6 +9,7 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/com
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table"
 import { useToast } from "@/hooks/use-toast"
+import { TREASURY_NOT_CONFIGURED_MESSAGE, TREASURY_SOURCE_LABEL, type TreasurySource } from "@/lib/treasury-messages"
 
 interface CampusOpt { id: number; name: string; code: string }
 interface SeedStudent {
@@ -51,6 +52,8 @@ interface TreasuryPayload {
     network: string
     error?: string
   }
+  treasurySource?: TreasurySource | null
+  treasuryMessage?: string | null
   seedAmountAlgo: number
   seedNote: string
   seedQueue: SeedStudent[]
@@ -189,9 +192,17 @@ export default function CampusTreasuryPage() {
             </CardHeader>
             <CardContent>
               {balances?.treasuryConfigured && balances.treasuryAddress ? (
-                <p className="font-mono text-sm break-all">{balances.treasuryAddress}</p>
+                <>
+                  <p className="font-mono text-sm break-all">{balances.treasuryAddress}</p>
+                  {data?.treasurySource && (
+                    <p className="mt-1 text-xs text-muted-foreground">{TREASURY_SOURCE_LABEL[data.treasurySource]}</p>
+                  )}
+                </>
               ) : (
-                <p className="text-muted-foreground">not configured</p>
+                <p className="text-sm text-amber-600 dark:text-amber-400">
+                  {data?.treasuryMessage || TREASURY_NOT_CONFIGURED_MESSAGE}.{" "}
+                  <Link href="/university-admin/academics" className="underline">Open Campuses</Link>
+                </p>
               )}
               <p className="mt-2 text-xs text-muted-foreground">Network: {balances?.network || "—"}</p>
             </CardContent>

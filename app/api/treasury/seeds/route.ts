@@ -3,7 +3,7 @@ import { readJson } from '@/lib/academic-api'
 import { AcademicError, parseId } from '@/lib/academic-structure'
 import { assertCampusIdAccess, studentMethodNotAllowed, studentRoute } from '@/lib/student-api'
 import { getCatalogStore } from '@/lib/storage'
-import { treasuryAddressForCampus, treasurySeedMicroAlgos } from '@/lib/treasury'
+import { TREASURY_NOT_CONFIGURED_MESSAGE, treasuryAddressForCampus, treasurySeedMicroAlgos } from '@/lib/treasury'
 import { getConfiguredNetwork } from '@/lib/algorand-network'
 import { TREASURY_SEED_NOTE } from '@/lib/storage/student-types'
 
@@ -28,10 +28,7 @@ export async function POST(request: NextRequest) {
     const campus = await getCatalogStore().getCampus(campusId)
     const treasuryAddress = treasuryAddressForCampus(campus)
     if (!treasuryAddress) {
-      throw new AcademicError(
-        409,
-        'Campus Treasury address is not configured. Set CAMPUS_TREASURY_ADDRESSES or NEXT_PUBLIC_CAMPUS_TREASURY_ADDRESS.'
-      )
+      throw new AcademicError(409, TREASURY_NOT_CONFIGURED_MESSAGE)
     }
     // The seed amount is server-configured only (TREASURY_SEED_ALGO, default 1.0, cap 100).
     // Any client-supplied amount is ignored.

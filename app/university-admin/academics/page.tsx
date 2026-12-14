@@ -2,7 +2,7 @@
 
 import { useCallback, useEffect, useMemo, useState } from "react"
 import Link from "next/link"
-import { Archive, ArchiveRestore, ArrowLeft, BookOpen, Building2, Landmark, Pencil, Plus, Users } from "lucide-react"
+import { Archive, ArchiveRestore, ArrowLeft, BookOpen, Building2, Landmark, Pencil, Plus, Users, Wallet } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { Badge } from "@/components/ui/badge"
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card"
@@ -21,6 +21,8 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog"
 import { useToast } from "@/hooks/use-toast"
+import { useAdminSession } from "@/hooks/use-admin-session"
+import { TREASURY_NOT_CONFIGURED_MESSAGE, TREASURY_SOURCE_LABEL, type TreasurySource } from "@/lib/treasury-messages"
 
 interface Campus {
   id: number
@@ -29,6 +31,23 @@ interface Campus {
   location: string | null
   departmentCount: number
   archivedAt: string | null
+  treasuryAddress?: string | null
+  treasury?: { address: string | null; source: TreasurySource | null; message: string | null }
+}
+interface TreasuryChange {
+  id: number
+  oldAddress: string | null
+  newAddress: string
+  changedBy: string | null
+  changedAt: string
+}
+interface CampusTreasuryView {
+  campusId: number
+  address: string | null
+  source: TreasurySource | null
+  canEdit: boolean
+  network: string
+  history: TreasuryChange[]
 }
 interface Department {
   id: number
@@ -82,8 +101,16 @@ interface FormState {
 }
 const EMPTY_FORM: FormState = { name: "", code: "", location: "", credits: "", description: "", parentId: "" }
 
+const shortAddress = (a: string) => (a.length > 16 ? `${a.slice(0, 8)}…${a.slice(-6)}` : a)
+
 export default function AcademicStructurePage() {
   const { toast } = useToast()
+  const adminSession = useAdminSession()
+  const canSetTreasury = adminSession.authenticated && adminSession.isSuperAdmin
+  const [treasuryCampus, setTreasuryCampus] = useState<Campus | null>(null)
+  const [treasuryView, setTreasuryView] = useState<CampusTreasuryView | null>(null)
+  const [treasuryInput, setTreasuryInput] = useState("")
+  const [treasurySaving, setTreasurySaving] = useState(false)
   const [tab, setTab] = useState<string>("campuses")
   const [campuses, setCampuses] = useState<Campus[]>([])
   const [departments, setDepartments] = useState<Department[]>([])
@@ -197,6 +224,59 @@ export default function AcademicStructurePage() {
     } finally {
       setSaving(false)
     }
+  }
+
+  const openTreasury = async (campus: Campus) => {
+    setTreasuryCampus(campus)
+    setTreasuryView(null)
+    setTreasuryInput(campus.treasuryAddress || "")
+    try {
+      setTreasuryView(await api<CampusTreasuryView>(`${API.campus}/${campus.id}/treasury`))
+    } catch (e) {
+      fail(e)
+    }
+  }
+
+  const saveTreasury = async () => {
+    if (!treasuryCampus) return
+    setTreasurySaving(true)
+    try {
+      const res = await api<{ change: TreasuryChange | null }>(`${API.campus}/${treasuryCampus.id}/treasury`, {
+        method: "PUT",
+        body: JSON.stringify({ treasuryAddress: treasuryInput.trim() }),
+      })
+      toast({
+        title: res.change ? "Treasury address saved" : "No change",
+        description: res.change
+          ? `${treasuryCampus.name} now uses ${shortAddress(res.change.newAddress)}. Recorded in the Treasury history. Nothing was signed or sent.`
+          : "That address is already set for this campus.",
+      })
+      setTreasuryCampus(null)
+      await refreshAll()
+    } catch (e) {
+      fail(e)
+    } finally {
+      setTreasurySaving(false)
+    }
+  }
+
+  const treasuryCell = (c: Campus) => {
+    const t = c.treasury
+    return (
+      <div className="flex flex-col items-start gap-1">
+        {t?.address ? (
+          <>
+            <span className="font-mono text-xs" title={t.address}>{shortAddress(t.address)}</span>
+            {t.source && <span className="text-xs text-muted-foreground">{TREASURY_SOURCE_LABEL[t.source]}</span>}
+          </>
+        ) : (
+          <span className="text-xs text-amber-600 dark:text-amber-400">{t?.message || TREASURY_NOT_CONFIGURED_MESSAGE}</span>
+        )}
+        <Button variant="link" size="sm" className="h-auto p-0 text-xs" onClick={() => openTreasury(c)} aria-label={`Treasury for ${c.name}`}>
+          <Wallet className="h-3 w-3" /> {canSetTreasury && !c.archivedAt ? (c.treasuryAddress ? "Change Treasury" : "Set Treasury") : "View Treasury"}
+        </Button>
+      </div>
+    )
   }
 
   const visibleCampuses = useMemo(
@@ -353,12 +433,13 @@ export default function AcademicStructurePage() {
                       <TableHead>Name</TableHead>
                       <TableHead>Location</TableHead>
                       <TableHead>Departments</TableHead>
+                      <TableHead>Treasury</TableHead>
                       <TableHead className="text-right">Actions</TableHead>
                     </TableRow>
                   </TableHeader>
                   <TableBody>
                     {visibleCampuses.length === 0
-                      ? empty("No campuses yet. Add your first campus.", 5)
+                      ? empty("No campuses yet. Add your first campus.", 6)
                       : visibleCampuses.map((c) => (
                           <TableRow key={c.id} className={c.archivedAt ? "opacity-60" : undefined}>
                             <TableCell><Badge variant="secondary" className="font-mono">{c.code}</Badge></TableCell>
@@ -368,6 +449,7 @@ export default function AcademicStructurePage() {
                             </TableCell>
                             <TableCell className="text-muted-foreground">{c.location || "—"}</TableCell>
                             <TableCell>{c.departmentCount}</TableCell>
+                            <TableCell>{treasuryCell(c)}</TableCell>
                             <TableCell>{rowActions("campus", c)}</TableCell>
                           </TableRow>
                         ))}
@@ -496,6 +578,84 @@ export default function AcademicStructurePage() {
           </TabsContent>
         </Tabs>
       </div>
+
+      {/* Campus Treasury address: super admin sets or changes it; everyone else sees it read-only */}
+      <Dialog open={treasuryCampus !== null} onOpenChange={(open) => !open && setTreasuryCampus(null)}>
+        <DialogContent>
+          {treasuryCampus && (
+            <form
+              onSubmit={(e) => {
+                e.preventDefault()
+                if (canSetTreasury && !treasuryCampus.archivedAt) saveTreasury()
+              }}
+              className="space-y-4"
+            >
+              <DialogHeader>
+                <DialogTitle>Campus Treasury · {treasuryCampus.name}</DialogTitle>
+                <DialogDescription>
+                  The Treasury wallet sends each metaBADGE (1 mC Token) and seed payment. metaCAMPUS stores the address
+                  only; a human signs every transaction in the Treasury wallet. TestNet only.
+                </DialogDescription>
+              </DialogHeader>
+
+              <div className="space-y-1 text-sm">
+                <div className="text-muted-foreground">In use now</div>
+                {treasuryView?.address ? (
+                  <>
+                    <div className="font-mono text-xs break-all">{treasuryView.address}</div>
+                    {treasuryView.source && <div className="text-xs text-muted-foreground">{TREASURY_SOURCE_LABEL[treasuryView.source]}</div>}
+                  </>
+                ) : treasuryView ? (
+                  <div className="text-amber-600 dark:text-amber-400">{TREASURY_NOT_CONFIGURED_MESSAGE}</div>
+                ) : (
+                  <div className="text-muted-foreground">Loading…</div>
+                )}
+              </div>
+
+              {canSetTreasury && !treasuryCampus.archivedAt ? (
+                <div className="space-y-2">
+                  <Label htmlFor="ac-treasury">Treasury address (TestNet)</Label>
+                  <Input id="ac-treasury" value={treasuryInput} maxLength={58} required spellCheck={false}
+                    className="font-mono text-xs"
+                    onChange={(e) => setTreasuryInput(e.target.value)} placeholder="58-character Algorand address" />
+                  <p className="text-xs text-muted-foreground">
+                    Saved on this campus and used before the env fallbacks. Each change is recorded in the history below.
+                  </p>
+                </div>
+              ) : (
+                <p className="text-xs text-muted-foreground">
+                  {treasuryCampus.archivedAt
+                    ? "Archived campus: unarchive it first to change the Treasury."
+                    : "Read-only. Only a super admin can set or change the campus Treasury address."}
+                </p>
+              )}
+
+              {treasuryView && treasuryView.history.length > 0 && (
+                <div className="space-y-1">
+                  <div className="text-sm text-muted-foreground">History</div>
+                  <ul className="max-h-40 space-y-1 overflow-y-auto text-xs">
+                    {treasuryView.history.map((h) => (
+                      <li key={h.id} className="font-mono">
+                        {new Date(h.changedAt).toLocaleString()} · {h.oldAddress ? shortAddress(h.oldAddress) : "(unset)"} → {shortAddress(h.newAddress)}
+                        {h.changedBy ? ` · ${h.changedBy}` : ""}
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              )}
+
+              <DialogFooter>
+                <Button type="button" variant="outline" onClick={() => setTreasuryCampus(null)}>Close</Button>
+                {canSetTreasury && !treasuryCampus.archivedAt && (
+                  <Button type="submit" disabled={treasurySaving || !treasuryInput.trim()}>
+                    {treasurySaving ? "Saving…" : "Save Treasury"}
+                  </Button>
+                )}
+              </DialogFooter>
+            </form>
+          )}
+        </DialogContent>
+      </Dialog>
 
       {/* Add / edit dialog */}
       <Dialog open={dialog !== null} onOpenChange={(open) => !open && setDialog(null)}>

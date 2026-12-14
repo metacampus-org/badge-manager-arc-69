@@ -1,4 +1,5 @@
 import type Database from 'better-sqlite3'
+import algosdk from 'algosdk'
 import { isForeignKeyViolation, isUniqueViolation, toSqlDb, type SqlDb } from './storage/sql-db'
 
 /**
@@ -16,6 +17,10 @@ import { isForeignKeyViolation, isUniqueViolation, toSqlDb, type SqlDb } from '.
  *       issuance unique index, since every metaBADGE is a unit of the same mC Token ASA.
  *       A v4 database keeps its old blank_mc_tokens table and rows untouched; nothing
  *       reads or writes it any more.
+ *   6 = badge_requests.studentFiled and isOpen, with one open student-filed request per wallet
+ *   7 = campuses.treasuryAddress (the campus Treasury address a super admin sets in Campuses)
+ *       and the campus_treasury_history audit table (old and new address, actor, time). Existing
+ *       campuses keep a NULL address, so they still resolve from the env fallbacks.
  * Every statement is CREATE ... IF NOT EXISTS, DROP INDEX IF EXISTS or ADD COLUMN if
  * missing, so running this on any database (new, old or already migrated) is safe and
  * never touches existing rows.
@@ -40,8 +45,9 @@ import { isForeignKeyViolation, isUniqueViolation, toSqlDb, type SqlDb } from '.
  * badge_requests table, and the per-ASA issuance unique index is dropped (every metaBADGE is a
  * unit of the same mC Token ASA). Existing rows are kept as they are. 6: badge_requests.studentFiled and
  * a partial unique index that allows one open student-filed request per wallet on a campus.
+ * 7: campuses.treasuryAddress and the campus_treasury_history audit table.
  */
-export const ACADEMIC_SCHEMA_VERSION = 6
+export const ACADEMIC_SCHEMA_VERSION = 7
 
 const ACADEMIC_SCHEMA_SQL = `
   CREATE TABLE IF NOT EXISTS campuses (
@@ -210,6 +216,32 @@ function migrateBadgeRequestsOpen(db: Database.Database): void {
   run()
 }
 
+/**
+ * v7: campuses.treasuryAddress (NULL for existing rows) and the campus_treasury_history audit
+ * table. Runs inside the schema transaction; any error (or a column that is still missing
+ * afterwards) throws, so the version is not bumped and nothing is half-applied.
+ */
+function migrateCampusTreasury(db: Database.Database): void {
+  if (!tableHasColumn(db, 'campuses', 'treasuryAddress')) {
+    db.exec(`ALTER TABLE campuses ADD COLUMN treasuryAddress TEXT`)
+  }
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS campus_treasury_history (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      campusId INTEGER NOT NULL REFERENCES campuses(id) ON DELETE RESTRICT,
+      oldAddress TEXT,
+      newAddress TEXT NOT NULL,
+      changedBy TEXT,
+      changedAt TEXT NOT NULL,
+      network TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_campus_treasury_history_campus ON campus_treasury_history(campusId);
+  `)
+  if (!tableHasColumn(db, 'campuses', 'treasuryAddress')) {
+    throw new Error('Campus Treasury migration failed: campuses.treasuryAddress is missing after ALTER TABLE. No rows were changed.')
+  }
+}
+
 /** Idempotent migration: creates the academic, student and badge-issuance tables, adds archivedAt, and sets user_version to ACADEMIC_SCHEMA_VERSION. */
 export function ensureAcademicSchema(db: Database.Database): void {
   db.pragma('foreign_keys = ON')
@@ -327,6 +359,7 @@ export function ensureAcademicSchema(db: Database.Database): void {
     `)
     migrateBadgeIssuancesShape(db)
     migrateBadgeRequestsOpen(db)
+    migrateCampusTreasury(db)
     if (current < ACADEMIC_SCHEMA_VERSION) {
       db.pragma(`user_version = ${ACADEMIC_SCHEMA_VERSION}`)
     }
@@ -351,7 +384,26 @@ export interface Campus {
   createdAt: string
   updatedAt: string
   archivedAt: string | null
+  /** Campus Treasury address set by a super admin in Campuses; null = use the env fallbacks. */
+  treasuryAddress?: string | null
   departmentCount?: number
+}
+
+/** One audit row per Treasury address set or change (never removed). */
+export interface CampusTreasuryChange {
+  id: number
+  campusId: number
+  oldAddress: string | null
+  newAddress: string
+  changedBy: string | null
+  changedAt: string
+  network: string
+}
+
+export interface CampusTreasuryUpdate {
+  campus: Campus
+  /** The audit row written, or null when the address was already set to that value. */
+  change: CampusTreasuryChange | null
 }
 
 export interface Department {
@@ -594,6 +646,52 @@ export class AcademicStructureRepo {
       translateConstraint(e, 'A campus')
     }
     return this.getCampus(id)
+  }
+
+  // Campus Treasury address (super admin only; enforced by the route and withCampusScope) ----
+
+  /**
+   * Set or change a campus Treasury address and write one campus_treasury_history row, in one
+   * transaction. Body: { treasuryAddress }. Invalid address → 400; archived campus → 409; the same
+   * address again → no change and no audit row. There is no way to remove the row or the history.
+   * Stores an address only: the app never signs, holds keys or submits.
+   */
+  async setCampusTreasury(id: number, input: unknown, actor: string | null, network: string): Promise<CampusTreasuryUpdate> {
+    const body = asObject(input)
+    rejectUnknown(body, ['treasuryAddress'])
+    const raw = body.treasuryAddress
+    if (raw === undefined || raw === null || raw === '') throw new AcademicError(400, 'treasuryAddress is required')
+    if (typeof raw !== 'string') throw new AcademicError(400, 'treasuryAddress must be a string')
+    if (!raw.trim()) throw new AcademicError(400, 'treasuryAddress is required')
+    const address = raw.trim()
+    if (!algosdk.isValidAddress(address)) {
+      throw new AcademicError(400, 'treasuryAddress must be a valid Algorand address')
+    }
+    const existing = await this.getCampus(id)
+    if (existing.archivedAt) {
+      throw new AcademicError(409, 'Cannot edit an archived campus; unarchive it first')
+    }
+    const oldAddress = existing.treasuryAddress ?? null
+    if (oldAddress === address) return { campus: existing, change: null }
+    const ts = now()
+    const changeId = await this.db.transaction(async () => {
+      await this.db.run('UPDATE campuses SET treasuryAddress = ?, updatedAt = ? WHERE id = ?', [address, ts, id])
+      return this.db.insert(
+        'INSERT INTO campus_treasury_history (campusId, oldAddress, newAddress, changedBy, changedAt, network) VALUES (?, ?, ?, ?, ?, ?)',
+        [id, oldAddress, address, actor, ts, network]
+      )
+    })
+    const change = await this.db.get<CampusTreasuryChange>('SELECT * FROM campus_treasury_history WHERE id = ?', [changeId])
+    return { campus: await this.getCampus(id), change: change ?? null }
+  }
+
+  /** Treasury address audit history for a campus, newest first. */
+  async listCampusTreasuryHistory(id: number): Promise<CampusTreasuryChange[]> {
+    await this.getCampus(id)
+    return this.db.all<CampusTreasuryChange>(
+      'SELECT * FROM campus_treasury_history WHERE campusId = ? ORDER BY id DESC',
+      [id]
+    )
   }
 
   // Departments ------------------------------------------------------------

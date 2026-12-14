@@ -1,11 +1,13 @@
 import type {
   AcademicCourse,
   Campus,
+  CampusTreasuryChange,
+  CampusTreasuryUpdate,
   CatalogListOptions,
   Department,
 } from '../academic-structure'
 
-export type { AcademicCourse, Campus, CatalogListOptions, Department }
+export type { AcademicCourse, Campus, CampusTreasuryChange, CampusTreasuryUpdate, CatalogListOptions, Department }
 
 /**
  * Writable catalog of campuses, departments and courses.
@@ -24,6 +26,9 @@ export interface CatalogStore {
   updateCampus(id: number, input: unknown): Promise<Campus>
   archiveCampus(id: number): Promise<Campus>
   unarchiveCampus(id: number): Promise<Campus>
+  /** Super admin only (withCampusScope refuses it for university admins). Writes an audit row. */
+  setCampusTreasury(id: number, input: unknown, actor: string | null, network: string): Promise<CampusTreasuryUpdate>
+  listCampusTreasuryHistory(id: number): Promise<CampusTreasuryChange[]>
 
   listDepartments(campusId?: number, opts?: CatalogListOptions): Promise<Department[]>
   getDepartment(id: number): Promise<Department>

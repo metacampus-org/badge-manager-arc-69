@@ -30,7 +30,7 @@ Confirm these environment settings before starting:
 2. `DEMO_READ_ONLY` is unset or `false` (when `true`, badge-request writes return `503`).
 3. `AUTH_SESSION_SECRET` is set (32+ chars; required in production for both admin sessions and `/api/student/badge-requests`, which otherwise fails closed with `503`).
 4. `MC_WALLET_CALLBACK_BASE_URL` points to the reachable origin of this Next.js app (required in production; auto-detected in local dev).
-5. `NEXT_PUBLIC_MC_TOKEN_ASA_ID=773957514` and `CAMPUS_TREASURY_ADDRESSES` (or `NEXT_PUBLIC_CAMPUS_TREASURY_ADDRESS`) set to the TestNet Treasury address.
+5. `NEXT_PUBLIC_MC_TOKEN_ASA_ID=773957514`. Then sign in as the super admin, open **Campuses** (`/university-admin/academics`), and use **Set Treasury** on the campus row to save the TestNet Treasury address (it is stored on the campus, and each change is recorded in its history). `CAMPUS_TREASURY_ADDRESSES` and `NEXT_PUBLIC_CAMPUS_TREASURY_ADDRESS` still work as env fallbacks for a campus with no stored address. If none is set, approve and seed show "Treasury not configured — super admin can set it in Campuses".
 6. Admin sign-in is configured (`GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, `ADMIN_EMAIL_ALLOWLIST` or `SUPER_ADMIN_EMAIL_ALLOWLIST`, `ADMIN_CAMPUS_SCOPES` for non-super-admins, and `AUTH_ALLOWED_ORIGINS` or `GOOGLE_CALLBACK_URL`).
 
 ---

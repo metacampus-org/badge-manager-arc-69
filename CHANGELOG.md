@@ -4,6 +4,14 @@ All notable changes to the metaCAMPUS demo repository are listed here.
 
 ## Unreleased
 
+### Campus Treasury address set by the super admin in Campuses
+
+- Each campus can store its Treasury address in the database (`campuses.treasuryAddress`). SQLite moves to `user_version` 7 and Postgres to `schema_version` 9; both add the column (NULL for existing campuses) and a `campus_treasury_history` audit table. A migration error throws and leaves the version unchanged.
+- The super admin sets or changes it from **Campuses** (`/university-admin/academics`) or `PUT /api/admin/campuses/:id/treasury` with `{ treasuryAddress }`: a valid Algorand address only, TestNet only (MainNet `409`), archived campus `409`. University admins see it read-only (`PUT` is `403`); no session is `401`; `DELETE` is `405`. Each set or change records the old and new address, the super admin's email, the time and the network.
+- The Treasury address resolves from the campus first, then `CAMPUS_TREASURY_ADDRESSES`, then `NEXT_PUBLIC_CAMPUS_TREASURY_ADDRESS` (the env variables are now fallbacks). Campus API rows carry a `treasury` summary, and `GET /api/treasury` adds `treasurySource` and `treasuryMessage`.
+- A missing Treasury now reads "Treasury not configured — super admin can set it in Campuses" on approve and seed (`409`), on the Campuses page and on the Campus Treasury page.
+- The app stores the address only. It never signs, holds keys or submits transactions.
+
 ## 0.1.7 (2026-12-10)
 
 ### Configuration docs

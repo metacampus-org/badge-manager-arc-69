@@ -38,12 +38,17 @@
  * AND isOpen = 1, so concurrent student POSTs cannot create two open requests for one wallet. Requests
  * the campus files are not limited by it. Existing rows are backfilled when isOpen is added. If open
  * student-filed duplicates already exist, the migration throws (row ids only) and changes nothing.
+ *
+ * Version 9 adds campuses.treasuryAddress (NULL for existing campuses, which keep resolving from the
+ * env fallbacks) and the campus_treasury_history audit table (old and new address, actor, time,
+ * network; ON DELETE RESTRICT). A new column and a new table: existing rows are not changed. Any
+ * error rolls the whole migration back and the version stays as it was.
  */
 import type { PgSqlDb } from './sql-db'
 import { assertNoPendingEmailDuplicates } from '../university-records'
 
-/** schema_version.version on Postgres: 4 = catalog, students, issuances; 5 adds sign-ups and transcripts; 6 adds the pending-email unique index; 7 adds badge_requests and drops the per-ASA issuance unique. */
-export const POSTGRES_SCHEMA_VERSION = 8
+/** schema_version.version on Postgres: 4 = catalog, students, issuances; 5 adds sign-ups and transcripts; 6 adds the pending-email unique index; 7 adds badge_requests and drops the per-ASA issuance unique; 8 adds open student-filed requests; 9 adds the campus Treasury address and its audit table. */
+export const POSTGRES_SCHEMA_VERSION = 9
 
 /** One statement per entry (PGlite and the extended query protocol run one statement at a time). */
 export const POSTGRES_SCHEMA_STATEMENTS: readonly string[] = [
@@ -177,6 +182,18 @@ export const POSTGRES_SCHEMA_STATEMENTS: readonly string[] = [
   `ALTER TABLE badge_requests ADD COLUMN IF NOT EXISTS "studentFiled" INTEGER NOT NULL DEFAULT 0`,
   `ALTER TABLE badge_requests ADD COLUMN IF NOT EXISTS "isOpen" INTEGER NOT NULL DEFAULT 1`,
   `CREATE UNIQUE INDEX IF NOT EXISTS ux_badge_requests_student_open_wallet ON badge_requests (campusId, walletAddress) WHERE "studentFiled" = 1 AND "isOpen" = 1`,
+  // v9: campus Treasury address (set by a super admin in Campuses) and its audit history.
+  `ALTER TABLE campuses ADD COLUMN IF NOT EXISTS treasuryAddress TEXT`,
+  `CREATE TABLE IF NOT EXISTS campus_treasury_history (
+    id SERIAL PRIMARY KEY,
+    campusId INTEGER NOT NULL REFERENCES campuses(id) ON DELETE RESTRICT,
+    oldAddress TEXT,
+    newAddress TEXT NOT NULL,
+    changedBy TEXT,
+    changedAt TEXT NOT NULL,
+    network TEXT NOT NULL
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_campus_treasury_history_campus ON campus_treasury_history(campusId)`,
   // University sign-ups and transcripts (same columns as SQLite; courses and verificationDocuments are JSON text).
   `CREATE TABLE IF NOT EXISTS transcripts (
     id SERIAL PRIMARY KEY,

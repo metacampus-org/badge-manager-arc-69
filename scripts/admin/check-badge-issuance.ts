@@ -46,6 +46,7 @@ import {
   type StudentBadgeRequestDeps,
 } from '../../lib/student-badge-request-api'
 import { MAINNET_BLOCKED_MESSAGE, MAINNET_GENESIS_HASH_B64, isMainnetLike, isMainnetParams } from '../../lib/issuance-network'
+import { TREASURY_NOT_CONFIGURED_MESSAGE } from '../../lib/treasury-messages'
 import { getConfiguredNetwork } from '../../lib/algorand-network'
 import { ASA_NOT_FOUND_MESSAGE, chainHoldingsReader, parseIndexerSealTxn, withUnsignedTxns } from '../../lib/badge-request-server'
 import {
@@ -106,8 +107,8 @@ async function main() {
   const t = await openTestDb(work)
   const db = t.db
   ok(
-    (await t.schemaVersion()) === EXPECTED_SCHEMA_VERSION && ACADEMIC_SCHEMA_VERSION === 6,
-    `schema is v${EXPECTED_SCHEMA_VERSION} on this backend (SQLite v6, Postgres v8)`
+    (await t.schemaVersion()) === EXPECTED_SCHEMA_VERSION && ACADEMIC_SCHEMA_VERSION === 7,
+    `schema is v${EXPECTED_SCHEMA_VERSION} on this backend (SQLite v7, Postgres v9)`
   )
   const tables = await t.tables()
   ok(tables.includes('badge_issuances') && tables.includes('badge_requests'), 'badge_requests and badge_issuances tables exist')
@@ -218,7 +219,7 @@ async function main() {
   await rejects(() => approveBadgeRequest(deps(), { ...body, campusId: south.id, courseId: southCourse.id }, null), 404, 'approve: South cannot approve a North request (404 on South)')
   await rejects(() => approveBadgeRequest(deps(), { ...body, requestHash: rA2.requestHash }, null), 409, 'approve: identity and wallet not verified yet → 409', WALLET_NOT_VERIFIED_MESSAGE)
   await rejects(() => approveBadgeRequest(deps(), { ...body, courseId: southCourse.id }, null), 409, 'approve: course from another campus → 409')
-  await rejects(() => approveBadgeRequest(deps({ issuerForCampus: () => null }), body, null), 409, 'approve: no Treasury address configured → 409')
+  await rejects(() => approveBadgeRequest(deps({ issuerForCampus: () => null }), body, null), 409, 'approve: no Treasury address configured → 409 with the set-it-in-Campuses message', TREASURY_NOT_CONFIGURED_MESSAGE)
   await rejects(() => approveBadgeRequest(deps(), { ...body, courseObject: { ...courseObject, term: 'Spring 2027' } }, null), 409, 'approve: course object that does not hash to the request → 409')
   await rejects(() => approveBadgeRequest(deps(), { ...body, slo: ['x'.repeat(MAX_BADGE_NOTE_BYTES)] }, null), 400, 'approve: seal note over 1024 bytes → 400', /limit is 1024/)
   await rejects(() => approveBadgeRequest(deps({ network: 'mainnet' }), body, null), 409, 'approve: MainNet configured → 409', MAINNET_BLOCKED_MESSAGE)
@@ -576,11 +577,11 @@ async function main() {
     ensureAcademicSchema(old)
     const idx = (old.prepare(`SELECT name FROM sqlite_master WHERE type = 'index'`).all() as Array<{ name: string }>).map((r) => r.name)
     const oldTables = (old.prepare(`SELECT name FROM sqlite_master WHERE type = 'table'`).all() as Array<{ name: string }>).map((r) => r.name)
-    ok(Number(old.pragma('user_version', { simple: true })) === 6, 'SQLite migration: user_version 4 → 6')
+    ok(Number(old.pragma('user_version', { simple: true })) === 7, 'SQLite migration: user_version 4 → 7')
     ok(!idx.includes('ux_badge_issuances_asa') && idx.includes('ux_badge_issuances_campus_request') && oldTables.includes('badge_requests'), 'SQLite migration: per-ASA unique dropped, badge_requests added, request unique kept')
     ok((old.prepare(`SELECT COUNT(*) AS n FROM badge_issuances`).get() as { n: number }).n === 1 && (old.prepare(`SELECT COUNT(*) AS n FROM blank_mc_tokens`).get() as { n: number }).n === 1, 'SQLite migration: existing issuance and old pool rows are kept untouched')
     ensureAcademicSchema(old)
-    ok(Number(old.pragma('user_version', { simple: true })) === 6, 'SQLite migration is idempotent')
+    ok(Number(old.pragma('user_version', { simple: true })) === 7, 'SQLite migration is idempotent')
     old.close()
   }
 
@@ -858,7 +859,7 @@ async function main() {
       err = e as Error
     }
     const ids = (await L.all<{ id: number }>(`SELECT id FROM badge_requests ORDER BY id`)).map((r) => Number(r.id))
-    ok(!err && (await hasIndex()) && (await legacy.schemaVersion()) === (legacy.raw ? 6 : 8), `${backendLabel()} migration: several open campus-filed requests for one wallet are not duplicates; the schema migrates`, err?.message ?? '')
+    ok(!err && (await hasIndex()) && (await legacy.schemaVersion()) === (legacy.raw ? 7 : 9), `${backendLabel()} migration: several open campus-filed requests for one wallet are not duplicates; the schema migrates`, err?.message ?? '')
     // The same open rows, now student-filed, with the index gone again (as before v6 / v8).
     await L.run(`DROP INDEX IF EXISTS ux_badge_requests_student_open_wallet`)
     await L.run(`UPDATE badge_requests SET "studentFiled" = 1`)
@@ -877,7 +878,7 @@ async function main() {
     ok(!(await hasIndex()) && (await legacy.schemaVersion()) === (legacy.raw ? 5 : 7), `${backendLabel()} migration: the failed migration creates no index and keeps the old version`)
     await L.run(`DELETE FROM badge_requests WHERE id != ?`, [ids[0]])
     await migrate()
-    ok((await legacy.schemaVersion()) === (legacy.raw ? 6 : 8), `${backendLabel()} migration: once the duplicates are gone, the schema reaches v6 (SQLite) / v8 (Postgres)`)
+    ok((await legacy.schemaVersion()) === (legacy.raw ? 7 : 9), `${backendLabel()} migration: once the duplicates are gone, the schema reaches v7 (SQLite) / v9 (Postgres)`)
     await legacy.close()
   }
 

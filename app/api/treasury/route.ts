@@ -4,7 +4,7 @@ import { AcademicError, parseId } from '@/lib/academic-structure'
 import { assertCampusIdAccess, studentRoute } from '@/lib/student-api'
 import { campusInScope, campusScopeOf } from '@/lib/admin-campus-scope'
 import { getCatalogStore } from '@/lib/storage'
-import { readTreasuryBalances, treasuryAddressForCampus, treasurySeedMicroAlgos } from '@/lib/treasury'
+import { describeCampusTreasury, readTreasuryBalances, treasurySeedMicroAlgos } from '@/lib/treasury'
 import { DEFAULT_TREASURY_SEED_ALGO } from '@/lib/storage/student-types'
 
 export const runtime = 'nodejs'
@@ -31,8 +31,8 @@ export async function GET(request: NextRequest) {
       : campuses[0]
     await assertCampusIdAccess(session, campus.id)
 
-    const treasuryAddress = treasuryAddressForCampus(campus)
-    const balances = await readTreasuryBalances(treasuryAddress)
+    const treasury = describeCampusTreasury(campus)
+    const balances = await readTreasuryBalances(treasury.address)
     const seedQueue = await store.listSeedQueue(campus.id)
     const seedHistory = await store.listSeedHistory(campus.id)
     const amountMicroAlgos = treasurySeedMicroAlgos()
@@ -41,6 +41,9 @@ export async function GET(request: NextRequest) {
       campus: { id: campus.id, name: campus.name, code: campus.code },
       campuses: campuses.map((c) => ({ id: c.id, name: c.name, code: c.code })),
       balances,
+      // Where the address came from ('campus' | 'env-map' | 'env-default'), or the not-configured message.
+      treasurySource: treasury.source,
+      treasuryMessage: treasury.message,
       seedAmountAlgo: amountMicroAlgos / 1_000_000,
       seedAmountMicroAlgos: amountMicroAlgos,
       seedNote: 'mcseed/1',

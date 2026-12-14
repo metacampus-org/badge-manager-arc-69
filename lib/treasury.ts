@@ -1,5 +1,5 @@
 /**
- * Campus Treasury helpers: configured address and mC Token ASA id, seed amount,
+ * Campus Treasury helpers: resolved address (campus row first, env fallbacks), mC Token ASA id, seed amount,
  * and read-only ALGO / ASA balances. Never signs or sends a payment.
  */
 
@@ -7,6 +7,16 @@ import algosdk from 'algosdk'
 import { algorandClient } from '@/lib/algorand-client'
 import { getConfiguredNetwork } from '@/lib/algorand-network'
 import { DEFAULT_TREASURY_SEED_ALGO } from '@/lib/storage/student-types'
+import { TREASURY_NOT_CONFIGURED_MESSAGE, type TreasurySource } from '@/lib/treasury-messages'
+
+export { TREASURY_NOT_CONFIGURED_MESSAGE, TREASURY_SOURCE_LABEL, type TreasurySource } from '@/lib/treasury-messages'
+
+/** What the resolver needs from a campus row. treasuryAddress is the stored address (null = unset). */
+export interface CampusTreasuryRef {
+  id: number
+  code: string
+  treasuryAddress?: string | null
+}
 
 export const MC_TOKEN_NOT_CONFIGURED = 'not configured'
 export const TREASURY_NOT_CONFIGURED = 'not configured'
@@ -28,11 +38,19 @@ export function configuredMcTokenAsaId(): number | null {
 }
 
 /**
- * Resolve the treasury address for a campus.
- * CAMPUS_TREASURY_ADDRESSES is email-style: "NTH:ADDRESS,2:ADDRESS".
- * NEXT_PUBLIC_CAMPUS_TREASURY_ADDRESS is a single-address fallback.
+ * Resolve the Treasury address for a campus, in this order:
+ *   1. the campus row (campuses.treasuryAddress, set by a super admin in Campuses);
+ *   2. CAMPUS_TREASURY_ADDRESSES, email-style: "NTH:ADDRESS,2:ADDRESS" (campus id or code);
+ *   3. NEXT_PUBLIC_CAMPUS_TREASURY_ADDRESS, a single-address fallback.
+ * Pass the campus as read from the catalog store (getCampus / listCampuses include
+ * treasuryAddress). A stored value that is not a valid address is ignored and the env fallbacks
+ * apply. As before, a CAMPUS_TREASURY_ADDRESSES entry that matches the campus but holds an invalid
+ * address resolves to null (no fallback). Address only: nothing here signs or sends.
  */
-export function treasuryAddressForCampus(campus: { id: number; code: string }): string | null {
+export function resolveCampusTreasury(campus: CampusTreasuryRef): { address: string; source: TreasurySource } | null {
+  const stored = typeof campus.treasuryAddress === 'string' ? campus.treasuryAddress.trim() : ''
+  if (stored && algosdk.isValidAddress(stored)) return { address: stored, source: 'campus' }
+
   const map = (process.env.CAMPUS_TREASURY_ADDRESSES || '').trim()
   if (map) {
     for (const part of map.split(',')) {
@@ -43,13 +61,28 @@ export function treasuryAddressForCampus(campus: { id: number; code: string }): 
       const addr = trimmed.slice(colon + 1).trim()
       if (!key || !addr) continue
       if (key === String(campus.id) || key.toLowerCase() === campus.code.toLowerCase()) {
-        return algosdk.isValidAddress(addr) ? addr : null
+        return algosdk.isValidAddress(addr) ? { address: addr, source: 'env-map' } : null
       }
     }
   }
   const fallback = (process.env.NEXT_PUBLIC_CAMPUS_TREASURY_ADDRESS || '').trim()
-  if (fallback && algosdk.isValidAddress(fallback)) return fallback
+  if (fallback && algosdk.isValidAddress(fallback)) return { address: fallback, source: 'env-default' }
   return null
+}
+
+/** The resolved Treasury address for a campus (see resolveCampusTreasury), or null when none is configured. */
+export function treasuryAddressForCampus(campus: CampusTreasuryRef): string | null {
+  return resolveCampusTreasury(campus)?.address ?? null
+}
+
+/** Treasury summary added to campus API rows: the resolved address and its source, or the not-configured message. */
+export function describeCampusTreasury(campus: CampusTreasuryRef): {
+  address: string | null
+  source: TreasurySource | null
+  message: string | null
+} {
+  const r = resolveCampusTreasury(campus)
+  return r ? { address: r.address, source: r.source, message: null } : { address: null, source: null, message: TREASURY_NOT_CONFIGURED_MESSAGE }
 }
 
 export interface TreasuryBalances {

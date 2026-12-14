@@ -22,6 +22,9 @@ import { campusScopeTokensFor, parseAdminCampusScopes } from '@/lib/admin-campus
 
 export { campusScopeTokensFor, parseAdminCampusScopes } from '@/lib/admin-campus-scope-config'
 
+/** 403 text when a university admin tries to set or change a campus Treasury address. */
+export const CAMPUS_TREASURY_SUPER_ADMIN_ONLY = 'Only a super admin can set or change a campus Treasury address.'
+
 export type CampusScope =
   | { type: 'all' }
   | { type: 'none' }
@@ -101,6 +104,13 @@ export function withCampusScope(store: CatalogStore, session: AdminSessionPayloa
     async unarchiveCampus(id) {
       guard(await store.getCampus(id), 'write access')
       return store.unarchiveCampus(id)
+    },
+    async setCampusTreasury() {
+      throw new AcademicError(403, CAMPUS_TREASURY_SUPER_ADMIN_ONLY)
+    },
+    async listCampusTreasuryHistory(id) {
+      guard(await store.getCampus(id))
+      return store.listCampusTreasuryHistory(id)
     },
 
     async listDepartments(campusId, opts) {
