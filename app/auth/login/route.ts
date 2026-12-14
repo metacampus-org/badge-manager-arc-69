@@ -9,6 +9,11 @@ import {
   sanitizeReturnTo,
 } from '@/lib/admin-google-auth';
 import { notConfiguredPage, renderAuthPage } from '@/lib/admin-auth-pages';
+import { TREASURY_LOGIN_COOKIE } from '@/lib/treasury-messages';
+import { verifyTreasuryLoginToken } from '@/lib/treasury-login-token';
+
+/** Label of the Treasury-only sign-in entry point, next to Google. */
+const TREASURY_LOGIN_ENTRY_LABEL = 'Sign in with mC Badge Manager App (campus Treasury)';
 
 export const dynamic = 'force-dynamic';
 
@@ -20,24 +25,32 @@ export async function GET(request: NextRequest) {
     return redirectTo(returnTo);
   }
 
-  if (
-    !getAuthSessionSecret() ||
-    !getGoogleCredentials() ||
-    !resolveRedirectUri(requestOrigin(request))
-  ) {
+  if (!token && (await verifyTreasuryLoginToken(request.cookies.get(TREASURY_LOGIN_COOKIE)?.value))) {
+    return redirectTo('/university-admin');
+  }
+
+  // A Treasury-only login needs AUTH_SESSION_SECRET only; Google also needs its credentials.
+  if (!getAuthSessionSecret()) {
     return notConfiguredPage();
   }
+  const googleReady = Boolean(getGoogleCredentials() && resolveRedirectUri(requestOrigin(request)));
 
   return renderAuthPage({
     status: 200,
     heading: 'Sign in to manage badges',
-    subtitle:
-      'Sign in with an allowlisted Google account to use University Admin or Super Admin tools.',
+    subtitle: googleReady
+      ? 'Sign in with an allowlisted Google account, or as your campus Treasury with mC Badge Manager App to manage that one campus.'
+      : 'Sign in as your campus Treasury with mC Badge Manager App to manage that one campus.',
     actions: [
-      {
-        href: `/auth/google?returnTo=${encodeURIComponent(returnTo)}`,
-        label: 'Sign in with Google',
-      },
+      ...(googleReady
+        ? [
+            {
+              href: `/auth/google?returnTo=${encodeURIComponent(returnTo)}`,
+              label: 'Sign in with Google',
+            },
+          ]
+        : []),
+      { href: '/auth/treasury-login', label: TREASURY_LOGIN_ENTRY_LABEL, secondary: googleReady },
       { href: '/', label: 'Return to home', secondary: true },
     ],
   });

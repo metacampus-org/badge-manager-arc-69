@@ -23,6 +23,8 @@ import {
 } from '@/lib/admin-session-sign';
 import { notConfiguredPage } from '@/lib/admin-auth-pages';
 
+import { TREASURY_LOGIN_COOKIE } from '@/lib/treasury-messages';
+
 export const dynamic = 'force-dynamic';
 
 const encoder = new TextEncoder();
@@ -91,5 +93,7 @@ export async function GET(request: NextRequest) {
   const res = redirectTo('/auth/treasury?next=' + encodeURIComponent(sanitizeReturnTo(stored.r)));
   clearCookie(res, OAUTH_STATE_COOKIE, OAUTH_STATE_PATH);
   res.cookies.set(ADMIN_COOKIE_NAME, token, cookieOptions('/', sessionTtlSec()));
+  // One kind of session per browser: the Google session replaces any Treasury-only login.
+  clearCookie(res, TREASURY_LOGIN_COOKIE, '/');
   return res;
 }

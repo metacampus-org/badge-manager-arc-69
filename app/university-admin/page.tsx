@@ -136,6 +136,8 @@ export default function AdminDashboard() {
   const [newRequest, setNewRequest] = useState<NewRequestDraft>(EMPTY_NEW_REQUEST)
   const [newRequestError, setNewRequestError] = useState<ErrorView | null>(null)
   const [treasuryDialogOpen, setTreasuryDialogOpen] = useState(false)
+  // Treasury-only login (mC Badge Manager App): one campus; no students, seeds or new requests here.
+  const isTreasuryLogin = adminSession.provider === "treasury"
 
   const setError = (key: string, e: unknown) => {
     const view = e === null ? undefined : describeIssuanceError(e)
@@ -410,23 +412,38 @@ export default function AdminDashboard() {
             </p>
           </div>
           <div className="flex flex-wrap gap-3">
-            <Link href="/university-admin/students">
-              <Button size="lg" className="bg-primary hover:bg-primary/90">
-                <Users className="mr-2 h-5 w-5" /> Manage Students
-              </Button>
-            </Link>
+            {!isTreasuryLogin && (
+              <Link href="/university-admin/students">
+                <Button size="lg" className="bg-primary hover:bg-primary/90">
+                  <Users className="mr-2 h-5 w-5" /> Manage Students
+                </Button>
+              </Link>
+            )}
             <Link href="/university-admin/academics">
               <Button size="lg" variant="outline">
                 <BookOpen className="mr-2 h-5 w-5" /> Campuses &amp; Courses
               </Button>
             </Link>
-            <Link href="/university-admin/treasury">
-              <Button size="lg" variant="outline">
-                <Landmark className="mr-2 h-5 w-5" /> Campus Treasury
-              </Button>
-            </Link>
+            {!isTreasuryLogin && (
+              <Link href="/university-admin/treasury">
+                <Button size="lg" variant="outline">
+                  <Landmark className="mr-2 h-5 w-5" /> Campus Treasury
+                </Button>
+              </Link>
+            )}
           </div>
         </div>
+
+        {isTreasuryLogin && (
+          <Alert className="mb-6" data-testid="treasury-login-banner">
+            <Landmark className="h-4 w-4" />
+            <AlertTitle>Signed in as the Treasury of {adminSession.campusName || "your campus"}</AlertTitle>
+            <AlertDescription>
+              Signed in with mC Badge Manager App. You can edit this campus, manage its courses, and view, verify, approve and record
+              seals for its badge requests. Students and new requests need a Google admin sign-in.
+            </AlertDescription>
+          </Alert>
+        )}
 
         <div className="mb-6 flex flex-col gap-3 sm:flex-row sm:items-end">
           <label className="flex flex-col gap-1 text-sm sm:w-72">
@@ -462,9 +479,17 @@ export default function AdminDashboard() {
             <AlertTitle>Treasury sign-in needed to Approve and Record seal</AlertTitle>
             <AlertDescription className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
               <span>{treasuryPrompt}. Viewing and verifying requests needs only Google sign-in.</span>
-              <Button size="sm" onClick={() => setTreasuryDialogOpen(true)} disabled={!adminSession.authenticated}>
-                <ShieldCheck className="mr-2 h-4 w-4" /> Sign in as campus Treasury
-              </Button>
+              {isTreasuryLogin ? (
+                <Button size="sm" asChild>
+                  <a href="/auth/treasury-login">
+                    <ShieldCheck className="mr-2 h-4 w-4" /> Sign in again as campus Treasury
+                  </a>
+                </Button>
+              ) : (
+                <Button size="sm" onClick={() => setTreasuryDialogOpen(true)} disabled={!adminSession.authenticated}>
+                  <ShieldCheck className="mr-2 h-4 w-4" /> Sign in as campus Treasury
+                </Button>
+              )}
             </AlertDescription>
           </Alert>
         )}
@@ -503,7 +528,7 @@ export default function AdminDashboard() {
         <div className="space-y-6">
           {loadError && <ErrorAlert error={loadError} />}
 
-          <Card className="border-border" data-testid="new-request">
+          <Card className="border-border" data-testid="new-request" hidden={isTreasuryLogin}>
             <CardHeader>
               <CardTitle>Record a badge request</CardTitle>
               <CardDescription>

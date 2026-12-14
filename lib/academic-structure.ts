@@ -47,8 +47,10 @@ import { isForeignKeyViolation, isUniqueViolation, toSqlDb, type SqlDb } from '.
  * a partial unique index that allows one open student-filed request per wallet on a campus.
  * 7: campuses.treasuryAddress and the campus_treasury_history audit table.
  * 8: treasury_auth_sessions (pending campus Treasury sign-ins kept in the database, not in memory).
+ * 9: treasury_auth_sessions.purpose ('step-up' for a Google admin, 'login' for a Treasury-only login)
+ *    and treasury_auth_sessions.failure (why a login sign-in was refused, shown to the browser).
  */
-export const ACADEMIC_SCHEMA_VERSION = 8
+export const ACADEMIC_SCHEMA_VERSION = 9
 
 const ACADEMIC_SCHEMA_SQL = `
   CREATE TABLE IF NOT EXISTS campuses (
@@ -269,6 +271,24 @@ function migrateTreasuryAuthSessions(db: Database.Database): void {
   }
 }
 
+/**
+ * v9: a Treasury sign-in is either a step-up for a Google admin ('step-up', the existing rows) or a
+ * Treasury-only login ('login'); failure records why a login was refused. Added in place; existing
+ * rows keep purpose 'step-up'. Throws (and the surrounding transaction rolls back) if a column is
+ * still missing afterwards.
+ */
+function migrateTreasuryLoginColumns(db: Database.Database): void {
+  if (!tableHasColumn(db, 'treasury_auth_sessions', 'purpose')) {
+    db.exec("ALTER TABLE treasury_auth_sessions ADD COLUMN purpose TEXT NOT NULL DEFAULT 'step-up' CHECK (purpose IN ('step-up', 'login'))")
+  }
+  if (!tableHasColumn(db, 'treasury_auth_sessions', 'failure')) {
+    db.exec('ALTER TABLE treasury_auth_sessions ADD COLUMN failure TEXT')
+  }
+  if (!tableHasColumn(db, 'treasury_auth_sessions', 'purpose') || !tableHasColumn(db, 'treasury_auth_sessions', 'failure')) {
+    throw new Error('Treasury login migration failed: treasury_auth_sessions.purpose or .failure is missing. No rows were changed.')
+  }
+}
+
 /** Idempotent migration: creates the academic, student and badge-issuance tables, adds archivedAt, and sets user_version to ACADEMIC_SCHEMA_VERSION. */
 export function ensureAcademicSchema(db: Database.Database): void {
   db.pragma('foreign_keys = ON')
@@ -388,6 +408,7 @@ export function ensureAcademicSchema(db: Database.Database): void {
     migrateBadgeRequestsOpen(db)
     migrateCampusTreasury(db)
     migrateTreasuryAuthSessions(db)
+    migrateTreasuryLoginColumns(db)
     if (current < ACADEMIC_SCHEMA_VERSION) {
       db.pragma(`user_version = ${ACADEMIC_SCHEMA_VERSION}`)
     }

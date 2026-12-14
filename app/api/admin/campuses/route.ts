@@ -26,7 +26,7 @@ export async function POST(request: NextRequest) {
 export async function DELETE(request: NextRequest) {
   return academicMethodNotAllowed(
     request,
-    'Campuses cannot be deleted; archive them instead.',
+    'Deleting is not permitted. Archive the campus instead.',
     'GET, POST'
   )
 }

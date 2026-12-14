@@ -48,12 +48,16 @@
  * adminTokenHash, status pending | verified | collected, expiresAt, createdAt): the pending campus
  * Treasury sign-ins, kept in the database so any serverless instance can complete one. A new table
  * only; the same transaction rolls back on any error.
+ *
+ * Version 11 adds treasury_auth_sessions.purpose ('step-up' for a Google admin, the default for
+ * existing rows; 'login' for a Treasury-only login) and treasury_auth_sessions.failure (why a login
+ * was refused). Two new columns in the same transaction; existing rows are not changed otherwise.
  */
 import type { PgSqlDb } from './sql-db'
 import { assertNoPendingEmailDuplicates } from '../university-records'
 
-/** schema_version.version on Postgres: 4 = catalog, students, issuances; 5 adds sign-ups and transcripts; 6 adds the pending-email unique index; 7 adds badge_requests and drops the per-ASA issuance unique; 8 adds open student-filed requests; 9 adds the campus Treasury address and its audit table; 10 adds treasury_auth_sessions (pending campus Treasury sign-ins). */
-export const POSTGRES_SCHEMA_VERSION = 10
+/** schema_version.version on Postgres: 4 = catalog, students, issuances; 5 adds sign-ups and transcripts; 6 adds the pending-email unique index; 7 adds badge_requests and drops the per-ASA issuance unique; 8 adds open student-filed requests; 9 adds the campus Treasury address and its audit table; 10 adds treasury_auth_sessions (pending campus Treasury sign-ins); 11 adds treasury_auth_sessions.purpose ('step-up' or 'login') and .failure. */
+export const POSTGRES_SCHEMA_VERSION = 11
 
 /** One statement per entry (PGlite and the extended query protocol run one statement at a time). */
 export const POSTGRES_SCHEMA_STATEMENTS: readonly string[] = [
@@ -212,6 +216,9 @@ export const POSTGRES_SCHEMA_STATEMENTS: readonly string[] = [
     createdAt TEXT NOT NULL
   )`,
   `CREATE INDEX IF NOT EXISTS idx_treasury_auth_sessions_expires ON treasury_auth_sessions(expiresAt)`,
+  // v11: Treasury-only login sessions share the table; existing rows are step-ups for a Google admin.
+  `ALTER TABLE treasury_auth_sessions ADD COLUMN IF NOT EXISTS purpose TEXT NOT NULL DEFAULT 'step-up' CHECK (purpose IN ('step-up', 'login'))`,
+  `ALTER TABLE treasury_auth_sessions ADD COLUMN IF NOT EXISTS failure TEXT`,
   // University sign-ups and transcripts (same columns as SQLite; courses and verificationDocuments are JSON text).
   `CREATE TABLE IF NOT EXISTS transcripts (
     id SERIAL PRIMARY KEY,

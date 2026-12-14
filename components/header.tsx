@@ -40,7 +40,7 @@ export function Header() {
 
     if (adminSession.authenticated) {
       links.push({ href: "/university-admin", label: "University Portal", icon: GraduationCap })
-      if (adminSession.isSuperAdmin) {
+      if (adminSession.isSuperAdmin && adminSession.provider !== "treasury") {
         links.push({ href: "/super-admin", label: "Super Admin", icon: Shield })
       }
       if (isConnected && userRole === 0) {
@@ -163,7 +163,7 @@ export function Header() {
           {adminSession.authenticated && (
             <div className="flex items-center gap-2">
               <Badge variant="default" className="hidden lg:inline-flex">
-                {adminSession.email}
+                {adminSession.email || adminSession.name}
               </Badge>
               <form action="/auth/logout" method="post">
                 <button

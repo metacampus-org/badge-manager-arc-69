@@ -13,6 +13,10 @@
  * effect without waiting for the session cookie to expire. Super admins ignore
  * the map. A university admin with no entry cannot access any campus
  * (fail closed).
+ *
+ * A Treasury-only login (provider 'treasury', lib/treasury-login.ts) is scoped by campus id to the
+ * one campus whose Treasury signed in. It may edit that campus and manage its departments and
+ * courses, but not create, archive or unarchive campuses or set a Treasury address.
  */
 
 import type { AdminSessionPayload } from '@/lib/admin-session-token'
@@ -25,12 +29,28 @@ export { campusScopeTokensFor, parseAdminCampusScopes } from '@/lib/admin-campus
 /** 403 text when a university admin tries to set or change a campus Treasury address. */
 export const CAMPUS_TREASURY_SUPER_ADMIN_ONLY = 'Only a super admin can set or change a campus Treasury address.'
 
+/** 403 text when a Treasury-only login tries to archive or unarchive its campus. */
+export const CAMPUS_ARCHIVE_NOT_FOR_TREASURY_LOGIN = 'A campus Treasury sign-in can edit its campus but not archive or unarchive it.'
+
 export type CampusScope =
   | { type: 'all' }
   | { type: 'none' }
   | { type: 'tokens'; tokens: string[] }
+  | { type: 'ids'; ids: number[] }
 
-export function campusScopeOf(session: Pick<AdminSessionPayload, 'isSuperAdmin' | 'email' | 'campusScopes'>): CampusScope {
+type ScopeSession = Pick<AdminSessionPayload, 'isSuperAdmin' | 'email' | 'campusScopes'> &
+  Partial<Pick<AdminSessionPayload, 'provider' | 'campusId'>>
+
+export function isTreasuryLoginSession(session: Partial<Pick<AdminSessionPayload, 'provider'>>): boolean {
+  return session.provider === 'treasury'
+}
+
+export function campusScopeOf(session: ScopeSession): CampusScope {
+  if (session.provider === 'treasury') {
+    // Never a super admin, and never matched by campus code: the campus id only.
+    const id = session.campusId
+    return typeof id === 'number' && Number.isSafeInteger(id) && id > 0 ? { type: 'ids', ids: [id] } : { type: 'none' }
+  }
   if (session.isSuperAdmin) return { type: 'all' }
   const tokens =
     session.campusScopes !== undefined
@@ -43,13 +63,14 @@ export function campusScopeOf(session: Pick<AdminSessionPayload, 'isSuperAdmin' 
 export function campusInScope(scope: CampusScope, campus: Pick<Campus, 'id' | 'code'>): boolean {
   if (scope.type === 'all') return true
   if (scope.type === 'none') return false
+  if (scope.type === 'ids') return scope.ids.includes(campus.id)
   const id = String(campus.id)
   const code = campus.code.trim().toLowerCase()
   return scope.tokens.some((t) => t === id || t.toLowerCase() === code)
 }
 
 export function assertCampusScope(
-  session: Pick<AdminSessionPayload, 'isSuperAdmin' | 'email' | 'campusScopes'>,
+  session: ScopeSession,
   campus: Pick<Campus, 'id' | 'code'>,
   action = 'access'
 ): void {
@@ -76,6 +97,7 @@ async function filterAsync<T>(rows: T[], pred: (row: T) => Promise<boolean>): Pr
 export function withCampusScope(store: CatalogStore, session: AdminSessionPayload): CatalogStore {
   const scope = campusScopeOf(session)
   if (scope.type === 'all') return store
+  const treasuryLogin = isTreasuryLoginSession(session)
 
   const guard = (campus: Pick<Campus, 'id' | 'code'>, action?: string) => {
     assertCampusScope(session, campus, action)
@@ -99,10 +121,12 @@ export function withCampusScope(store: CatalogStore, session: AdminSessionPayloa
     },
     async archiveCampus(id) {
       guard(await store.getCampus(id), 'write access')
+      if (treasuryLogin) throw new AcademicError(403, CAMPUS_ARCHIVE_NOT_FOR_TREASURY_LOGIN)
       return store.archiveCampus(id)
     },
     async unarchiveCampus(id) {
       guard(await store.getCampus(id), 'write access')
+      if (treasuryLogin) throw new AcademicError(403, CAMPUS_ARCHIVE_NOT_FOR_TREASURY_LOGIN)
       return store.unarchiveCampus(id)
     },
     async setCampusTreasury() {

@@ -16,7 +16,8 @@ export async function academicRoute(
   handler: (repo: CatalogStore, session: AdminSessionPayload) => unknown | Promise<unknown>,
   successStatus = 200
 ): Promise<NextResponse> {
-  const auth = await requireAdminSession(request)
+  // A Treasury-only login may use these routes, scoped to its one campus by withCampusScope.
+  const auth = await requireAdminSession(request, { allowTreasuryLogin: true })
   if (!auth.ok) return auth.response
 
   try {
@@ -67,7 +68,7 @@ export async function academicMethodNotAllowed(
   message: string,
   allow: string
 ): Promise<NextResponse> {
-  const auth = await requireAdminSession(request)
+  const auth = await requireAdminSession(request, { allowTreasuryLogin: true })
   if (!auth.ok) return auth.response
   return NextResponse.json({ success: false, error: message }, { status: 405, headers: { Allow: allow } })
 }

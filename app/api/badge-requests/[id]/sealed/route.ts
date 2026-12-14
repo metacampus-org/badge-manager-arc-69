@@ -1,7 +1,7 @@
 import { NextRequest } from 'next/server'
 import { readJson } from '@/lib/academic-api'
 import { AcademicError, parseId } from '@/lib/academic-structure'
-import { assertCampusIdAccess, studentMethodNotAllowed, studentRoute } from '@/lib/student-api'
+import { assertCampusIdAccess, studentMethodNotAllowed, campusRequestRoute } from '@/lib/student-api'
 import { getBadgeIssuanceStore } from '@/lib/storage'
 import { recordSealedIssuance } from '@/lib/badge-issuance'
 import { chainSealGroupReader } from '@/lib/badge-request-server'
@@ -23,7 +23,7 @@ type Ctx = { params: Promise<{ id: string }> }
  */
 export async function POST(request: NextRequest, { params }: Ctx) {
   const { id } = await params
-  return studentRoute(request, async (_store, session) => {
+  return campusRequestRoute(request, async (_store, session) => {
     const repo = getBadgeIssuanceStore()
     const existing = await repo.get(parseId(id))
     await assertCampusIdAccess(session, existing.campusId, 'write access')

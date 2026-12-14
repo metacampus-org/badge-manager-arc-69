@@ -24,14 +24,19 @@ export interface AdminSessionPayload {
   sub: string
   email: string
   name?: string
-  role: 'super_admin' | 'university_admin'
+  /** campus_treasury: a Treasury-only login (lib/treasury-login.ts), never a Google session. */
+  role: 'super_admin' | 'university_admin' | 'campus_treasury'
   isSuperAdmin: boolean
   /**
    * Campus tokens (numeric ids or codes) this university admin may access.
    * null means every campus (super admin). An empty array means no campus.
    */
   campusScopes: string[] | null
-  provider: 'google'
+  /** 'treasury' only for a Treasury-only login; Google admin tokens must say 'google'. */
+  provider: 'google' | 'treasury'
+  /** Treasury-only login: the one campus it is scoped to, and the Treasury address that signed in. */
+  campusId?: number
+  treasury?: string
   iat: number
   exp: number
 }

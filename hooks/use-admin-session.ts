@@ -10,8 +10,13 @@ export interface AdminSessionState {
   error: AdminSessionError;
   email: string | null;
   name: string | null;
-  role: 'super_admin' | 'university_admin' | null;
+  role: 'super_admin' | 'university_admin' | 'campus_treasury' | null;
   isSuperAdmin: boolean;
+  /** 'treasury' for a Treasury-only login (mC Badge Manager App), 'google' otherwise. */
+  provider: 'google' | 'treasury' | null;
+  /** Treasury-only login: its one campus. */
+  campusId: number | null;
+  campusName: string | null;
   refresh: () => Promise<void>;
 }
 
@@ -32,8 +37,11 @@ export function useAdminSession(): AdminSessionState {
   const [error, setError] = useState<AdminSessionError>(null);
   const [email, setEmail] = useState<string | null>(null);
   const [name, setName] = useState<string | null>(null);
-  const [role, setRole] = useState<'super_admin' | 'university_admin' | null>(null);
+  const [role, setRole] = useState<AdminSessionState['role']>(null);
   const [isSuperAdmin, setIsSuperAdmin] = useState(false);
+  const [provider, setProvider] = useState<AdminSessionState['provider']>(null);
+  const [campusId, setCampusId] = useState<number | null>(null);
+  const [campusName, setCampusName] = useState<string | null>(null);
 
   const refresh = useCallback(async () => {
     try {
@@ -47,6 +55,9 @@ export function useAdminSession(): AdminSessionState {
         name?: string;
         role?: AdminSessionState['role'];
         isSuperAdmin?: boolean;
+        provider?: AdminSessionState['provider'];
+        campusId?: number;
+        campusName?: string;
       } | null = null;
       try {
         body = await res.json();
@@ -64,6 +75,9 @@ export function useAdminSession(): AdminSessionState {
         setName(body.name || body.email || null);
         setRole(body.role || null);
         setIsSuperAdmin(Boolean(body.isSuperAdmin));
+        setProvider(body.provider === 'treasury' ? 'treasury' : 'google');
+        setCampusId(typeof body.campusId === 'number' ? body.campusId : null);
+        setCampusName(typeof body.campusName === 'string' ? body.campusName : null);
         setError(null);
         return;
       }
@@ -72,6 +86,9 @@ export function useAdminSession(): AdminSessionState {
       setName(null);
       setRole(null);
       setIsSuperAdmin(false);
+      setProvider(null);
+      setCampusId(null);
+      setCampusName(null);
       setError('unauthenticated');
     } catch {
       setError('unavailable');
@@ -92,6 +109,9 @@ export function useAdminSession(): AdminSessionState {
     name,
     role,
     isSuperAdmin,
+    provider,
+    campusId,
+    campusName,
     refresh,
   };
 }

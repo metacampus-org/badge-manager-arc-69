@@ -61,7 +61,7 @@ export async function DELETE(request: NextRequest) {
   const auth = await requireAdminSession(request)
   if (!auth.ok) return auth.response
   return NextResponse.json(
-    { error: "Courses cannot be deleted. Archive the course instead." },
+    { error: "Deleting is not permitted. Archive the course instead." },
     { status: 405, headers: { Allow: "GET, PUT" } },
   )
 }

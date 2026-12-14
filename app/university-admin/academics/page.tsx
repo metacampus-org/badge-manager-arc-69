@@ -110,6 +110,10 @@ export default function AcademicStructurePage() {
   const { toast } = useToast()
   const adminSession = useAdminSession()
   const canSetTreasury = adminSession.authenticated && adminSession.isSuperAdmin
+  // Only a super admin creates campuses (the API answers 403 for everyone else, so the button is hidden).
+  const canCreateCampus = adminSession.authenticated && adminSession.isSuperAdmin
+  // A Treasury-only login edits its campus but does not archive or unarchive it.
+  const canArchiveCampus = adminSession.authenticated && adminSession.provider !== "treasury"
   const [treasuryCampus, setTreasuryCampus] = useState<Campus | null>(null)
   const [treasuryView, setTreasuryView] = useState<CampusTreasuryView | null>(null)
   const [treasuryInput, setTreasuryInput] = useState("")
@@ -330,16 +334,18 @@ export default function AcademicStructurePage() {
         <Button variant="outline" size="sm" onClick={() => openEdit(kind, row)} aria-label={`Edit ${row.name}`}>
           <Pencil className="h-4 w-4" /> Edit
         </Button>
-        <Button
-          variant="outline"
-          size="sm"
-          onClick={() => toggleArchive(kind, row)}
-          disabled={busy}
-          aria-label={`${archived ? "Restore" : "Archive"} ${row.name}`}
-        >
-          {archived ? <ArchiveRestore className="h-4 w-4" /> : <Archive className="h-4 w-4" />}
-          {busy ? "Saving…" : archived ? "Restore" : "Archive"}
-        </Button>
+        {(kind !== "campus" || canArchiveCampus) && (
+          <Button
+            variant="outline"
+            size="sm"
+            onClick={() => toggleArchive(kind, row)}
+            disabled={busy}
+            aria-label={`${archived ? "Restore" : "Archive"} ${row.name}`}
+          >
+            {archived ? <ArchiveRestore className="h-4 w-4" /> : <Archive className="h-4 w-4" />}
+            {busy ? "Saving…" : archived ? "Restore" : "Archive"}
+          </Button>
+        )}
       </div>
     )
   }
@@ -424,9 +430,11 @@ export default function AcademicStructurePage() {
                   <CardTitle>Campuses</CardTitle>
                   <CardDescription>{visibleCampuses.length} campus(es)</CardDescription>
                 </div>
-                <Button onClick={() => openCreate("campus")}>
-                  <Plus className="h-4 w-4" /> Add campus
-                </Button>
+                {canCreateCampus && (
+                  <Button onClick={() => openCreate("campus")}>
+                    <Plus className="h-4 w-4" /> Add campus
+                  </Button>
+                )}
               </CardHeader>
               <CardContent>
                 <Table>
@@ -442,7 +450,7 @@ export default function AcademicStructurePage() {
                   </TableHeader>
                   <TableBody>
                     {visibleCampuses.length === 0
-                      ? empty("No campuses yet. Add your first campus.", 6)
+                      ? empty(canCreateCampus ? "No campuses yet. Add your first campus." : "No campus in your scope yet. A super admin adds campuses.", 6)
                       : visibleCampuses.map((c) => (
                           <TableRow key={c.id} className={c.archivedAt ? "opacity-60" : undefined}>
                             <TableCell><Badge variant="secondary" className="font-mono">{c.code}</Badge></TableCell>

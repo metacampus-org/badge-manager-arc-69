@@ -1,7 +1,7 @@
 import { NextRequest } from 'next/server'
 import { readJson } from '@/lib/academic-api'
 import { parseId } from '@/lib/academic-structure'
-import { assertCampusIdAccess, studentMethodNotAllowed, studentRoute } from '@/lib/student-api'
+import { assertCampusIdAccess, studentMethodNotAllowed, campusRequestRoute } from '@/lib/student-api'
 import { approveBadgeRequest } from '@/lib/badge-request-api'
 import { badgeRequestDeps, withUnsignedTxns } from '@/lib/badge-request-server'
 import { requireTreasuryAuthForCampusId } from '@/lib/treasury-auth'
@@ -23,7 +23,7 @@ export const dynamic = 'force-dynamic'
  * → 409 and nothing is stored; algod unreachable → 503.
  */
 export async function POST(request: NextRequest) {
-  return studentRoute(request, async (_store, session) => {
+  return campusRequestRoute(request, async (_store, session) => {
     const body = await readJson(request)
     const campusId = parseId((body as Record<string, unknown> | null)?.campusId, 'campusId')
     await assertCampusIdAccess(session, campusId, 'write access')

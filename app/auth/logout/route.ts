@@ -6,7 +6,7 @@ import {
   redirectTo,
 } from '@/lib/admin-google-auth';
 import { logoutConfirmPage, logoutRejectedPage } from '@/lib/admin-auth-pages';
-import { TREASURY_AUTH_COOKIE } from '@/lib/treasury-messages';
+import { TREASURY_AUTH_COOKIE, TREASURY_LOGIN_COOKIE, TREASURY_LOGIN_PENDING_COOKIE } from '@/lib/treasury-messages';
 
 export const dynamic = 'force-dynamic';
 
@@ -15,7 +15,7 @@ export async function GET() {
   return logoutConfirmPage('/auth/logout');
 }
 
-/** Clears the session cookie and the campus Treasury sign-in cookie after a same-origin Origin or Sec-Fetch-Site check. */
+/** Clears the session cookie and the campus Treasury sign-in and login cookies after a same-origin Origin or Sec-Fetch-Site check. */
 export async function POST(request: NextRequest) {
   if (!isTrustedLogoutPost(request)) {
     return logoutRejectedPage();
@@ -23,5 +23,7 @@ export async function POST(request: NextRequest) {
   const res = redirectTo('/', 303);
   clearCookie(res, ADMIN_COOKIE_NAME, '/');
   clearCookie(res, TREASURY_AUTH_COOKIE, '/');
+  clearCookie(res, TREASURY_LOGIN_COOKIE, '/');
+  clearCookie(res, TREASURY_LOGIN_PENDING_COOKIE, '/api/auth/treasury');
   return res;
 }

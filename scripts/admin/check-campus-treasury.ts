@@ -86,8 +86,8 @@ async function main() {
 
   // --- Schema -------------------------------------------------------------------------------
   ok(
-    (await t.schemaVersion()) === EXPECTED_SCHEMA_VERSION && ACADEMIC_SCHEMA_VERSION === 8 && POSTGRES_SCHEMA_VERSION === 10,
-    `fresh schema is v${EXPECTED_SCHEMA_VERSION} (SQLite v8, Postgres v10)`
+    (await t.schemaVersion()) === EXPECTED_SCHEMA_VERSION && ACADEMIC_SCHEMA_VERSION === 9 && POSTGRES_SCHEMA_VERSION === 11,
+    `fresh schema is v${EXPECTED_SCHEMA_VERSION} (SQLite v9, Postgres v11)`
   )
   ok((await t.columns('campuses')).includes('treasuryAddress'), 'campuses has treasuryAddress')
   const histCols = await t.columns('campus_treasury_history')
@@ -206,10 +206,10 @@ async function main() {
     const cols = (old.prepare('PRAGMA table_info(campuses)').all() as Array<{ name: string }>).map((c) => c.name)
     const tables = (old.prepare(`SELECT name FROM sqlite_master WHERE type = 'table'`).all() as Array<{ name: string }>).map((r) => r.name)
     const row = old.prepare('SELECT * FROM campuses WHERE code = ?').get('OLD') as { treasuryAddress: string | null; name: string }
-    ok(Number(old.pragma('user_version', { simple: true })) === 8 && cols.includes('treasuryAddress') && tables.includes('campus_treasury_history'), 'SQLite migration: user_version 6 → 8 adds treasuryAddress, campus_treasury_history and treasury_auth_sessions')
+    ok(Number(old.pragma('user_version', { simple: true })) === 9 && cols.includes('treasuryAddress') && tables.includes('campus_treasury_history'), 'SQLite migration: user_version 6 → 9 adds treasuryAddress, campus_treasury_history and treasury_auth_sessions')
     ok(row.name === 'Old' && row.treasuryAddress === null, 'SQLite migration: existing campus kept, address NULL (env fallbacks still apply)')
     ensureAcademicSchema(old)
-    ok(Number(old.pragma('user_version', { simple: true })) === 8, 'SQLite migration is idempotent')
+    ok(Number(old.pragma('user_version', { simple: true })) === 9, 'SQLite migration is idempotent')
     // Fail loud: a migration error throws and leaves user_version where it was.
     const broken = new Database(join(work, 'broken.db'))
     ensureAcademicSchema(broken)
@@ -234,11 +234,11 @@ async function main() {
     await L.run('UPDATE schema_version SET version = 8 WHERE id = 1')
     ok((await readPostgresSchemaVersion(L)) === 8, 'Postgres migration fixture starts at schema_version 8')
     await ensurePostgresSchema(L)
-    ok((await readPostgresSchemaVersion(L)) === 10 && (await t.columns('campuses')).includes('treasuryAddress') && (await t.tables()).includes('campus_treasury_history'), 'Postgres migration: version 8 → 10 adds treasuryAddress, campus_treasury_history and treasury_auth_sessions')
+    ok((await readPostgresSchemaVersion(L)) === 11 && (await t.columns('campuses')).includes('treasuryAddress') && (await t.tables()).includes('campus_treasury_history'), 'Postgres migration: version 8 → 11 adds treasuryAddress, campus_treasury_history and treasury_auth_sessions')
     const kept = await repo.getCampus(north.id)
     ok(kept.name === 'North Campus' && kept.treasuryAddress === null, 'Postgres migration: existing campus kept, address NULL (env fallbacks still apply)')
     await ensurePostgresSchema(L)
-    ok((await readPostgresSchemaVersion(L)) === 10, 'Postgres migration is idempotent')
+    ok((await readPostgresSchemaVersion(L)) === 11, 'Postgres migration is idempotent')
     // Fail loud: a migration error rolls back and leaves the version at 8.
     await L.run('DROP TABLE campus_treasury_history')
     await L.run('ALTER TABLE campuses DROP COLUMN treasuryAddress')

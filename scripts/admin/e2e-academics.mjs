@@ -5,7 +5,7 @@
  * Starts `next start` itself (run `npm run build` first) against a COPY of an
  * old-schema SQLite database, then checks:
  *   - migration: the copy gains campuses/departments/courses/students and
- *     archivedAt, badge_requests, badge_issuances, campus Treasury address + history (user_version 8); existing transcripts / university_signups survive
+ *     archivedAt, badge_requests, badge_issuances, campus Treasury address + history (user_version 9); existing transcripts / university_signups survive
  *   - the 401 guard on /api/admin/* (no session, bad signature, expired token)
  *   - CRUD + archive/unarchive, filters, includeArchived, and DELETE → 405
  *   - student import/create/link, treasury seed queue, campus-scoped 403s
@@ -35,6 +35,9 @@ const Database = require("better-sqlite3")
 const ROOT = path.resolve(path.dirname(new URL(import.meta.url).pathname), "../..")
 const PORT = Number(process.env.PORT || 3237)
 const BASE = `http://127.0.0.1:${PORT}`
+// The Treasury QR callback origin (MC_MANAGER_CALLBACK_BASE_URL). next start is production, so it must be https;
+// the test posts the callback to BASE itself, so this origin is never contacted (TEST-NET-1 address).
+const CALLBACK_ORIGIN = "https://192.0.2.10:8443"
 const SECRET = randomBytes(24).toString("hex")
 
 let failures = 0
@@ -103,7 +106,7 @@ async function startServer(extraEnv = {}) {
       SUPER_ADMIN_EMAIL_ALLOWLIST: "admin@example.edu",
       ADMIN_CAMPUS_SCOPES: "advisor@example.edu:NTH",
       DEMO_READ_ONLY: "",
-      MC_WALLET_CALLBACK_BASE_URL: BASE,
+      MC_MANAGER_CALLBACK_BASE_URL: CALLBACK_ORIGIN,
       CAMPUS_TREASURY_ADDRESSES: "",
       NEXT_PUBLIC_CAMPUS_TREASURY_ADDRESS: "",
       ...extraEnv,
@@ -381,7 +384,7 @@ try {
   ok((await call("PUT", tPath, { body: { treasuryAddress: T_ADDR } })).status === 200, "super admin sets a new campus Treasury for the sign-in check")
   const ch = await call("POST", "/api/auth/treasury/challenge", { body: { campusId: north.data.id } })
   ok(ch.status === 200 && /^[0-9a-f]{32}$/.test(ch.json.sid) && /^[0-9a-f]{48}$/.test(ch.json.nonce) && ch.json.treasury === T_ADDR && ch.json.deepLink.startsWith("mcbadgemanager://treasury-auth?v=1&"), "Treasury challenge → 200 with sid, nonce and the deep link", String(ch.status))
-  const tMessage = ["metaCAMPUS Treasury sign-in v1", `origin: ${BASE}`, `campus: ${north.data.id}`, `treasury: ${T_ADDR}`, "network: testnet", `session: ${ch.json.sid}`, `nonce: ${ch.json.nonce}`].join(String.fromCharCode(10))
+  const tMessage = ["metaCAMPUS Treasury sign-in v1", `origin: ${CALLBACK_ORIGIN}`, `campus: ${north.data.id}`, `treasury: ${T_ADDR}`, "network: testnet", `session: ${ch.json.sid}`, `nonce: ${ch.json.nonce}`].join(String.fromCharCode(10))
   const tSig = Buffer.from(algosdk.signBytes(new TextEncoder().encode(tMessage), tAcct.sk)).toString("base64")
   const cb = await call("POST", "/api/auth/treasury/callback", { token: null, body: { v: 1, sid: ch.json.sid, nonce: ch.json.nonce, address: T_ADDR, signature: tSig } })
   ok(cb.status === 200 && cb.json.ok === true, "Treasury callback with the signed challenge → 200 { ok: true }", String(cb.status))
@@ -403,7 +406,7 @@ try {
 // Migration result on the copy
 const after = snapshot(dbCopy)
 ok(["campuses", "departments", "courses", "students", "treasury_seeds", "badge_requests", "badge_issuances"].every((t) => after.tables.includes(t)), "copy gained catalog, students, treasury_seeds, badge_requests and badge_issuances tables")
-ok(after.version === 8, "PRAGMA user_version is 8 after migration", `${after.version}`)
+ok(after.version === 9, "PRAGMA user_version is 9 after migration", `${after.version}`)
 ok(JSON.stringify(after.transcripts) === JSON.stringify(before.transcripts) && after.transcripts.length >= 1, `existing transcripts row(s) unchanged (${after.transcripts.length})`)
 ok(JSON.stringify(after.signups) === JSON.stringify(before.signups) && after.signups.length >= 1, `existing university_signups row(s) unchanged (${after.signups.length})`)
 {
@@ -428,7 +431,7 @@ try {
   await stopServer(server)
 }
 const again = snapshot(dbCopy)
-ok(again.version === 8 && JSON.stringify(again.transcripts) === JSON.stringify(before.transcripts) && JSON.stringify(again.signups) === JSON.stringify(before.signups), "old rows still intact after second start")
+ok(again.version === 9 && JSON.stringify(again.transcripts) === JSON.stringify(before.transcripts) && JSON.stringify(again.signups) === JSON.stringify(before.signups), "old rows still intact after second start")
 
 // ---------------------------------------------------------------------------
 // Run 3: catalog writes stay open when DEMO_READ_ONLY=true

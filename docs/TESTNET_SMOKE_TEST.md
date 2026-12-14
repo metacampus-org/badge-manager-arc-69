@@ -7,7 +7,7 @@ End-to-end TestNet smoke test for George and Charles covering the two Xcode iOS 
 | Repo | Branch | Commit |
 | --- | --- | --- |
 | `metacampus-org/badge-manager-arc-69` | `master` | `eebcb85a` |
-| `metacampus-org/mC-Badge-Manager-iOS-Application` | `main` | `cd837faa` |
+| `metacampus-org/mC-Badge-Manager-iOS-Application` | `main` | `979f0eba50ca15e81c7efd94910d0dab785c3a3b` |
 | `metacampus-org/mC-Wallet-iOS-Application` | `main` | `657258e4` |
 
 ## Constants and rules
@@ -15,7 +15,7 @@ End-to-end TestNet smoke test for George and Charles covering the two Xcode iOS 
 - **Network:** Algorand TestNet only (`https://testnet-api.algonode.cloud` and `https://testnet-idx.algonode.cloud`). MainNet is refused (`409`) across all three repos.
 - **mC Token ASA:** `773957514` (0 decimals). Each **metaBADGE** is 1 unit of mC Token sent from the campus Treasury and sealed on chain. Nothing new is minted.
 - **Campus Treasury (TestNet):** `I4ZBH6RZRTFQN6DSTYJESIGK4VPSMDTXSXJEYEVBADVDQFSOQR4OV55BVE` (holds manager, freeze and clawback roles on TestNet; clawback is used only as the Treasury's transfer mechanism for a student's second or later metaBADGE).
-- **Signing boundary:** Neither `badge-manager-arc-69` nor `mC Badge Manager` iOS signs or submits transactions. The web app holds no Treasury keys. `mC Badge Manager` iOS can hold the campus Treasury key in the device Keychain, and uses it only to sign a Treasury sign-in challenge, never a transaction. A human signs and submits each unsigned seal group with the Treasury wallet outside the app. `mC Wallet` signs only the student's own opt-in and sign-in challenge with its Keychain key.
+- **Signing boundary:** `badge-manager-arc-69` never signs or submits transactions and holds no Treasury keys. `mC Badge Manager` iOS (**mC Manager**) can hold the campus Treasury key in the device Keychain and signs only two things with it: the Treasury sign-in challenge, and one mC Token (`ASA 773957514`) opt-in (a 0-amount axfer to itself, TestNet only, after the "This signs one opt-in transaction." confirm). It never signs the seal group. A human signs and submits each unsigned seal group with the Treasury wallet outside the app. `mC Wallet` signs only the student's own opt-in and sign-in challenge with its Keychain key.
 - **Immutability:** A sealed metaBADGE cannot be released. Deleting is not permitted (`405`).
 
 ---
@@ -29,7 +29,7 @@ Confirm these environment settings before starting:
 1. `NEXT_PUBLIC_NETWORK=testnet` and `NEXT_PUBLIC_ALGORAND_NETWORK=testnet` (and `ALGORAND_NETWORK=testnet` if set).
 2. `DEMO_READ_ONLY` is unset or `false` (when `true`, badge-request writes return `503`).
 3. `AUTH_SESSION_SECRET` is set (32+ chars; required in production for both admin sessions and `/api/student/badge-requests`, which otherwise fails closed with `503`).
-4. `MC_WALLET_CALLBACK_BASE_URL` points to the reachable origin of this Next.js app (required in production; auto-detected in local dev). The Treasury sign-in QR uses the same origin for its callback (`<origin>/api/auth/treasury/callback`); Treasury sign-in needs no extra env variables.
+4. `MC_WALLET_CALLBACK_BASE_URL` points to the reachable origin of this Next.js app (required in production; auto-detected in local dev) for mC Wallet. The Treasury sign-in QR (mC Manager) reads `MC_MANAGER_CALLBACK_BASE_URL` first, then `MC_WALLET_CALLBACK_BASE_URL`, then `NEXT_PUBLIC_PORTAL_URL` (LAN auto-detect only under `npm run dev`), and posts to `<origin>/api/auth/treasury/callback`. In a production build the origin must be https (for example `https://demo.metacampus.org`, no trailing path). If none is set, the Treasury sign-in dialog shows "MC_MANAGER_CALLBACK_BASE_URL is not set…" with **Retry** instead of a QR.
 5. `NEXT_PUBLIC_MC_TOKEN_ASA_ID=773957514`. Then sign in as the super admin, open **Campuses** (`/university-admin/academics`), and use **Set Treasury** on the campus row to save the TestNet Treasury address (it is stored on the campus, and each change is recorded in its history). `CAMPUS_TREASURY_ADDRESSES` and `NEXT_PUBLIC_CAMPUS_TREASURY_ADDRESS` still work as env fallbacks for a campus with no stored address. If none is set, approve and seed show "Treasury not configured — super admin can set it in Campuses".
 6. Admin sign-in is configured (`GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, `ADMIN_EMAIL_ALLOWLIST` or `SUPER_ADMIN_EMAIL_ALLOWLIST`, `ADMIN_CAMPUS_SCOPES` for non-super-admins, and `AUTH_ALLOWED_ORIGINS` or `GOOGLE_CALLBACK_URL`).
 
@@ -52,7 +52,7 @@ Requirements on Mac: macOS 14+ and Xcode 16+ (iOS 17 SDK; `mC Badge Manager` als
 6. Fund the student wallet with TestNet ALGO (enough for opt-in minimum balance + fees, e.g. 1–2 ALGO) from the [Algorand TestNet dispenser](https://bank.testnet.algorand.network/) or `algokit dispenser fund --receiver <STUDENT_ADDR> --amount 2000000`.
 7. In `badge-manager-arc-69` (`/university-admin`), make sure you have an active campus, at least one active course, and an active student record linked to that student wallet address (`POST /api/students/:id/link` or the dashboard form).
 
-### 2b. `mC Badge Manager` (`cd837faa`)
+### 2b. `mC Badge Manager` (`979f0eba`)
 
 1. Optional: copy `ios-prototype/Config/Local.xcconfig.example` to `ios-prototype/Config/Local.xcconfig` (gitignored) and set:
    - `MC_TREASURY_ADDRESS` to the TestNet Treasury address (so the **Treasury** tab reads live TestNet ALGO and mC Token balances from AlgoNode even in demo mode).
@@ -67,9 +67,12 @@ Requirements on Mac: macOS 14+ and Xcode 16+ (iOS 17 SDK; `mC Badge Manager` als
    - **Import Treasury account…:** paste the campus Treasury account's 25-word recovery phrase and tap **Import**. Only the derived key is kept, in this device's Keychain.
    - **Create new Treasury account:** tap **Continue**, read the confirm step ("This account exists only on this device. It isn't backed up and has no recovery phrase you can write down. If this device is lost, wiped or replaced, the account is lost."), then tap **I understand, continue**. If an account is already on the device, also tap **Replace the existing account**. Copy the new address and fund it with TestNet ALGO from the [Algorand TestNet dispenser](https://bank.testnet.algorand.network/). The screen labels it a "TestNet test account". It works for a campus only after the super admin sets it as that campus's Treasury in **Campuses** (Step 1.5), and it still cannot be used to seal metaBADGES: the mC Token ASA `773957514` manager, freeze and clawback roles stay with the current holder until they are reassigned on chain, and Approve refuses with `409` ("mC Token (ASA 773957514) freeze and clawback accounts must be the Treasury for metaBADGE issuance.") until then. For this smoke test, use **Import Treasury account…** with the pinned campus Treasury.
    - Either way, the address shown under **Campus Treasury account** must match the campus Treasury address on the web. The app refuses to sign if it does not.
+   - **mC Token opt-in:** in **Settings** → **Treasury sign-in**, the **mC Token** section shows **Opted in**, **Creator of mC Token**, or **Not opted in** with **Opt in to mC Token…**. If it says **Not opted in**, tap **Opt in to mC Token…** and confirm "This signs one opt-in transaction." (TestNet only). The account needs TestNet ALGO for the 0.1 ALGO minimum balance plus the fee.
 5. **Treasury sign-in itself** happens from the portal when you reach Approve (Step 5.3). The QR can be scanned in the app with **Scan QR code** (Settings → Treasury sign-in) or the **Scan Treasury sign-in QR** button on the **Treasury** tab, or with the iPhone Camera app, which opens **mC Manager**. A pasted link also works (**Review sign-in**).
 
 Google-only access (no Treasury sign-in) still covers campuses, courses, and viewing, recording and verifying badge requests.
+
+6. **Treasury-only login (optional check):** sign out, open `/auth/login` and choose **Sign in with mC Badge Manager App (campus Treasury)**. Pick the campus, then scan the QR with **mC Manager** (or copy the link and paste it with **Review sign-in**). The portal opens `/university-admin` with "Signed in as the Treasury of …". Expect: only that campus in **Campuses & Courses**; no **Add campus**, **Set Treasury** or campus **Archive**; courses can be added, edited and archived; **Approve…** and **Record seal** work without the separate Treasury dialog; **Manage Students** and **Campus Treasury** are not shown. If the phone holds an account that is no campus's Treasury, the page shows "This wallet isn't the Treasury for any campus." and no session is created.
 
 Use the `/university-admin` web dashboard (with your live admin session) for the live TestNet campus actions in Steps 4–6 below.
 
@@ -150,7 +153,7 @@ With the student's ASA `773957514` holding already frozen:
 
 ## Pass criteria
 
-- [ ] Both Xcode builds (`mC Wallet` `657258e4` and `mC Badge Manager` `cd837faa`) compile and launch cleanly on TestNet.
+- [ ] Both Xcode builds (`mC Wallet` `657258e4` and `mC Badge Manager` `979f0eba`) compile and launch cleanly on TestNet.
 - [ ] Student opts in to ASA `773957514` in `mC Wallet` with Keychain signing.
 - [ ] Student signs in with `mC Wallet` and files an off-chain request against `badge-manager-arc-69` (`eebcb85a`).
 - [ ] First metaBADGE seals via `[0] axfer` + `[1] afrz`, indexer reports `amount: 1` and `is-frozen: true`, and `mC Wallet` displays the sealed metaBADGE and sealed-holding footer.

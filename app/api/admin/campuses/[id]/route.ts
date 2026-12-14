@@ -29,7 +29,7 @@ export const PUT = PATCH
 export async function DELETE(request: NextRequest) {
   return academicMethodNotAllowed(
     request,
-    'Campuses cannot be deleted; archive them instead.',
+    'Deleting is not permitted. Archive the campus instead.',
     'GET, PATCH, PUT'
   )
 }

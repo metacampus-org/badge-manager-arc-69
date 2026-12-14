@@ -2,7 +2,7 @@
 
 import { useCallback, useEffect, useRef, useState } from "react"
 import { QRCodeSVG } from "qrcode.react"
-import { CheckCircle2, Loader2, RefreshCw, ShieldCheck, Smartphone } from "lucide-react"
+import { CheckCircle2, Copy, Loader2, RefreshCw, ShieldCheck, Smartphone } from "lucide-react"
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 import { Button } from "@/components/ui/button"
 import { issuanceUrls } from "@/lib/issuance-client"
@@ -14,6 +14,13 @@ import { TREASURY_AUTH_REQUIRED_MESSAGE } from "@/lib/treasury-messages"
  * the challenge, then the server sets the mc_treasury_auth cookie. The browser never holds keys,
  * signs or submits anything. Used by the /university-admin dashboard and the optional step after
  * Google sign-in.
+ *
+ * purpose="login" is the Treasury-only login (no Google session, protocol section 7): the same
+ * QR and status poll, and the server sets the mc_treasury_login cookie for that one campus, or
+ * answers 'failed' with the reason (for example "This wallet isn't the Treasury for any campus.").
+ *
+ * When the challenge cannot be created (server not configured, network error, timeout), the panel
+ * shows the server's message and a Retry button instead of an empty QR area.
  */
 
 export interface TreasuryCampusOption {
@@ -27,6 +34,19 @@ type Phase = "pick" | "starting" | "waiting" | "verified" | "expired" | "error"
 type Challenge = { sid: string; campusId: number; treasury: string; deepLink: string; expiresAt: number }
 
 const POLL_MS = 2500
+/** Give up on a challenge request that has not answered after this long and show Retry. */
+const START_TIMEOUT_MS = 15000
+
+export type TreasurySignInPurpose = "step-up" | "login"
+
+/** Readable text for a failed challenge request (server message first; network and timeout errors too). */
+export function challengeErrorText(status: number | null, data: { message?: unknown; error?: unknown } | null, aborted = false): string {
+  if (aborted) return "The server did not answer in time. Check your connection and try again."
+  if (status === null) return "Could not reach the server. Check your connection and try again."
+  const message = typeof data?.message === "string" && data.message ? data.message : null
+  const error = typeof data?.error === "string" && data.error && data.error !== "server_misconfigured" ? data.error : null
+  return message || error || `Could not start the Treasury sign-in (HTTP ${status}).`
+}
 
 function formatRemaining(ms: number) {
   const total = Math.max(0, Math.ceil(ms / 1000))
@@ -42,13 +62,17 @@ export function TreasurySignInPanel({
   initialCampusId,
   active = true,
   onVerified,
+  purpose = "step-up",
 }: {
   campuses: TreasuryCampusOption[]
   initialCampusId?: number | null
   /** False pauses everything (dialog closed). */
   active?: boolean
   onVerified?: (campusId: number) => void
+  /** "login": Treasury-only login from the sign-in page (no Google session). */
+  purpose?: TreasurySignInPurpose
 }) {
+  const [copied, setCopied] = useState(false)
   const single = campuses.length === 1 ? campuses[0].id : null
   const [campusId, setCampusId] = useState<number | null>(initialCampusId ?? single)
   const [picked, setPicked] = useState<boolean>(campuses.length <= 1)
@@ -69,27 +93,37 @@ export function TreasurySignInPanel({
     setPhase("starting")
     setError(null)
     setChallenge(null)
+    const controller = new AbortController()
+    const timer = setTimeout(() => controller.abort(), START_TIMEOUT_MS)
+    let res: Response | null = null
+    let data: any = null
     try {
-      const res = await fetch(issuanceUrls.treasuryChallenge, {
+      res = await fetch(issuanceUrls.treasuryChallenge, {
         method: "POST",
         credentials: "same-origin",
         cache: "no-store",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ campusId: id }),
+        body: JSON.stringify(purpose === "login" ? { purpose: "login", campusId: id } : { campusId: id }),
+        signal: controller.signal,
       })
-      const data = await res.json().catch(() => null)
+      data = await res.json().catch(() => null)
+    } catch {
+      clearTimeout(timer)
       if (attempt !== attemptRef.current) return
-      if (!res.ok || !data?.success) {
-        throw new Error(data?.message || data?.error || `Could not start Treasury sign-in (HTTP ${res.status})`)
-      }
-      setChallenge({ sid: data.sid, campusId: data.campusId, treasury: data.treasury, deepLink: data.deepLink, expiresAt: data.expiresAt })
-      setPhase("waiting")
-    } catch (e) {
-      if (attempt !== attemptRef.current) return
-      setError(e instanceof Error ? e.message : "Could not start Treasury sign-in")
+      setError(challengeErrorText(null, null, controller.signal.aborted))
       setPhase("error")
+      return
     }
-  }, [])
+    clearTimeout(timer)
+    if (attempt !== attemptRef.current) return
+    if (!res.ok || !data?.success || typeof data?.deepLink !== "string" || !data.deepLink) {
+      setError(challengeErrorText(res.status, data))
+      setPhase("error")
+      return
+    }
+    setChallenge({ sid: data.sid, campusId: data.campusId, treasury: data.treasury, deepLink: data.deepLink, expiresAt: data.expiresAt })
+    setPhase("waiting")
+  }, [purpose])
 
   useEffect(() => {
     if (!active) {
@@ -108,6 +142,11 @@ export function TreasurySignInPanel({
         const res = await fetch(issuanceUrls.treasuryStatus(challenge.sid), { credentials: "same-origin", cache: "no-store" })
         const data = await res.json().catch(() => null)
         if (cancelled) return
+        if (res.ok && data?.status === "failed") {
+          setError(typeof data.error === "string" && data.error ? data.error : "This Treasury sign-in was refused.")
+          setPhase("error")
+          return
+        }
         if (res.ok && data?.status === "verified") {
           setPhase("verified")
           onVerifiedRef.current?.(challenge.campusId)
@@ -145,7 +184,11 @@ export function TreasurySignInPanel({
   }, [phase, challenge, now])
 
   if (campuses.length === 0) {
-    return <p className="text-sm text-muted-foreground">No campus is in your scope.</p>
+    return (
+      <p className="text-sm text-muted-foreground">
+        {purpose === "login" ? "No campus has a Treasury set up yet." : "No campus is in your scope."}
+      </p>
+    )
   }
 
   const campusName = (id: number | null) => campuses.find((c) => c.id === id)?.name ?? (id != null ? `Campus ${id}` : "")
@@ -187,7 +230,7 @@ export function TreasurySignInPanel({
       {phase === "waiting" && challenge && (
         <div className="space-y-3">
           <p className="text-sm">
-            Scan with <strong>Badge Manager iOS</strong> and approve as the Treasury of <strong>{campusName(challenge.campusId)}</strong>{" "}
+            Scan with <strong>mC Badge Manager App</strong> and approve as the Treasury of <strong>{campusName(challenge.campusId)}</strong>{" "}
             (<span className="font-mono">{short(challenge.treasury)}</span>). The phone signs this sign-in only, never a transaction.
           </p>
           <div className="flex justify-center rounded-md bg-white p-3">
@@ -203,12 +246,25 @@ export function TreasurySignInPanel({
               Expires in {formatRemaining(challenge.expiresAt - now)}
             </span>
           </div>
-          <details className="text-xs text-muted-foreground">
-            <summary>Deep link</summary>
-            <code className="block break-all" data-testid="treasury-deep-link">
+          <div className="space-y-1 text-xs text-muted-foreground">
+            <div className="flex items-center justify-between gap-2">
+              <span>Or paste this link on the phone with mC Badge Manager App:</span>
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                onClick={() => {
+                  void navigator.clipboard?.writeText(challenge.deepLink).then(() => setCopied(true), () => setCopied(false))
+                }}
+                data-testid="treasury-copy-link"
+              >
+                <Copy className="mr-1 h-3 w-3" /> {copied ? "Copied" : "Copy link"}
+              </Button>
+            </div>
+            <code className="block break-all rounded bg-muted p-2" data-testid="treasury-deep-link">
               {challenge.deepLink}
             </code>
-          </details>
+          </div>
           <p className="flex items-center gap-2 text-xs text-muted-foreground">
             <Loader2 className="h-3 w-3 animate-spin" /> Waiting for Badge Manager iOS…
           </p>
@@ -217,8 +273,10 @@ export function TreasurySignInPanel({
 
       {phase === "verified" && (
         <p className="flex items-center gap-2 text-sm text-green-700" data-testid="treasury-verified">
-          <CheckCircle2 className="h-4 w-4" /> Signed in as the Treasury of {campusName(challenge?.campusId ?? campusId)}. Approve and
-          Record seal are enabled for 15 minutes.
+          <CheckCircle2 className="h-4 w-4" />{" "}
+          {purpose === "login"
+            ? `Signed in as the Treasury of ${campusName(challenge?.campusId ?? campusId)}. Opening your campus dashboard…`
+            : `Signed in as the Treasury of ${campusName(challenge?.campusId ?? campusId)}. Approve and Record seal are enabled for 15 minutes.`}
         </p>
       )}
 
@@ -227,8 +285,8 @@ export function TreasurySignInPanel({
           <p className="text-sm text-destructive" data-testid="treasury-error">
             {phase === "expired" ? "This Treasury sign-in request expired." : error}
           </p>
-          <Button type="button" variant="outline" size="sm" onClick={() => campusId != null && start(campusId)}>
-            <RefreshCw className="mr-1 h-4 w-4" /> Try again
+          <Button type="button" variant="outline" size="sm" onClick={() => campusId != null && start(campusId)} data-testid="treasury-retry">
+            <RefreshCw className="mr-1 h-4 w-4" /> Retry
           </Button>
         </div>
       )}

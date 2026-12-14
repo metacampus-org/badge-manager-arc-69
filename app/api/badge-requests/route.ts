@@ -1,7 +1,7 @@
 import { NextRequest } from 'next/server'
 import { readJson } from '@/lib/academic-api'
 import { parseId } from '@/lib/academic-structure'
-import { assertCampusIdAccess, studentMethodNotAllowed, studentRoute } from '@/lib/student-api'
+import { assertCampusIdAccess, studentMethodNotAllowed, campusRequestRoute, studentRoute } from '@/lib/student-api'
 import { createBadgeRequest, listBadgeRequests } from '@/lib/badge-request-api'
 import { badgeRequestDeps } from '@/lib/badge-request-server'
 import { treasuryAuthStateForCampusId } from '@/lib/treasury-auth'
@@ -15,7 +15,7 @@ export const dynamic = 'force-dynamic'
  * for the campus (Approve and Record seal need one). Reads no chain and writes nothing.
  */
 export async function GET(request: NextRequest) {
-  return studentRoute(request, async (_store, session) => {
+  return campusRequestRoute(request, async (_store, session) => {
     const campusId = parseId(request.nextUrl.searchParams.get('campusId'), 'campusId')
     await assertCampusIdAccess(session, campusId)
     const list = await listBadgeRequests(badgeRequestDeps(), campusId)

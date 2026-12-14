@@ -15,6 +15,8 @@ import {
   verifyAdminFromRequestParts,
   type AdminSessionPayload,
 } from '@/lib/admin-session-token'
+import { checkTreasuryLoginValue, hasGoogleAdminToken, TREASURY_LOGIN_COOKIE } from '@/lib/treasury-login'
+import { TREASURY_LOGIN_NOT_ALLOWED_MESSAGE } from '@/lib/treasury-messages'
 
 export type AuthResult =
   | { ok: true; address: string; role: number; isSuperAdmin: boolean; email?: string }
@@ -42,11 +44,44 @@ function getSessionSecret(): string {
 /**
  * Require a valid Google OAuth admin session (signed header from metacampus-auth
  * or signed mc_admin_session cookie). Raw x-wallet-address is never accepted.
+ *
+ * A Treasury-only login (mc_treasury_login, lib/treasury-login.ts) is used only when the request
+ * carries no Google admin token at all, and only by routes that pass allowTreasuryLogin: the campus,
+ * department and course routes and the badge-request view, verify, approve, seal and release
+ * routes. Everywhere else it gets 403; requireSuperAdmin always refuses it (403).
  */
 export async function requireAdminSession(
   request: NextRequest,
-  options: { requireSuperAdmin?: boolean } = {}
+  options: { requireSuperAdmin?: boolean; allowTreasuryLogin?: boolean } = {}
 ): Promise<AdminSessionAuthResult> {
+  const getCookie = (name: string) => request.cookies.get(name)?.value
+  const loginCookie = getCookie(TREASURY_LOGIN_COOKIE)
+  if (loginCookie && !hasGoogleAdminToken(request.headers, getCookie)) {
+    const login = await checkTreasuryLoginValue(loginCookie)
+    if (!login.ok) {
+      return {
+        ok: false,
+        response: NextResponse.json(
+          {
+            success: false,
+            error: 'Your campus Treasury sign-in is no longer valid. Sign in again.',
+            reason: 'treasury_login_' + login.reason,
+          },
+          { status: 401 }
+        ),
+      }
+    }
+    if (options.requireSuperAdmin) {
+      return { ok: false, response: NextResponse.json({ success: false, error: 'Super admin privileges required.' }, { status: 403 }) }
+    }
+    if (!options.allowTreasuryLogin) {
+      return {
+        ok: false,
+        response: NextResponse.json({ success: false, error: TREASURY_LOGIN_NOT_ALLOWED_MESSAGE, treasuryLogin: true }, { status: 403 }),
+      }
+    }
+    return { ok: true, session: login.session, email: login.session.email, isSuperAdmin: false }
+  }
   const result = await verifyAdminFromRequestParts(
     request.headers,
     (name) => request.cookies.get(name)?.value

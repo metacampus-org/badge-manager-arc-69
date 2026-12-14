@@ -36,7 +36,7 @@ export interface TestDb {
   close(): Promise<void>
 }
 
-/** Schema version a fresh test DB records: SQLite PRAGMA user_version 8, Postgres schema_version 10 (both add treasury_auth_sessions on top of the campus Treasury address and its audit table). */
+/** Schema version a fresh test DB records: SQLite PRAGMA user_version 9, Postgres schema_version 11 (both add treasury_auth_sessions.purpose and .failure on top of treasury_auth_sessions on top of the campus Treasury address and its audit table). */
 export const EXPECTED_SCHEMA_VERSION: number = TEST_BACKEND === 'pglite' ? POSTGRES_SCHEMA_VERSION : ACADEMIC_SCHEMA_VERSION
 
 export function backendLabel(): string {

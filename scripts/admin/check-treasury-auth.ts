@@ -56,10 +56,10 @@ async function rejects(p: () => Promise<unknown> | unknown, status: number, labe
   }
 }
 
-const ORIGIN = 'http://192.0.2.10:3000'
+const ORIGIN = 'https://192.0.2.10:3000'
 const sign = (msg: string, sk: Uint8Array) => Buffer.from(algosdk.signBytes(new TextEncoder().encode(msg), sk)).toString('base64')
 const work = mkdtempSync(join(tmpdir(), 'mc-treasury-auth-'))
-const ENV_KEYS = ['AUTH_SESSION_SECRET', 'ALGORAND_NETWORK', 'NEXT_PUBLIC_NETWORK', 'NEXT_PUBLIC_ALGORAND_NETWORK', 'CAMPUS_TREASURY_ADDRESSES', 'NEXT_PUBLIC_CAMPUS_TREASURY_ADDRESS', 'MC_WALLET_CALLBACK_BASE_URL', 'NEXT_PUBLIC_PORTAL_URL', 'SQLITE_DB_PATH', 'DATABASE_URL', 'ADMIN_EMAIL_ALLOWLIST', 'SUPER_ADMIN_EMAIL_ALLOWLIST', 'ADMIN_CAMPUS_SCOPES', 'NEXT_PUBLIC_ALGOD_SERVER', 'NEXT_PUBLIC_ALGOD_PORT', 'NEXT_PUBLIC_INDEXER_SERVER', 'NEXT_PUBLIC_INDEXER_PORT', 'NEXT_PUBLIC_ALGOD_TOKEN', 'NEXT_PUBLIC_INDEXER_TOKEN']
+const ENV_KEYS = ['AUTH_SESSION_SECRET', 'ALGORAND_NETWORK', 'NEXT_PUBLIC_NETWORK', 'NEXT_PUBLIC_ALGORAND_NETWORK', 'CAMPUS_TREASURY_ADDRESSES', 'NEXT_PUBLIC_CAMPUS_TREASURY_ADDRESS', 'MC_MANAGER_CALLBACK_BASE_URL', 'MC_WALLET_CALLBACK_BASE_URL', 'NEXT_PUBLIC_PORTAL_URL', 'SQLITE_DB_PATH', 'DATABASE_URL', 'ADMIN_EMAIL_ALLOWLIST', 'SUPER_ADMIN_EMAIL_ALLOWLIST', 'ADMIN_CAMPUS_SCOPES', 'NEXT_PUBLIC_ALGOD_SERVER', 'NEXT_PUBLIC_ALGOD_PORT', 'NEXT_PUBLIC_INDEXER_SERVER', 'NEXT_PUBLIC_INDEXER_PORT', 'NEXT_PUBLIC_ALGOD_TOKEN', 'NEXT_PUBLIC_INDEXER_TOKEN']
 const savedEnv = Object.fromEntries(ENV_KEYS.map((k) => [k, process.env[k]]))
 const setEnv = (env: Record<string, string | undefined>) => {
   for (const [k, v] of Object.entries(env)) {
@@ -267,10 +267,10 @@ async function libChecks() {
     old.pragma('user_version = 7')
     ensureAcademicSchema(old)
     const cols = (old.prepare('PRAGMA table_info(treasury_auth_sessions)').all() as Array<{ name: string }>).map((c) => c.name)
-    ok(Number(old.pragma('user_version', { simple: true })) === 8 && ['sid', 'nonce', 'campusId', 'treasury', 'origin', 'adminTokenHash', 'status', 'expiresAt', 'createdAt'].every((c) => cols.includes(c)), 'SQLite migration: user_version 7 → 8 adds treasury_auth_sessions')
+    ok(Number(old.pragma('user_version', { simple: true })) === 9 && ['sid', 'nonce', 'campusId', 'treasury', 'origin', 'adminTokenHash', 'status', 'expiresAt', 'createdAt'].every((c) => cols.includes(c)), 'SQLite migration: user_version 7 → 9 adds treasury_auth_sessions')
     ok((old.prepare("SELECT name FROM campuses WHERE code = 'OLD'").get() as { name: string } | undefined)?.name === 'Old', 'SQLite migration: existing rows are kept')
     ensureAcademicSchema(old)
-    ok(Number(old.pragma('user_version', { simple: true })) === 8, 'SQLite migration to 8 is idempotent')
+    ok(Number(old.pragma('user_version', { simple: true })) === 9, 'SQLite migration to 9 is idempotent')
     let status: string | null = null
     try {
       old.exec("INSERT INTO treasury_auth_sessions (sid, nonce, campusId, treasury, origin, adminTokenHash, status, expiresAt, createdAt) VALUES ('s','n',1,'t','o','h','bogus','e','c')")
@@ -297,10 +297,10 @@ async function libChecks() {
     await L.run('DROP TABLE treasury_auth_sessions')
     await L.run('UPDATE schema_version SET version = 9 WHERE id = 1')
     await ensurePostgresSchema(L)
-    ok((await readPostgresSchemaVersion(L)) === 10 && (await t.tables()).includes('treasury_auth_sessions') && (await t.columns('treasury_auth_sessions')).includes('adminTokenHash'), 'Postgres migration: version 9 → 10 adds treasury_auth_sessions')
+    ok((await readPostgresSchemaVersion(L)) === 11 && (await t.tables()).includes('treasury_auth_sessions') && (await t.columns('treasury_auth_sessions')).includes('adminTokenHash'), 'Postgres migration: version 9 → 11 adds treasury_auth_sessions')
     ok((await repo.getCampus(north.id)).name === 'North Campus', 'Postgres migration: existing rows are kept')
     await ensurePostgresSchema(L)
-    ok((await readPostgresSchemaVersion(L)) === 10, 'Postgres migration to 10 is idempotent')
+    ok((await readPostgresSchemaVersion(L)) === 11, 'Postgres migration to 11 is idempotent')
     await L.run('DROP TABLE treasury_auth_sessions')
     await L.run('CREATE TABLE treasury_auth_sessions (x INTEGER)')
     await L.run('UPDATE schema_version SET version = 9 WHERE id = 1')
@@ -329,7 +329,9 @@ async function routeChecks() {
     ALGORAND_NETWORK: 'testnet',
     NEXT_PUBLIC_NETWORK: undefined,
     NEXT_PUBLIC_ALGORAND_NETWORK: undefined,
-    MC_WALLET_CALLBACK_BASE_URL: ORIGIN,
+    MC_MANAGER_CALLBACK_BASE_URL: ORIGIN,
+    MC_WALLET_CALLBACK_BASE_URL: undefined,
+    NEXT_PUBLIC_PORTAL_URL: undefined,
     NEXT_PUBLIC_ALGOD_SERVER: 'http://192.0.2.10',
     NEXT_PUBLIC_ALGOD_PORT: '4001',
     NEXT_PUBLIC_INDEXER_SERVER: 'http://192.0.2.10',

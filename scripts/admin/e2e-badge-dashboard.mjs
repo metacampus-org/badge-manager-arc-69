@@ -38,6 +38,9 @@ const require = createRequire(import.meta.url)
 const ROOT = path.resolve(path.dirname(new URL(import.meta.url).pathname), "../..")
 const PORT = Number(process.env.PORT || 3241)
 const BASE = `http://127.0.0.1:${PORT}`
+// The Treasury QR callback origin (MC_MANAGER_CALLBACK_BASE_URL). next start is production, so it must be https;
+// the test posts the callback to BASE itself, so this origin is never contacted (TEST-NET-1 address).
+const CALLBACK_ORIGIN = "https://192.0.2.10:8443"
 const SECRET = randomBytes(24).toString("hex")
 
 let failures = 0
@@ -90,7 +93,7 @@ async function startServer() {
       NEXT_PUBLIC_BADGE_APP_ID: "",
       NEXT_PUBLIC_ALGORAND_APP_ID: "",
       MC_LIVE_TESTNET: "",
-      MC_WALLET_CALLBACK_BASE_URL: BASE,
+      MC_MANAGER_CALLBACK_BASE_URL: CALLBACK_ORIGIN,
       CAMPUS_TREASURY_ADDRESSES: "",
       NEXT_PUBLIC_CAMPUS_TREASURY_ADDRESS: "",
     },
@@ -238,7 +241,7 @@ try {
   ok(await realApproveBtn.isDisabled(), "treasury auth: Approve is disabled without a Treasury sign-in")
   await page.getByRole("button", { name: "Sign in as campus Treasury" }).click()
   const deepLinkEl = page.getByTestId("treasury-deep-link")
-  // The challenge POST is on the same privileged 20/min limit; if it answers 429, wait and use Try again.
+  // The challenge POST is on the same privileged 20/min limit; if it answers 429, wait and use Retry.
   for (let attempt = 0; ; attempt++) {
     await Promise.race([
       deepLinkEl.waitFor({ state: "attached", timeout: 15000 }),
@@ -248,15 +251,15 @@ try {
     if (attempt >= 4) throw new Error("Treasury challenge kept failing: " + (await page.getByTestId("treasury-error").innerText()))
     console.log("      (Treasury challenge rate limited, waiting 20s)")
     await new Promise((r) => setTimeout(r, 20000))
-    await page.getByRole("button", { name: "Try again" }).click()
+    await page.getByRole("button", { name: "Retry" }).click()
   }
   ok((await page.locator('[data-testid="treasury-sign-in-panel"] svg').count()) >= 1, "treasury auth: the dialog shows a QR code")
   const deepLink = (await deepLinkEl.textContent()).trim()
   const dl = new URL(deepLink)
-  ok(deepLink.startsWith("mcbadgemanager://treasury-auth?v=1&sid=") && dl.searchParams.get("campus") === String(CID) && dl.searchParams.get("treasury") === T_ADDR && dl.searchParams.get("network") === "testnet" && dl.searchParams.get("callback") === `${BASE}/api/auth/treasury/callback`, "treasury auth: deep link carries sid, nonce, campus, Treasury, testnet and the callback")
-  const message = ["metaCAMPUS Treasury sign-in v1", `origin: ${BASE}`, `campus: ${CID}`, `treasury: ${T_ADDR}`, "network: testnet", `session: ${dl.searchParams.get("sid")}`, `nonce: ${dl.searchParams.get("nonce")}`].join("\n")
+  ok(deepLink.startsWith("mcbadgemanager://treasury-auth?v=1&sid=") && dl.searchParams.get("campus") === String(CID) && dl.searchParams.get("treasury") === T_ADDR && dl.searchParams.get("network") === "testnet" && dl.searchParams.get("callback") === `${CALLBACK_ORIGIN}/api/auth/treasury/callback`, "treasury auth: deep link carries sid, nonce, campus, Treasury, testnet and the callback")
+  const message = ["metaCAMPUS Treasury sign-in v1", `origin: ${CALLBACK_ORIGIN}`, `campus: ${CID}`, `treasury: ${T_ADDR}`, "network: testnet", `session: ${dl.searchParams.get("sid")}`, `nonce: ${dl.searchParams.get("nonce")}`].join("\n")
   const signature = Buffer.from(algosdk.signBytes(new TextEncoder().encode(message), treasuryAcct.sk)).toString("base64")
-  const cbRes = await fetch(dl.searchParams.get("callback"), {
+  const cbRes = await fetch(`${BASE}/api/auth/treasury/callback`, {
     method: "POST",
     headers: { "content-type": "application/json" },
     body: JSON.stringify({ v: 1, sid: dl.searchParams.get("sid"), nonce: dl.searchParams.get("nonce"), address: T_ADDR, signature }),

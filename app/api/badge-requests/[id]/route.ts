@@ -1,6 +1,6 @@
 import { NextRequest } from 'next/server'
 import { parseId } from '@/lib/academic-structure'
-import { assertCampusIdAccess, studentMethodNotAllowed, studentRoute } from '@/lib/student-api'
+import { assertCampusIdAccess, studentMethodNotAllowed, campusRequestRoute } from '@/lib/student-api'
 import { getBadgeIssuanceStore } from '@/lib/storage'
 import { withUnsignedTxns } from '@/lib/badge-request-server'
 import { treasuryAuthStateForCampusId } from '@/lib/treasury-auth'
@@ -17,7 +17,7 @@ type Ctx = { params: Promise<{ id: string }> }
  */
 export async function GET(request: NextRequest, { params }: Ctx) {
   const { id } = await params
-  return studentRoute(request, async (_store, session) => {
+  return campusRequestRoute(request, async (_store, session) => {
     const record = await getBadgeIssuanceStore().get(parseId(id))
     await assertCampusIdAccess(session, record.campusId)
     if (record.status === 'seal_queued') {

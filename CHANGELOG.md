@@ -4,6 +4,16 @@ All notable changes to the metaCAMPUS demo repository are listed here.
 
 ## Unreleased
 
+### Treasury-only login with mC Badge Manager App; campus data for university admins
+
+- New entry point on the sign-in page: **Sign in with mC Badge Manager App (campus Treasury)** (`/auth/treasury-login`). It uses the protocol v1 challenge, callback and status endpoints with `{ purpose: "login", campusId }` and no other session. The login is granted only when the signer is the resolved Treasury of the picked campus; a signer that is the Treasury of no campus gets "This wallet isn't the Treasury for any campus." and no session.
+- New cookies: `mc_treasury_login` (httpOnly, SameSite=Lax, Secure in production, one hour, one campus) and `mc_treasury_login_pending` (binds a pending login to its browser, path `/api/auth/treasury`). New endpoint: `GET /api/auth/treasury/campuses` (campus picker). `GET /api/auth/admin-session` also reports a Treasury login (`provider: "treasury"`, `role: "campus_treasury"`).
+- A Treasury login can edit its campus, manage its departments and courses (add, edit, archive), and view, verify, approve and record seals for its badge requests. It cannot create, archive or unarchive campuses, set a Treasury address, approve university sign-ups or use student, seed, chain, curriculum or super-admin routes (`403`). A Google admin token on the request always takes precedence, so Google admins keep the same Approve gating (Google session plus the `mc_treasury_auth` step-up).
+- Schema: `treasury_auth_sessions.purpose` (`step-up` or `login`) and `.failure`. SQLite `user_version` 8 → 9, Postgres `schema_version` 10 → 11; a failed migration throws and rolls back.
+- University admins (`ADMIN_EMAIL_ALLOWLIST` plus `ADMIN_CAMPUS_SCOPES`): **Add campus** is now shown only to super admins (it always answered `403` for others). Editing scoped campuses and managing their courses and requests was already allowed and is now covered by an authorization matrix test.
+- Treasury sign-in callback origin: `MC_MANAGER_CALLBACK_BASE_URL` first, then `MC_WALLET_CALLBACK_BASE_URL`, then `NEXT_PUBLIC_PORTAL_URL`, then LAN auto-detect only with `NODE_ENV=development`. The value must be an origin, https outside development; the error text names `MC_MANAGER_CALLBACK_BASE_URL`. The mC Wallet student sign-in is unchanged.
+- The Treasury sign-in dialog shows the server's message (or a network or timeout message) with **Retry** when the challenge fails, instead of an empty QR area, and shows the deep link with **Copy link** for pasting on the phone.
+
 ### Campus Treasury sign-in with Badge Manager iOS for Approve and Record seal
 
 - Approve (build and queue the unsigned seal group, plain or clawback path) and Record seal (attest the confirmed txId) now need a campus Treasury sign-in from Badge Manager iOS, for every admin role, on top of the Google admin session and campus scope. No admin session is `401`; an admin session without a valid `mc_treasury_auth` cookie for the request's campus is `403` "Sign in with Badge Manager iOS as the campus Treasury"; a campus with no Treasury is `409`. Protocol: treasury-auth-protocol-v1.

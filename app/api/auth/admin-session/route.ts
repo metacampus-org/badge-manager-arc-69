@@ -1,23 +1,43 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { verifyAdminFromRequestParts } from '@/lib/admin-session-token'
+import { checkTreasuryLoginValue, hasGoogleAdminToken, TREASURY_LOGIN_COOKIE } from '@/lib/treasury-login'
+
+export const runtime = 'nodejs'
+export const dynamic = 'force-dynamic'
 
 /**
  * GET /api/auth/admin-session
- * Returns the current Google OAuth admin session (if valid) without exposing secrets.
+ * Returns the current admin session (if valid) without exposing secrets: the Google OAuth admin
+ * session, or, when the request has no Google token, a Treasury-only login (provider 'treasury',
+ * role 'campus_treasury', one campus).
  */
 export async function GET(request: NextRequest) {
-  const result = await verifyAdminFromRequestParts(
-    request.headers,
-    (name) => request.cookies.get(name)?.value
-  )
-
+  const getCookie = (name: string) => request.cookies.get(name)?.value
+  const loginCookie = getCookie(TREASURY_LOGIN_COOKIE)
+  if (loginCookie && !hasGoogleAdminToken(request.headers, getCookie)) {
+    const login = await checkTreasuryLoginValue(loginCookie)
+    if (!login.ok) return NextResponse.json({ authenticated: false, reason: 'treasury_login_' + login.reason })
+    return NextResponse.json({
+      authenticated: true,
+      email: null,
+      name: login.session.name,
+      role: 'campus_treasury',
+      isSuperAdmin: false,
+      campusScopes: [String(login.campus.id)],
+      provider: 'treasury',
+      campusId: login.campus.id,
+      campusName: login.campus.name,
+      treasury: login.payload.treasury,
+      expiresAt: login.payload.exp * 1000,
+    })
+  }
+  const result = await verifyAdminFromRequestParts(request.headers, getCookie)
   if (!result.ok) {
     return NextResponse.json({
       authenticated: false,
       reason: result.reason,
     })
   }
-
   return NextResponse.json({
     authenticated: true,
     email: result.session.email,

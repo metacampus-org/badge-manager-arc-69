@@ -23,3 +23,15 @@ export const SIGNER_NOT_TREASURY_MESSAGE = "Signer is not this campus's Treasury
 
 /** Name of the browser cookie that carries a verified Treasury sign-in (treasury-auth-protocol-v1 section 5). */
 export const TREASURY_AUTH_COOKIE = 'mc_treasury_auth'
+
+/** Shown when a Treasury-only login is signed by an account that is the Treasury of no campus (no session is created). */
+export const TREASURY_LOGIN_NO_CAMPUS_MESSAGE = "This wallet isn't the Treasury for any campus."
+
+/** 403 on routes a Treasury-only login may not use (students, seeds, super-admin tools, and so on). */
+export const TREASURY_LOGIN_NOT_ALLOWED_MESSAGE = 'Not available when signed in as a campus Treasury. Sign in with Google for this.'
+
+/** Treasury-only login session cookie (httpOnly, SameSite=Lax, Secure in production; one campus). */
+export const TREASURY_LOGIN_COOKIE = 'mc_treasury_login'
+
+/** Short-lived cookie that binds a pending Treasury login to the browser that started it (path /api/auth/treasury). */
+export const TREASURY_LOGIN_PENDING_COOKIE = 'mc_treasury_login_pending'

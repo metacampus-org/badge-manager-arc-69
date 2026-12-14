@@ -9,9 +9,10 @@ import type { StudentRecord } from '@/lib/storage/student-types'
 export async function studentRoute(
   request: NextRequest,
   handler: (store: StudentStore, session: AdminSessionPayload) => unknown | Promise<unknown>,
-  successStatus = 200
+  successStatus = 200,
+  options: { allowTreasuryLogin?: boolean } = {}
 ): Promise<NextResponse> {
-  const auth = await requireAdminSession(request)
+  const auth = await requireAdminSession(request, { allowTreasuryLogin: options.allowTreasuryLogin === true })
   if (!auth.ok) return auth.response
 
   try {
@@ -31,6 +32,18 @@ export async function studentRoute(
   }
 }
 
+/**
+ * studentRoute that a Treasury-only login may also use (scoped to its campus by the
+ * assertCampusIdAccess calls in the handler): badge-request view, verify, approve, seal and release.
+ */
+export function campusRequestRoute(
+  request: NextRequest,
+  handler: (store: StudentStore, session: AdminSessionPayload) => unknown | Promise<unknown>,
+  successStatus = 200
+): Promise<NextResponse> {
+  return studentRoute(request, handler, successStatus, { allowTreasuryLogin: true })
+}
+
 /** Async (the store is async): callers MUST await it, or the scope check would not block. */
 export async function assertStudentCampusAccess(session: AdminSessionPayload, student: StudentRecord): Promise<void> {
   const campus = await getCatalogStore().getCampus(student.campusId)
@@ -48,7 +61,7 @@ export async function studentMethodNotAllowed(
   message: string,
   allow: string
 ): Promise<NextResponse> {
-  const auth = await requireAdminSession(request)
+  const auth = await requireAdminSession(request, { allowTreasuryLogin: true })
   if (!auth.ok) return auth.response
   return NextResponse.json({ success: false, error: message }, { status: 405, headers: { Allow: allow } })
 }
