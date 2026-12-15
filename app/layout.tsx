@@ -6,6 +6,7 @@ import { Header } from "@/components/header"
 import { Toaster } from "@/components/ui/toaster"
 import { Analytics } from '@vercel/analytics/next'
 import { validateEnvironment, logValidationResults } from "@/lib/env-validation"
+import { APP_VERSION } from "@/lib/app-version"
 
 // Validate environment variables on app startup
 if (typeof window === 'undefined') {
@@ -51,7 +52,10 @@ export default function RootLayout({
             <footer className="border-t border-border bg-card/70">
               <div className="mx-auto flex max-w-6xl flex-col gap-4 px-5 py-8 sm:flex-row sm:items-center sm:justify-between">
                 <div>
-                  <p className="font-display text-lg font-medium text-foreground">metaCAMPUS</p>
+                  <p className="flex items-baseline gap-2">
+                    <span className="font-display text-lg font-medium text-foreground">metaCAMPUS</span>
+                    <span className="text-xs text-muted-foreground">{APP_VERSION}</span>
+                  </p>
                   <p className="mt-1 text-xs text-muted-foreground">
                     © 2013–2026 metaCAMPUS. Empowering students through decentralized credentials.
                   </p>
