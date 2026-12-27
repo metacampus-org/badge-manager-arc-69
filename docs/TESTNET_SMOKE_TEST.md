@@ -22,6 +22,8 @@ End-to-end TestNet smoke test for George and Charles covering the two Xcode iOS 
 
 ## 1. Prepare `badge-manager-arc-69` (0.1.7, `bda706a6` or later)
 
+For a hosted deployment on Vercel with Neon Postgres (`DATABASE_URL`), first follow [`docs/VERCEL_DEPLOYMENT.md`](VERCEL_DEPLOYMENT.md).
+
 Run `badge-manager-arc-69` either on a hosted TestNet deployment or locally on your Mac (`npm ci && npm run dev`, reachable from the iPhone or Simulator on your LAN, e.g. `http://192.0.2.10:3000`).
 
 Confirm these environment settings before starting:

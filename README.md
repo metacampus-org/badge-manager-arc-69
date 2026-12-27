@@ -136,7 +136,7 @@ If an older local SQLite database already has real sign-ups or transcripts, copy
 
 Tests: `node --import tsx scripts/admin/check-university-records.ts` and `node --import tsx scripts/admin/check-signup-concurrency.ts` (SQLite by default; `TEST_DB=pglite` for embedded Postgres; `PG_TEST_URL=postgres://user@127.0.0.1:5432/postgres` for a local Postgres — the URL must point at localhost; the check creates and drops its own throwaway database and never reads `DATABASE_URL`). `check-postgres-stores.mjs` also runs the university-records checks. The concurrency script can hit a running `next start` with `BASE_URL`; set `TRUST_PROXY_HEADERS=true` or `VERCEL=1` so the `/api` rate limit does not share one bucket.
 
-Pointing a hosted deploy at Postgres (setting `DATABASE_URL` in the hosting environment, for example Vercel with Neon) is a deploy-time step. This repo does not ship a connection string.
+Pointing a hosted deploy at Postgres (setting `DATABASE_URL` in the hosting environment, for example Vercel with Neon) is a deploy-time step. This repo does not ship a connection string. For the Neon setup steps on Vercel, see [`docs/VERCEL_DEPLOYMENT.md`](docs/VERCEL_DEPLOYMENT.md).
 
 ### Student records (University Admin)
 
