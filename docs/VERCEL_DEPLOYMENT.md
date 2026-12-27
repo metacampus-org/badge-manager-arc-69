@@ -2,11 +2,11 @@
 
 This guide sets up the database for a hosted `badge-manager-arc-69` deployment on Vercel. It covers creating a Neon Postgres database, pointing the Vercel project at it with `DATABASE_URL`, letting the app create its tables, and setting up the first campus so the Treasury login (`/auth/treasury-login`) can show its QR code.
 
-The hosted app is served at `https://badge-manager.metacampus.org`. For deploying the Algorand auth and badge apps, see [`docs/TESTNET_REDEPLOY.md`](TESTNET_REDEPLOY.md). For the end-to-end TestNet check, see [`docs/TESTNET_SMOKE_TEST.md`](TESTNET_SMOKE_TEST.md).
+The hosted app is currently served at `https://badge-manager-arc-69.vercel.app`. For deploying the Algorand auth and badge apps, see [`docs/TESTNET_REDEPLOY.md`](TESTNET_REDEPLOY.md). For the end-to-end TestNet check, see [`docs/TESTNET_SMOKE_TEST.md`](TESTNET_SMOKE_TEST.md).
 
 ## Why this matters
 
-On the original 0.1.7 deployment, no database was created in Neon and `DATABASE_URL` was not set. The mC Badge Manager App Treasury login showed no QR code, because `GET /api/auth/treasury/campuses` returned `500` with "Could not load campuses". Without `DATABASE_URL`, the app falls back to a local SQLite file, which does not work on Vercel (see [Troubleshooting](#troubleshooting)).
+Hosted deployments need a Neon Postgres database. Without `DATABASE_URL`, the app falls back to a local SQLite file, which does not work on Vercel (see [Troubleshooting](#troubleshooting)).
 
 ## 1. Create the Neon database
 
