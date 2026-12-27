@@ -41,7 +41,7 @@ import { getConfiguredNetwork } from './algorand-network'
 import { MAINNET_BLOCKED_MESSAGE, isMainnetLike } from './issuance-network'
 import { getSessionSecret, shortSid } from './mc-wallet-auth'
 import { rateLimit, peekRateLimit } from './rate-limit'
-import { getCatalogStore, getTreasuryAuthStore } from './storage'
+import { getCatalogStore, getTreasuryAuthStore, getTreasuryAuthDb } from './storage'
 import type {
   TreasuryAuthPurpose,
   TreasuryAuthSessionRepo,
@@ -62,7 +62,7 @@ import {
 } from './treasury-messages'
 import { campusIdsForTreasury, hasGoogleAdminToken, verifyTreasuryLoginCookieSync } from './treasury-login'
 import { signTreasuryLoginToken } from './treasury-login-token'
-import { getTreasuryLoginSessionRepo } from './treasury-login-store'
+import { TreasuryLoginSessionRepo } from './treasury-login-store'
 
 export {
   SIGNER_NOT_TREASURY_MESSAGE,
@@ -475,9 +475,16 @@ export async function pollTreasuryLogin(
     const loginId = randomBytes(16).toString('hex')
     const signed = await signTreasuryLoginToken({ loginId, campusId: session.campusId, treasury: session.treasury }, Math.floor(nowMs / 1000))
     if (!signed) return { status: 'failed', error: TREASURY_LOGIN_NOT_CONFIGURED_MESSAGE }
-    if (!(await repo.markCollected(sid))) return { status: 'expired' }
-    // Server-side record of this login (L2): checked on every request, ended by logout.
-    await (await getTreasuryLoginSessionRepo()).create(loginId, session.treasury, signed.exp, nowMs)
+    // Collect the approved challenge and record the login (L2, checked on every request, ended by
+    // logout) in one transaction: if recording the login fails, the challenge stays verified and the
+    // browser can poll again. The conditional UPDATE lets only one poll collect an approval.
+    const db = await getTreasuryAuthDb()
+    const collected = await db.transaction(async () => {
+      if (!(await repo.markCollected(sid))) return false
+      await new TreasuryLoginSessionRepo(db).create(loginId, session.treasury, signed.exp, nowMs, db)
+      return true
+    })
+    if (!collected) return { status: 'expired' }
     return { status: 'verified', campusId: session.campusId, campusName, treasury: session.treasury, cookie: signed.token, cookieExp: signed.exp }
   }
   if (nowMs > expiresAt) return { status: 'expired' }

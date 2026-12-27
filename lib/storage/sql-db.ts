@@ -207,12 +207,13 @@ const CAMEL_COLUMNS = [
   'studentAddress', 'universityAddress', 'institutionName', 'contactName', 'contactTitle', 'contactEmail',
   'contactPhone', 'institutionWebsite', 'verificationDocuments', 'submittedAt', 'reviewedAt', 'reviewedBy',
   'rejectionReason', 'treasuryAddress', 'oldAddress', 'newAddress', 'changedBy', 'changedAt', 'adminTokenHash', 'expiresAt',
+  'loginId', 'endedAt', 'leftGen',
 ]
 const CAMEL_BY_LOWER = new Map(CAMEL_COLUMNS.map((c) => [c.toLowerCase(), c]))
 /** BIGINT columns come back as strings from node-postgres / Neon; the stores use numbers. */
 const NUMERIC_COLUMNS = new Set([
   'id', 'campusId', 'departmentId', 'departmentCount', 'courseCount', 'studentRowId', 'amountMicroAlgos',
-  'asaId', 'issuanceId', 'chainVerified', 'courseId', 'sessionAsa', 'hashVerified', 'sealChainVerified', 'credits',
+  'asaId', 'issuanceId', 'chainVerified', 'courseId', 'sessionAsa', 'hashVerified', 'sealChainVerified', 'credits', 'leftGen',
 ])
 
 function pgRow(row: Record<string, unknown>): Record<string, unknown> {

@@ -25,6 +25,7 @@ import algosdk from 'algosdk'
 import { NextRequest } from 'next/server'
 import { AcademicStructureRepo, ensureAcademicSchema } from '../../lib/academic-structure'
 import { TreasuryAuthSessionRepo } from '../../lib/treasury-auth-store'
+import { TreasuryLoginSessionRepo } from '../../lib/treasury-login-store'
 import { ensurePostgresSchema, readPostgresSchemaVersion } from '../../lib/storage/postgres-schema'
 import type { PgSqlDb } from '../../lib/storage/sql-db'
 import { ServerMisconfiguredError } from '../../lib/mc-wallet-auth'
@@ -720,11 +721,105 @@ async function routeChecks() {
   }
 }
 
+
+// --- Server-side Treasury login store on Postgres and SQLite (quoted camelCase columns) ------------
+async function loginStoreChecks() {
+  const label = backendLabel()
+  const t = await openTestDb(work, 'login-store.db')
+  const db = t.db
+  const catalog = new AcademicStructureRepo(db)
+  const sessions = new TreasuryAuthSessionRepo(db)
+  const logins = new TreasuryLoginSessionRepo(db)
+  const T1 = algosdk.generateAccount().addr.toString()
+  const T2 = algosdk.generateAccount().addr.toString()
+  const a = await catalog.createCampus({ name: 'Store A', code: 'STA' })
+  const b = await catalog.createCampus({ name: 'Store B', code: 'STB' })
+  await catalog.setCampusTreasury(a.id, { treasuryAddress: T1 }, 'admin@example.edu', 'testnet')
+  await catalog.setCampusTreasury(b.id, { treasuryAddress: T1 }, 'admin@example.edu', 'testnet')
+  const now = Date.now()
+  const exp = Math.floor(now / 1000) + 3600
+
+  // Create and check.
+  const L1 = '1'.repeat(32)
+  await logins.create(L1, T1, exp, now)
+  ok(await logins.isActive(L1, T1, now), label + ': login store create, then isActive is true')
+  ok(!(await logins.isActive(L1, T2, now)), label + ': isActive is false for another Treasury')
+  ok(!(await logins.isActive('2'.repeat(32), T1, now)), label + ': isActive is false for an unknown loginId')
+  ok(!(await logins.isActive(L1, T1, (exp + 1) * 1000)), label + ': isActive is false after expiry')
+  const stored = await db.get<{ loginId: string; endedAt: string | null }>('SELECT "loginId", "endedAt" FROM treasury_login_sessions WHERE "loginId" = ?', [L1])
+  ok(stored?.loginId === L1 && stored.endedAt === null, label + ': the login row is read back with camelCase keys', JSON.stringify(stored))
+  let unchanged = await logins.unchangedCampuses(L1)
+  ok(unchanged.has(a.id) && unchanged.has(b.id), label + ': campus scoping: both campuses are unchanged for a new login')
+
+  // Campus scoping: B's Treasury changes, then comes back (A to B to A).
+  await catalog.setCampusTreasury(b.id, { treasuryAddress: T2 }, 'admin@example.edu', 'testnet')
+  unchanged = await logins.unchangedCampuses(L1)
+  ok(unchanged.has(a.id) && !unchanged.has(b.id), label + ': campus scoping: changing B\'s Treasury drops B, A stays')
+  await catalog.setCampusTreasury(b.id, { treasuryAddress: T1 }, 'admin@example.edu', 'testnet')
+  unchanged = await logins.unchangedCampuses(L1)
+  ok(unchanged.has(a.id) && !unchanged.has(b.id), label + ': campus scoping: B\'s Treasury back to A does not rejoin the old login')
+  const L2 = '3'.repeat(32)
+  await logins.create(L2, T1, exp, now)
+  unchanged = await logins.unchangedCampuses(L2)
+  ok(unchanged.has(a.id) && unchanged.has(b.id), label + ': campus scoping: a new login covers A and B again')
+  await catalog.archiveCampus(a.id)
+  await catalog.unarchiveCampus(a.id)
+  unchanged = await logins.unchangedCampuses(L2)
+  ok(!unchanged.has(a.id) && unchanged.has(b.id), label + ': campus scoping: A archived and unarchived leaves the old login')
+
+  // Sign out.
+  await logins.end(L1, now)
+  ok(!(await logins.isActive(L1, T1, now)), label + ': sign out ends the login (isActive false)')
+  ok(await logins.isActive(L2, T1, now), label + ': sign out of one login leaves another login active')
+
+  // Challenge collection + login creation in one transaction.
+  const mkVerified = async (sid: string) => {
+    await sessions.create({ sid, nonce: 'b'.repeat(48), campusId: b.id, treasury: T1, origin: ORIGIN, adminTokenHash: 'h'.repeat(32), expiresAt: new Date(now + 300000).toISOString(), createdAt: new Date(now).toISOString(), purpose: 'login' } as any)
+    await sessions.markLoginVerified(sid, T1, new Date(now).toISOString())
+  }
+  const statusOf = async (sid: string) => (await sessions.get(sid))?.status
+  const collectAndCreate = (sid: string, loginId: string) =>
+    db.transaction(async () => {
+      if (!(await sessions.markCollected(sid))) return false
+      await new TreasuryLoginSessionRepo(db).create(loginId, T1, exp, now, db)
+      return true
+    })
+
+  const s1 = 'a1'.repeat(16)
+  await mkVerified(s1)
+  // Failure rollback: the snapshot insert fails after the challenge is collected.
+  await db.run('ALTER TABLE treasury_login_campus_snapshot RENAME TO treasury_login_campus_snapshot_x')
+  let threw = false
+  try {
+    await collectAndCreate(s1, '4'.repeat(32))
+  } catch {
+    threw = true
+  }
+  await db.run('ALTER TABLE treasury_login_campus_snapshot_x RENAME TO treasury_login_campus_snapshot')
+  ok(threw, label + ': failure rollback: recording the login fails when its table is unavailable')
+  ok((await statusOf(s1)) === 'verified', label + ': failure rollback: the approved challenge stays verified', String(await statusOf(s1)))
+  ok(!(await db.get('SELECT "loginId" FROM treasury_login_sessions WHERE "loginId" = ?', ['4'.repeat(32)])), label + ': failure rollback: no partial login row is left')
+  ok(await collectAndCreate(s1, '5'.repeat(32)), label + ': after the failure, the same approval can be collected')
+  ok((await statusOf(s1)) === 'collected' && (await logins.isActive('5'.repeat(32), T1, now)), label + ': collection records the login and collects the challenge')
+  ok(!(await collectAndCreate(s1, '6'.repeat(32))), label + ': an approval cannot be collected twice')
+  ok(!(await db.get('SELECT "loginId" FROM treasury_login_sessions WHERE "loginId" = ?', ['6'.repeat(32)])), label + ': a second collection creates no login')
+
+  // Concurrent double collection.
+  const s2 = 'a2'.repeat(16)
+  await mkVerified(s2)
+  const results = await Promise.allSettled([collectAndCreate(s2, '7'.repeat(32)), collectAndCreate(s2, '8'.repeat(32))])
+  const wins = results.filter((r) => r.status === 'fulfilled' && r.value === true).length
+  const made = Number((await db.get<{ n: number }>('SELECT COUNT(*) AS n FROM treasury_login_sessions WHERE "loginId" IN (?, ?)', ['7'.repeat(32), '8'.repeat(32)]))?.n)
+  ok(wins === 1 && made === 1 && (await statusOf(s2)) === 'collected', label + ': concurrent double collection: exactly one wins and one login is recorded', JSON.stringify({ results: results.map((r) => (r.status === 'fulfilled' ? r.value : String(r.reason))), made }))
+  await t.close()
+}
+
 async function main() {
   console.log('backend: ' + backendLabel())
   setEnv({ AUTH_SESSION_SECRET: randomBytes(24).toString('hex'), ALGORAND_NETWORK: 'testnet', NEXT_PUBLIC_NETWORK: undefined, NEXT_PUBLIC_ALGORAND_NETWORK: undefined, CAMPUS_TREASURY_ADDRESSES: undefined, NEXT_PUBLIC_CAMPUS_TREASURY_ADDRESS: undefined })
   await originChecks()
   await migrationChecks()
+  await loginStoreChecks()
   if (backendLabel() === 'SQLite') await routeChecks()
   else console.log('(route checks run on the SQLite backend)')
 }
